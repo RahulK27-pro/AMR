@@ -68,7 +68,10 @@ class AMRRunLogger(Node):
             'cmd_v', 'cmd_w',
             'path_len', 'current_target_idx', 'dist_to_goal',
             'min_scan_dist_m', 'num_valid_beams',
-            'ml_person_count', 'ml_clutter_count', 'ml_wall_count', 'ml_infer_ms'
+            'ml_person_count', 'ml_clutter_count', 'ml_wall_count', 'ml_infer_ms',
+            'v_tgt_l', 'v_tgt_r', 'v_meas_l', 'v_meas_r',
+            'duty_l', 'duty_r', 'ff_l', 'ff_r', 'integ_l', 'integ_r',
+            'drift_score', 'drift_level'
         ])
 
         # Text logger
@@ -117,12 +120,30 @@ class AMRRunLogger(Node):
         self.ml_wall_count = 0
         self.ml_infer_ms = 0.0
 
+        self.v_tgt_l = 0.0
+        self.v_tgt_r = 0.0
+        self.v_meas_l = 0.0
+        self.v_meas_r = 0.0
+        self.duty_l = 0.0
+        self.duty_r = 0.0
+        self.ff_l = 0.0
+        self.ff_r = 0.0
+        self.integ_l = 0.0
+        self.integ_r = 0.0
+        self.drift_score = 0.0
+        self.drift_level = 'OK'
+        self._has_dense_path = False
+        self._last_dense_path_time = 0.0
+
         # Subscriptions
         self.create_subscription(String, '/agv_state', self.state_cb, 10)
         self.create_subscription(String, '/agv_obstacles_ml', self.ml_obs_cb, 10)
+        self.create_subscription(String, '/motor_telemetry', self.motor_telemetry_cb, 10)
+        self.create_subscription(String, '/agv_health_ml', self.health_ml_cb, 10)
         self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self.amcl_cb, 10)
         self.create_subscription(Odometry, '/odometry/filtered', self.ekf_cb, 10)
         self.create_subscription(Twist, '/cmd_vel', self.cmd_vel_cb, 10)
+        self.create_subscription(Path, '/agv_dense_path', self.dense_path_cb, 10)
         self.create_subscription(Path, '/planned_path', self.path_cb, 10)
 
         scan_qos = QoSProfile(
@@ -184,7 +205,7 @@ class AMRRunLogger(Node):
         self.cmd_v = msg.linear.x
         self.cmd_w = msg.angular.z
 
-    def path_cb(self, msg: Path):
+    def _update_path(self, msg: Path):
         self.path_points = [(p.pose.position.x, p.pose.position.y) for p in msg.poses]
         if len(self.path_points) > 0:
             target_pt = self.path_points[-1]
@@ -192,6 +213,15 @@ class AMRRunLogger(Node):
                 "PATH_RECEIVED",
                 f"New path with {len(self.path_points)} waypoints -> Final Goal=({target_pt[0]:.2f}, {target_pt[1]:.2f})"
             )
+
+    def dense_path_cb(self, msg: Path):
+        self._has_dense_path = True
+        self._last_dense_path_time = time.monotonic()
+        self._update_path(msg)
+
+    def path_cb(self, msg: Path):
+        if not self._has_dense_path or (time.monotonic() - self._last_dense_path_time) > 2.0:
+            self._update_path(msg)
 
     def scan_cb(self, msg: LaserScan):
         ranges = [r for r in msg.ranges if msg.range_min < r < msg.range_max and math.isfinite(r)]
@@ -206,6 +236,36 @@ class AMRRunLogger(Node):
             self.ml_clutter_count = int(counts.get('CLUTTER', 0))
             self.ml_wall_count = int(counts.get('WALL', 0))
             self.ml_infer_ms = float(data.get('infer_ms', 0.0))
+        except Exception:
+            pass
+
+    def motor_telemetry_cb(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+            self.v_tgt_l = float(data.get('v_tgt_l', 0.0))
+            self.v_tgt_r = float(data.get('v_tgt_r', 0.0))
+            self.v_meas_l = float(data.get('v_meas_l', 0.0))
+            self.v_meas_r = float(data.get('v_meas_r', 0.0))
+            self.duty_l = float(data.get('duty_l', 0.0))
+            self.duty_r = float(data.get('duty_r', 0.0))
+            self.ff_l = float(data.get('ff_l', 0.0))
+            self.ff_r = float(data.get('ff_r', 0.0))
+            self.integ_l = float(data.get('integ_l', 0.0))
+            self.integ_r = float(data.get('integ_r', 0.0))
+        except Exception:
+            pass
+
+    def health_ml_cb(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+            prev_level = self.drift_level
+            self.drift_score = float(data.get('score', 0.0))
+            self.drift_level = str(data.get('level', 'OK'))
+            if self.drift_level != prev_level and (self.drift_level != 'OK' or prev_level in ('WARN', 'FAULT')):
+                self._write_milestone(
+                    "ML_DRIFT",
+                    f"{prev_level} -> {self.drift_level} (score={self.drift_score:.3f}, cause={data.get('cause', 'NONE')})"
+                )
         except Exception:
             pass
 
@@ -254,7 +314,13 @@ class AMRRunLogger(Node):
             f"{self.cmd_v:.3f}", f"{self.cmd_w:.3f}",
             len(self.path_points), self.current_target_idx, f"{self.dist_to_goal:.3f}",
             f"{self.min_scan_dist:.3f}", self.valid_beams,
-            self.ml_person_count, self.ml_clutter_count, self.ml_wall_count, f"{self.ml_infer_ms:.3f}"
+            self.ml_person_count, self.ml_clutter_count, self.ml_wall_count, f"{self.ml_infer_ms:.3f}",
+            f"{self.v_tgt_l:.4f}", f"{self.v_tgt_r:.4f}",
+            f"{self.v_meas_l:.4f}", f"{self.v_meas_r:.4f}",
+            f"{self.duty_l:.3f}", f"{self.duty_r:.3f}",
+            f"{self.ff_l:.3f}", f"{self.ff_r:.3f}",
+            f"{self.integ_l:.5f}", f"{self.integ_r:.5f}",
+            f"{self.drift_score:.4f}", self.drift_level
         ])
 
     def destroy_node(self):

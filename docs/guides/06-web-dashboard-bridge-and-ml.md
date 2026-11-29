@@ -1,6 +1,6 @@
 # 06. Web Dashboard, FastAPI Bridge, Flutter App & ML Pipeline
 
-> **Navigation:** [Root README](../../README.md) · [01. Directory & Scripts](01-directory-and-scripts.md) · [02. Simulation Workflow](02-simulation-workflow.md) · [03. Simulation Errors & Fixes](03-simulation-errors-and-fixes.md) · [04. Hardware Setup & Pi](04-hardware-setup-and-pi-workflow.md) · [05. Hardware Mapping & Nav](05-hardware-mapping-and-navigation.md) · **06. Web Dashboard, Bridge & ML**
+> **Navigation:** [Root README](../../README.md) · [01. Directory & Scripts](01-directory-and-scripts.md) · [02. Simulation Workflow](02-simulation-workflow.md) · [03. Simulation Errors & Fixes](03-simulation-errors-and-fixes.md) · [04. Hardware Setup & Pi](04-hardware-setup-and-pi-workflow.md) · [05. Hardware Mapping & Nav](05-hardware-mapping-and-navigation.md) · **06. Web Dashboard, Bridge & ML** · [07. Motor FF & Drift Detection ML](07-motor-feedforward-and-drift-detection-ml.md) · [08. LiDAR Obstacle ML & Prediction](08-lidar-obstacle-ml-and-prediction.md) · [09. RL Adaptive MPPI Tuner](09-rl-adaptive-mppi-tuner.md)
 
 This guide covers starting and operating the FastAPI + `rclpy` bridge, using the React 18 + Vite Web Dashboard (including `sim` ↔ `hardware` mode switching and the map/graph/named-places workflow), Flutter mobile setup caveats, and running the 3-agent ML Dynamic Obstacle Perception pipeline.
 
@@ -111,6 +111,9 @@ In `connect_screen.dart`, connect to `http://<HOST_IP>:8000`.
 
 ## 4. Automated ML Dynamic Obstacle Perception Pipeline
 
+> [!TIP]
+> For the complete deep-dive reference covering Polar ABD segmentation, bipedal leg fusion, all 20 features, `RandomForest_80` vs `1D_CNN_Spatial`/`CompactMLP` benchmarks, `KalmanResidualGRU_32` (`2.0 s` trajectory + $\hat{\boldsymbol{\sigma}}$ uncertainty), CPA-guided MPPI costs, 4-terminal interactive commands, and UI obstacle controls, see **[08. LiDAR Obstacle ML & Prediction](08-lidar-obstacle-ml-and-prediction.md)**.
+
 The navigation stack embeds a pure-NumPy 10 Hz ML perception pipeline ([`src/agv_navigation/agv_navigation/ml_perception/`](../../src/agv_navigation/agv_navigation/ml_perception/)) that segments 2D `/scan` clusters, fuses bipedal legs, extracts 20 geometric + Kalman kinematic features, classifies clusters (`WALL`, `CLUTTER`, `PERSON`), and predicts 2.0 s (`20 steps × 0.10 s`) obstacle trajectories with uncertainty (`pred_std`) for `route_runner`'s MPPI planner.
 
 ### 4.1 3-Agent Automated Sim Collection & Training (`run_automated_ml_pipeline.sh`)
@@ -141,5 +144,6 @@ ros2 run agv_navigation dataset_recorder --out ~/AMR/AMR-main/ml_datasets/hardwa
 Run the pure-NumPy ML perception unit & latency suite (run on an idle CPU outside Gazebo to avoid latency assertion jitter):
 ```bash
 cd ~/AMR/AMR-main
-.venv_ml/bin/python -m pytest src/agv_navigation/test/test_ml_perception.py -v
+source /opt/ros/jazzy/setup.bash && source install/setup.bash
+/usr/bin/python3 -m pytest src/agv_navigation/test/test_ml_perception.py -v
 ```

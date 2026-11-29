@@ -21,6 +21,7 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -40,6 +41,8 @@ def generate_launch_description():
     enable_imu = LaunchConfiguration('enable_imu')
     enable_motors = LaunchConfiguration('enable_motors')
     enable_slam = LaunchConfiguration('enable_slam')
+    use_ml_feedforward = LaunchConfiguration('use_ml_feedforward')
+    ff_model_path = LaunchConfiguration('ff_model_path')
 
     declare_lidar = DeclareLaunchArgument(
         'enable_lidar', default_value='true',
@@ -60,6 +63,14 @@ def generate_launch_description():
     declare_slam = DeclareLaunchArgument(
         'enable_slam', default_value='false',
         description='Whether to launch SLAM Toolbox onboard the robot'
+    )
+    declare_use_ml_ff = DeclareLaunchArgument(
+        'use_ml_feedforward', default_value='true',
+        description='Whether to enable pure-Python ML residual feedforward in motor drive node'
+    )
+    declare_ff_model = DeclareLaunchArgument(
+        'ff_model_path', default_value='',
+        description='Optional explicit path to motor_feedforward.json'
     )
 
     # 1. Robot State Publisher (Static & Kinematic TFs from URDF)
@@ -104,6 +115,8 @@ def generate_launch_description():
             'swap_encoders': False,
             'invert_odom_yaw': False,
             'invert_odom_linear': True,
+            'use_ml_feedforward': ParameterValue(use_ml_feedforward, value_type=bool),
+            'ff_model_path': ParameterValue(ff_model_path, value_type=str),
             'use_sim_time': False
         }]
     )
@@ -177,6 +190,8 @@ def generate_launch_description():
         declare_imu,
         declare_motors,
         declare_slam,
+        declare_use_ml_ff,
+        declare_ff_model,
         LogInfo(msg="=== Launching AMR Physical Hardware Stack (Pi 5) ==="),
         robot_state_publisher_node,
         motor_drive_node,

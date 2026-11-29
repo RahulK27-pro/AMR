@@ -1,6 +1,6 @@
 # 05. Hardware Mapping & Navigation Workflow
 
-> **Navigation:** [Root README](../../README.md) · [01. Directory & Scripts](01-directory-and-scripts.md) · [02. Simulation Workflow](02-simulation-workflow.md) · [03. Simulation Errors & Fixes](03-simulation-errors-and-fixes.md) · [04. Hardware Setup & Pi](04-hardware-setup-and-pi-workflow.md) · **05. Hardware Mapping & Nav** · [06. Web Dashboard, Bridge & ML](06-web-dashboard-bridge-and-ml.md)
+> **Navigation:** [Root README](../../README.md) · [01. Directory & Scripts](01-directory-and-scripts.md) · [02. Simulation Workflow](02-simulation-workflow.md) · [03. Simulation Errors & Fixes](03-simulation-errors-and-fixes.md) · [04. Hardware Setup & Pi](04-hardware-setup-and-pi-workflow.md) · **05. Hardware Mapping & Nav** · [06. Web Dashboard, Bridge & ML](06-web-dashboard-bridge-and-ml.md) · [07. Motor FF & Drift Detection ML](07-motor-feedforward-and-drift-detection-ml.md) · [08. LiDAR Obstacle ML & Prediction](08-lidar-obstacle-ml-and-prediction.md) · [09. RL Adaptive MPPI Tuner](09-rl-adaptive-mppi-tuner.md)
 
 This guide covers end-to-end physical SLAM mapping (manual teleop and speed-capped autonomous exploration), the `collision_monitor` safety chain, saving and speckle-filtering maps, extracting topological roadmaps, launching physical autonomous navigation with zero-prior auto-localization, and resolving common hardware mapping/navigation errors.
 

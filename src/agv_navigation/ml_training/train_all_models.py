@@ -383,7 +383,7 @@ def _export_mlp(state_dict: Dict, mean: np.ndarray, std: np.ndarray, temp: float
     )
 
 
-def run_80_20_training(ws_root: str, sim_live_path: str):
+def run_80_20_training(ws_root: str, sim_live_path: str, with_control_ml: bool = False):
     torch.set_num_threads(min(4, os.cpu_count() or 2))
     n_jobs_sk = min(4, os.cpu_count() or 2)
     sim_aug_path = os.path.join(ws_root, "ml_datasets", "synthetic_lidar_dataset.npz")
@@ -696,6 +696,14 @@ def run_80_20_training(ws_root: str, sim_live_path: str):
     )
     print(f"[SELECTED_PRED] Best Predictor = {best_pred_name} -> {pred_out}", flush=True)
 
+    existing_meta = {}
+    if os.path.exists(meta_out):
+        try:
+            with open(meta_out, "r") as f:
+                existing_meta = json.load(f)
+        except Exception:
+            existing_meta = {}
+
     meta = {
         "dataset_composition": {
             "total_cluster_samples": int(len(y_all)),
@@ -725,17 +733,38 @@ def run_80_20_training(ws_root: str, sim_live_path: str):
             "benchmarks": pred_benchmarks,
         },
     }
+    for key in ("motor_feedforward", "drift_detector"):
+        if key in existing_meta:
+            meta[key] = existing_meta[key]
     with open(meta_out, "w") as f:
         json.dump(meta, f, indent=2)
     print(f"[METADATA] Updated {meta_out}")
+
+    if with_control_ml:
+        import sys
+        this_dir = os.path.dirname(os.path.abspath(__file__))
+        if this_dir not in sys.path:
+            sys.path.insert(0, this_dir)
+        from train_drift_detector import train_and_export as train_drift_and_export
+        from train_motor_ff import train_and_export as train_motor_ff_and_export
+
+        print("\n[CONTROL_ML] Training Drift Detector & Learned Motor Feedforward...", flush=True)
+        train_drift_and_export(ws_root)
+        train_motor_ff_and_export(ws_root)
 
 
 def main():
     parser = argparse.ArgumentParser(description="80/20 Sim+Hardware Multi-Model Training & Selection")
     parser.add_argument("--ws-root", default=os.path.expanduser("~/AMR/AMR-main"))
     parser.add_argument("--sim-live", default=os.path.expanduser("~/AMR/AMR-main/ml_datasets/gazebo_live_dataset.npz"))
+    parser.add_argument(
+        "--with-control-ml",
+        action="store_true",
+        default=False,
+        help="Also train & export the Slip/Drift Detector and Learned Motor Feedforward models.",
+    )
     args = parser.parse_args()
-    run_80_20_training(args.ws_root, args.sim_live)
+    run_80_20_training(args.ws_root, args.sim_live, with_control_ml=args.with_control_ml)
 
 
 if __name__ == "__main__":

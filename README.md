@@ -90,7 +90,10 @@ AMR-main/
 │       ├── 03-simulation-errors-and-fixes.md   # Verified simulation errors, root causes & fixes
 │       ├── 04-hardware-setup-and-pi-workflow.md# Pi 5 setup, CycloneDDS, sync, SSH & bench calibration
 │       ├── 05-hardware-mapping-and-navigation.md# Hardware SLAM, explore, safety chain, saving & Nav
-│       └── 06-web-dashboard-bridge-and-ml.md   # Bridge API, Web UI, Flutter caveats & ML pipeline
+│       ├── 06-web-dashboard-bridge-and-ml.md   # Bridge API, Web UI, Flutter caveats & ML pipeline
+│       ├── 07-motor-feedforward-and-drift-detection-ml.md # Learned motor FF, slip/drift detection & verification
+│       ├── 08-lidar-obstacle-ml-and-prediction.md # 20-D LiDAR obstacle ML, 2s GRU prediction & 80/20 pipeline
+│       └── 09-rl-adaptive-mppi-tuner.md           # RL Adaptive MPPI Meta-Controller, PPO & Gazebo A/B benchmark
 ├── maps/                                       # Hardware & user-generated maps (structured layout)
 │   ├── json/                                   # *_graph.json, *_places.json, warehouse_graph.json
 │   ├── pgm/                                    # Occupancy grid .pgm files (referenced via ../pgm/)
@@ -132,7 +135,8 @@ AMR-main/
 | **3. Hardware Pi + Dashboard** | Pi + Laptop | **Pi:** `./scripts/hardware/start_hardware.sh <LAPTOP_IP>` *(or 1-click Auto-Start Pi from UI)* <br>**Laptop T1:** `./app/bridge/run_bridge.sh hardware 10.244.248.208` <br>**Laptop T2:** `./app/web_dashboard/run_dashboard.sh` | [04-hardware-setup-and-pi-workflow](docs/guides/04-hardware-setup-and-pi-workflow.md) |
 | **4. Standalone Sim CLI** | Laptop | **Nav:** `ros2 launch agv_description navigation_launch.py` + `ros2 run agv_navigation route_runner` <br>**SLAM:** `ros2 launch agv_description mapping_session.launch.py world:=test1.world run_explore:=true` | [02-simulation-workflow](docs/guides/02-simulation-workflow.md) |
 | **5. Standalone Hardware CLI** | Pi + Laptop | **Pi:** `./scripts/hardware/start_hardware.sh <LAPTOP_IP>` <br>**Laptop Mapping:** `./scripts/hardware/start_hardware_mapping.sh 10.244.248.208` <br>**Laptop Nav:** `./scripts/hardware/start_hardware_nav.sh 10.244.248.208 prakash_room` | [05-hardware-mapping-and-navigation](docs/guides/05-hardware-mapping-and-navigation.md) |
-| **6. Automated ML Pipeline** | Laptop | `./scripts/ml/run_automated_ml_pipeline.sh` *(add `--headless` for background collection/training)* | [06-web-dashboard-bridge-and-ml](docs/guides/06-web-dashboard-bridge-and-ml.md) |
+| **6. Automated ML Pipeline** | Laptop | `./scripts/ml/run_automated_ml_pipeline.sh` *(add `--headless` for background collection/training)* | [08-lidar-obstacle-ml-and-prediction](docs/guides/08-lidar-obstacle-ml-and-prediction.md) |
+| **7. Control & Drift ML Train/Test** | Laptop | `.venv_ml/bin/python -u src/agv_navigation/ml_training/train_all_models.py --with-control-ml` <br>`/usr/bin/python3 -m pytest src/agv_navigation/test/ -v` | [07-motor-feedforward-and-drift-detection-ml](docs/guides/07-motor-feedforward-and-drift-detection-ml.md) |
 
 ---
 
@@ -145,7 +149,10 @@ AMR-main/
 | **[03. Simulation Errors & Fixes](docs/guides/03-simulation-errors-and-fixes.md)** | Symptom → Root Cause → Fix playbook: Ogre2/Mesa GPU, WSL2 `npm`, Nav2 Jazzy `bond_timeout` & BT plugins, `map_saver_cli -f`, `explore_lite` `rolling_window` & resilience, DDS leakage, `tf2` shutdown crash, `pytest` CPU contention |
 | **[04. Hardware Setup & Pi Workflow](docs/guides/04-hardware-setup-and-pi-workflow.md)** | Pi 5 hardware pinout, CycloneDDS Domain 7 (`config/cyclonedds.xml`, WSL2 `zeth`, Windows UDP 7400–9500 firewall, `ros2 --no-daemon`), `sync_to_pi.sh`, SSH clock sync, 1-click UI vs `start_hardware.sh`, bench calibration tests |
 | **[05. Hardware Mapping & Navigation](docs/guides/05-hardware-mapping-and-navigation.md)** | Manual & Auto-Explore hardware SLAM, speed limits & `collision_monitor` safety chain, `save_hardware_map.sh` speckle filtering, `generate_hardware_graph.py`, `start_hardware_nav.sh` + `amr_auto_localizer`, hardware errors & fixes |
-| **[06. Web Dashboard, Bridge API & ML](docs/guides/06-web-dashboard-bridge-and-ml.md)** | FastAPI + `rclpy` bridge, mode switching (`sim` ↔ `hardware`), REST & WebSocket API, React Dashboard studio, Flutter `map_screen.dart` caveat, 3-agent ML perception pipeline & 80/20 training |
+| **[06. Web Dashboard, Bridge API & ML](docs/guides/06-web-dashboard-bridge-and-ml.md)** | FastAPI + `rclpy` bridge, mode switching (`sim` ↔ `hardware`), REST & WebSocket API, React Dashboard studio, Flutter `map_screen.dart` caveat, 3-agent ML perception summary |
+| **[07. Motor Feedforward & Drift Detection ML](docs/guides/07-motor-feedforward-and-drift-detection-ml.md)** | `logs/navigation_run_*.csv` telemetry audit, zero-NumPy `CompactFF_MLP_24_12` motor feedforward on Pi 5, `CompactAutoencoder_16_5` slip/drift detector, two-tier WARN/FAULT mitigation, 38-col `run_logger` schema, 7 system conflicts resolved, verification & retraining |
+| **[08. LiDAR Obstacle Classification & Prediction ML](docs/guides/08-lidar-obstacle-ml-and-prediction.md)** | Polar ABD segmentation, bipedal leg fusion, 20-D features, `RandomForest_80` vs `1D_CNN`/`MLP` benchmarks, `KalmanResidualGRU_32` (`2.0 s` path + uncertainty), CPA-guided MPPI costs, 80/20 3-agent pipeline, 4-terminal demo & UI/RViz2 views |
+| **[09. RL Adaptive MPPI Tuner](docs/guides/09-rl-adaptive-mppi-tuner.md)** | Curated 500-episode scenarios, domain-randomized sim/Pi 5 MPPI env, 36-D obs & 6-D bounded actions, `PPO_MPPI_Tuner_64_64` pure-NumPy export (`0.0328 ms`), Gazebo Harmonic A/B benchmarks & ROS 2 deployment |
 
 ---
 

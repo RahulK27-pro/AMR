@@ -82,6 +82,22 @@ class ExecuteMPPINavigation(py_trees.behaviour.Behaviour):
 
         if status in ["NAVIGATING", "YIELDING", "PLANNING", "DETOURING", "RE_ROUTING", "RECOVERY", "ESTOP"]:
             return py_trees.common.Status.RUNNING
+        elif status in ["WHEEL_SLIP", "MAP_MISMATCH"]:
+            self.node.get_logger().error(
+                f"BT Orchestrator: Safety fault '{status}' reported — aborting mission and halting safely (skipping blind recovery)."
+            )
+            self.blackboard.set("current_goal", None)
+            self.blackboard.set("goal_queue", [])
+            cmd_pub = self.blackboard.get("cmd_pub")
+            if cmd_pub is not None:
+                cmd_pub.publish(Twist())
+            return py_trees.common.Status.SUCCESS
+        elif status == "CANCELLED":
+            if self.blackboard.get("current_goal") is not None or len(self.blackboard.get("goal_queue", [])) > 0:
+                self.node.get_logger().info("BT Orchestrator: Mission cancelled — clearing active goals.")
+                self.blackboard.set("current_goal", None)
+                self.blackboard.set("goal_queue", [])
+            return py_trees.common.Status.SUCCESS
         elif status in ["MISSION_COMPLETE", "IDLE", "ARRIVED"]:
             if self.blackboard.get("current_goal") is not None:
                 self.node.get_logger().info("BT Orchestrator: Waypoint navigation complete.")

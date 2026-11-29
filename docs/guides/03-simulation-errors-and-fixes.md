@@ -1,6 +1,6 @@
 # 03. Simulation Errors & Verified Fixes Playbook
 
-> **Navigation:** [Root README](../../README.md) · [01. Directory & Scripts](01-directory-and-scripts.md) · [02. Simulation Workflow](02-simulation-workflow.md) · **03. Simulation Errors & Fixes** · [04. Hardware Setup & Pi](04-hardware-setup-and-pi-workflow.md) · [05. Hardware Mapping & Nav](05-hardware-mapping-and-navigation.md) · [06. Web Dashboard, Bridge & ML](06-web-dashboard-bridge-and-ml.md)
+> **Navigation:** [Root README](../../README.md) · [01. Directory & Scripts](01-directory-and-scripts.md) · [02. Simulation Workflow](02-simulation-workflow.md) · **03. Simulation Errors & Fixes** · [04. Hardware Setup & Pi](04-hardware-setup-and-pi-workflow.md) · [05. Hardware Mapping & Nav](05-hardware-mapping-and-navigation.md) · [06. Web Dashboard, Bridge & ML](06-web-dashboard-bridge-and-ml.md) · [07. Motor FF & Drift Detection ML](07-motor-feedforward-and-drift-detection-ml.md) · [08. LiDAR Obstacle ML & Prediction](08-lidar-obstacle-ml-and-prediction.md) · [09. RL Adaptive MPPI Tuner](09-rl-adaptive-mppi-tuner.md)
 
 This playbook documents verified simulation, build, Nav2 Jazzy, `explore_lite`, DDS, bridge, and test issues observed in this repository, along with their root causes and implemented fixes. For historical Gazebo Classic → Harmonic migration details, see [`docs/project_migration_and_troubleshooting.md`](../project_migration_and_troubleshooting.md).
 

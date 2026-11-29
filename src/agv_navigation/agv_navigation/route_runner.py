@@ -3,7 +3,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data, QoSProfile, QoSDurabilityPolicy, QoSHistoryPolicy, QoSReliabilityPolicy
 from ament_index_python.packages import get_package_share_directory
 from nav_msgs.msg import Odometry, Path, OccupancyGrid
-from geometry_msgs.msg import Twist, PoseStamped, Point
+from geometry_msgs.msg import Twist, PoseStamped, Point, PoseWithCovarianceStamped
 from std_msgs.msg import String, Bool
 from sensor_msgs.msg import LaserScan
 from visualization_msgs.msg import Marker, MarkerArray
@@ -26,11 +26,16 @@ from agv_navigation.map_paths import (
     resolve_map_image_from_yaml,
     resolve_map_yaml,
 )
+from agv_navigation.ml_control import (
+    MPPITunerRuntime,
+    build_tuner_observation,
+)
 from agv_navigation.ml_perception import (
     CLASS_CLUTTER,
     CLASS_NAMES,
     CLASS_PERSON,
     CLASS_WALL,
+    DriftDetectorRuntime,
     PerceptionPipeline,
 )
 
@@ -48,9 +53,15 @@ class RouteRunner(Node):
         self.obs_marker_pub = self.create_publisher(MarkerArray, '/agv_obstacle_markers', 10)
         self.obs_alert_pub = self.create_publisher(String, '/obstacle_alert', 10)
         self.ml_obs_pub = self.create_publisher(String, '/agv_obstacles_ml', 10)
+        self.health_ml_pub = self.create_publisher(String, '/agv_health_ml', 10)
+        self.mppi_tuner_pub = self.create_publisher(String, '/agv_mppi_tuner', 10)
+        self._last_tuner_pub_time = 0.0
 
         # Subscribers
         self.odom_sub = self.create_subscription(Odometry, '/odometry/filtered', self.odom_callback, 10)
+        self.amcl_sub = self.create_subscription(
+            PoseWithCovarianceStamped, '/amcl_pose', self._amcl_pose_callback, 10
+        )
         self.goal_sub = self.create_subscription(PoseStamped, '/goal_pose', self.goal_callback, 10)
         self.goal_sub_alt = self.create_subscription(PoseStamped, '/goal', self.goal_callback, 10)
         self.goal_sub_mb = self.create_subscription(PoseStamped, '/move_base_simple/goal', self.goal_callback, 10)
@@ -145,6 +156,7 @@ class RouteRunner(Node):
         self._estop_active = False
         self.actual_w = 0.0
         self._is_pivoting = False
+        self.last_pub_v = 0.0
         self.last_pub_w = 0.0
 
         # Diagnostic rate-limiters & tracking
@@ -247,6 +259,11 @@ class RouteRunner(Node):
         self.critical_proximity = float(self.get_parameter('critical_proximity').value)
         self.goal_arrival_tolerance = float(self.get_parameter('goal_arrival_tolerance').value)
 
+        # Immutable nominal speed & lookahead ceilings for safe temporary drift derating
+        self._base_v_max = self.v_max
+        self._base_cruise_v = self.cruise_linear_speed
+        self._base_lookahead_dist = self.lookahead_dist
+
         # Final Goal Coordinates for precise lead-out navigation
         self.final_goal_x = None
         self.final_goal_y = None
@@ -272,18 +289,30 @@ class RouteRunner(Node):
         self.dt = 0.1                  # 10 Hz
         default_horizon = 20 if self.use_sim_time else 15
         self.declare_parameter('enable_ml_perception', True)
+        self.declare_parameter('enable_ml_drift', True)
+        self.declare_parameter('enable_rl_mppi_tuner', True)
         self.declare_parameter('prediction_horizon_steps', default_horizon)
         self.declare_parameter('classifier_model_path', '')
         self.declare_parameter('predictor_model_path', '')
+        self.declare_parameter('drift_model_path', '')
+        self.declare_parameter('mppi_tuner_model_path', '')
         self.declare_parameter('person_social_margin', 0.16 if self.use_sim_time else 0.12)
 
         self.enable_ml_perception = bool(self.get_parameter('enable_ml_perception').value)
+        self.enable_ml_drift = bool(self.get_parameter('enable_ml_drift').value)
+        self.enable_rl_mppi_tuner = bool(self.get_parameter('enable_rl_mppi_tuner').value)
         self.horizon = max(10, int(self.get_parameter('prediction_horizon_steps').value))
         self.person_social_margin = float(self.get_parameter('person_social_margin').value)
         self.num_samples = 80
 
         clf_path = self._resolve_ml_model_path('classifier_model_path', 'obstacle_classifier.npz')
         pred_path = self._resolve_ml_model_path('predictor_model_path', 'trajectory_predictor.npz')
+        drift_path = (
+            self._resolve_ml_model_path('drift_model_path', 'drift_detector.npz')
+            if self.enable_ml_drift
+            else None
+        )
+        tuner_path = self._resolve_ml_model_path('mppi_tuner_model_path', 'mppi_tuner_policy.npz')
         self.perception = PerceptionPipeline(
             classifier_path=clf_path,
             predictor_path=pred_path,
@@ -291,6 +320,8 @@ class RouteRunner(Node):
             dt=self.dt,
             enable_ml=self.enable_ml_perception,
         )
+        self.drift_detector = DriftDetectorRuntime(drift_path)
+        self.mppi_tuner = MPPITunerRuntime(tuner_path)
         if self._static_occ_grid is not None:
             self.perception.update_map(
                 self._static_occ_grid,
@@ -301,7 +332,12 @@ class RouteRunner(Node):
         self.get_logger().info(
             f"[ML_PERCEPTION] Enabled={self.enable_ml_perception} | Horizon={self.horizon * self.dt:.1f}s ({self.horizon} steps) | "
             f"Classifier={'LOADED' if self.perception.classifier.loaded else 'FALLBACK'} | "
-            f"Predictor={'LOADED' if self.perception.predictor.loaded else 'KF_FALLBACK'}"
+            f"Predictor={'LOADED' if self.perception.predictor.loaded else 'KF_FALLBACK'} | "
+            f"Drift={'LOADED:' + self.drift_detector.model_type if self.drift_detector.loaded else 'HEURISTIC'}"
+        )
+        self.get_logger().info(
+            f"[ML_CONTROL] Enabled={self.enable_rl_mppi_tuner} | "
+            f"Tuner={'LOADED' if self.mppi_tuner.loaded else 'NOMINAL_FALLBACK'}"
         )
 
         # MPPI Noise covariance
@@ -323,6 +359,12 @@ class RouteRunner(Node):
         self.w_cross_track_nominal = 8.0
         self.w_cross_track_evasion = 2.0   # Soften centerline tracking during active evasion to glide smoothly past obstacles
         self.w_cross_track = self.w_cross_track_nominal
+
+        # Immutable nominal MPPI cost & repulsion weights for safe adaptive tuning restoration
+        self._base_w_heading = self.w_heading
+        self._base_w_cross_track = self.w_cross_track_nominal
+        self._base_static_repulsive_dist = self.static_repulsive_dist
+        self._base_static_w_repulsive = self.static_w_repulsive
 
         # Distance-gated evasion: only relax w_cross_track for obstacles within this range
         self.evasion_range = default_evasion_r       # metres
@@ -349,6 +391,14 @@ class RouteRunner(Node):
         # Localization Verification & LiDAR-vs-Odom Wheel-Slip Safety Guards
         self._loc_status = None
         self._odom_pose = None
+        self._ekf_vx = 0.0
+        self._ekf_wz = 0.0
+        self._amcl_cov_xx = 0.0
+        self._amcl_cov_yy = 0.0
+        self._amcl_cov_yaw = 0.0
+        self._has_amcl_pose = False
+        self._latest_min_scan = 99.0
+        self._latest_valid_beams = 0
         self._latest_scan_local = None
         self._slip_anchor_odom = None
         self._slip_anchor_scan = None
@@ -356,6 +406,15 @@ class RouteRunner(Node):
         self._slip_strikes = 0
         self._map_mismatch_strikes = 0
         self._last_map_check_time = 0.0
+
+        # ML Drift & Slip runtime state
+        self._drift_warn_ticks = 0
+        self._drift_fault_ticks = 0
+        self._drift_ok_since = None
+        self._drift_derated = False
+        self._last_drift_warn_log_time = 0.0
+        self._active_drift_alert_msg = ""
+        self._health_reset_published = True
 
         # Control timer
         self.control_timer = self.create_timer(self.dt, self.control_loop)
@@ -383,19 +442,41 @@ class RouteRunner(Node):
                 return c
         return None
 
+    def _restore_nominal_mppi_params(self, restore_cross_track: bool = True):
+        """Restore nominal MPPI parameters, preserving drift-derated speed/lookahead caps if active."""
+        self.w_heading = self._base_w_heading
+        if restore_cross_track:
+            self.w_cross_track = self._base_w_cross_track
+        self.static_repulsive_dist = self._base_static_repulsive_dist
+        self.static_w_repulsive = self._base_static_w_repulsive
+        if self._drift_derated:
+            self.v_max = self._base_v_max * 0.65
+            self.cruise_linear_speed = self._base_cruise_v * 0.65
+            self.lookahead_dist = min(self._base_lookahead_dist, max(0.18, self._base_lookahead_dist * 0.80))
+        else:
+            self.cruise_linear_speed = self._base_cruise_v
+            self.lookahead_dist = self._base_lookahead_dist
+
     def _reload_ml_models_cb(self, msg: String):
-        """Hot-reload newly trained ML classifier & trajectory predictor weights without restarting node."""
+        """Hot-reload newly trained ML classifier, trajectory predictor, drift & MPPI tuner weights."""
         try:
             clf_path = self._resolve_ml_model_path('classifier_model_path', 'obstacle_classifier.npz')
             pred_path = self._resolve_ml_model_path('predictor_model_path', 'trajectory_predictor.npz')
+            drift_path = self._resolve_ml_model_path('drift_model_path', 'drift_detector.npz')
+            tuner_path = self._resolve_ml_model_path('mppi_tuner_model_path', 'mppi_tuner_policy.npz')
             if clf_path and self.enable_ml_perception:
                 self.perception.classifier.load(clf_path)
             if pred_path and self.enable_ml_perception:
                 self.perception.predictor.load(pred_path)
+            if drift_path and self.enable_ml_drift:
+                self.drift_detector.load(drift_path)
+            self.mppi_tuner.reload(tuner_path)
             self.get_logger().info(
                 f"[ML_PERCEPTION] Hot-reloaded models ({msg.data}) | "
                 f"Classifier={self.perception.classifier.model_type if self.perception.classifier.loaded else 'FALLBACK'} | "
-                f"Predictor={'LOADED' if self.perception.predictor.loaded else 'KF_FALLBACK'}"
+                f"Predictor={'LOADED' if self.perception.predictor.loaded else 'KF_FALLBACK'} | "
+                f"Drift={'LOADED:' + self.drift_detector.model_type if self.drift_detector.loaded else 'HEURISTIC'} | "
+                f"Tuner={'LOADED' if self.mppi_tuner.loaded else 'NOMINAL_FALLBACK'}"
             )
         except Exception as e:
             self.get_logger().warn(f"[ML_PERCEPTION] Hot-reload failed: {e}")
@@ -550,6 +631,9 @@ class RouteRunner(Node):
         self._slip_anchor_odom = None
         self._slip_anchor_scan = None
         self._slip_strikes = 0
+        self._reset_ml_drift_state(restore_limits=True, clear_alert=False)
+        self._restore_nominal_mppi_params()
+        self.mppi_tuner.reset()
         self.state = "IDLE"
         self._stop_robot()
         self.publish_active_path()
@@ -570,11 +654,17 @@ class RouteRunner(Node):
             self.state = "IDLE"
             self.path_plan = []
             self.goal_queue = []
+            self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
+            self._restore_nominal_mppi_params()
+            self.mppi_tuner.reset()
             self._stop_robot()
             self._publish_agv_state("ESTOP")
             self.get_logger().warn("[APP_BRIDGE] E-STOP received — navigation halted.")
         else:
             self._estop_active = False
+            self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
+            self._restore_nominal_mppi_params()
+            self.mppi_tuner.reset()
             self._publish_agv_state("IDLE")
             self.get_logger().info("[APP_BRIDGE] E-STOP cleared.")
 
@@ -582,6 +672,7 @@ class RouteRunner(Node):
         """Crisp immediate stop resetting command slew rates."""
         self.last_cmd_v = 0.0
         self.last_cmd_w = 0.0
+        self.last_pub_v = 0.0
         self.last_pub_w = 0.0
         self.last_target_v = 0.0
         self.last_target_w = 0.0
@@ -663,9 +754,19 @@ class RouteRunner(Node):
             # NEVER fall back to raw odom coordinates which have an arbitrary origin!
             return self.odom_ready
 
+    def _amcl_pose_callback(self, msg: PoseWithCovarianceStamped):
+        """Capture AMCL localization pose covariance for ML drift & slip detection."""
+        cov = msg.pose.covariance
+        self._amcl_cov_xx = float(cov[0])
+        self._amcl_cov_yy = float(cov[7])
+        self._amcl_cov_yaw = float(cov[35])
+        self._has_amcl_pose = True
+
     def odom_callback(self, msg):
-        # Always capture physical angular velocity for rotation-gated scan filtering
+        # Always capture physical linear & angular velocity for scan filtering and drift detection
         self.actual_w = float(msg.twist.twist.angular.z)
+        self._ekf_vx = float(msg.twist.twist.linear.x)
+        self._ekf_wz = float(msg.twist.twist.angular.z)
         self._odom_pose = (
             float(msg.pose.pose.position.x),
             float(msg.pose.pose.position.y),
@@ -685,6 +786,10 @@ class RouteRunner(Node):
         now = self._now_sec()
         ranges = np.asarray(msg.ranges, dtype=np.float32)
         angles = (msg.angle_min + np.arange(len(ranges)) * msg.angle_increment).astype(np.float32)
+
+        valid_scan_mask = (ranges > float(msg.range_min)) & (ranges < float(msg.range_max)) & np.isfinite(ranges)
+        self._latest_valid_beams = int(np.count_nonzero(valid_scan_mask))
+        self._latest_min_scan = float(np.min(ranges[valid_scan_mask])) if self._latest_valid_beams > 0 else 99.0
 
         # Basic check before perception
         valid_any = np.any((ranges > max(0.08, msg.range_min)) & (ranges < msg.range_max) & np.isfinite(ranges))
@@ -904,9 +1009,16 @@ class RouteRunner(Node):
 
         # Publish /obstacle_alert for bridge_server.py (Flutter & Web UI)
         if nearest_alert is not None:
-            alert_text = f"{nearest_alert.class_name} detected at {nearest_alert_dist:.2f}m ({nearest_alert.speed:.2f} m/s)"
+            obs_alert = f"{nearest_alert.class_name} detected at {nearest_alert_dist:.2f}m ({nearest_alert.speed:.2f} m/s)"
         else:
-            alert_text = ""
+            obs_alert = ""
+
+        if self._active_drift_alert_msg and obs_alert:
+            alert_text = f"{self._active_drift_alert_msg} | {obs_alert}"
+        elif self._active_drift_alert_msg:
+            alert_text = self._active_drift_alert_msg
+        else:
+            alert_text = obs_alert
 
         if alert_text != self._last_obs_alert_text or (now - self._last_obs_alert_pub_time) > 1.0:
             self._last_obs_alert_text = alert_text
@@ -983,6 +1095,9 @@ class RouteRunner(Node):
                 self.node_path = []
                 self.active_detour = None
                 self.state = "IDLE"
+                self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
+                self._restore_nominal_mppi_params()
+                self.mppi_tuner.reset()
                 self._stop_robot()
                 self._publish_agv_state("IDLE")
                 self._publish_mission_progress("CANCELLED")
@@ -1146,6 +1261,9 @@ class RouteRunner(Node):
         self._slip_anchor_scan = None
         self._slip_strikes = 0
         self._map_mismatch_strikes = 0
+        self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
+        self._restore_nominal_mppi_params()
+        self.mppi_tuner.reset()
         self.blocked_edges.clear()
         self.hazard_zones.clear()
 
@@ -1159,6 +1277,8 @@ class RouteRunner(Node):
             if dist_direct < self.goal_arrival_tolerance:
                 self.get_logger().info(f"[BRAIN] Already at target destination ({dist_direct:.3f}m < {self.goal_arrival_tolerance:.2f}m). Arrival complete.")
                 self.state = "IDLE"
+                self._restore_nominal_mppi_params()
+                self.mppi_tuner.reset()
                 self._stop_robot()
                 self._publish_agv_state("ARRIVED")
                 return
@@ -1190,6 +1310,7 @@ class RouteRunner(Node):
 
         self.last_cmd_v = 0.0
         self.last_cmd_w = 0.0
+        self.last_pub_v = 0.0
         self.last_pub_w = 0.0
         self.last_target_v = 0.0
         self.last_target_w = 0.0
@@ -1806,6 +1927,8 @@ class RouteRunner(Node):
             self._recovery_start_time = now
             self._stuck_counter = 0
             self._last_stuck_check_pos = None
+            self._restore_nominal_mppi_params()
+            self.mppi_tuner.reset()
 
             # Pinpoint the hazard location that triggered this recovery
             hazard_pt = None
@@ -1864,6 +1987,8 @@ class RouteRunner(Node):
                 rev_speed = -max(self.min_linear_speed, min(0.08, self.cruise_linear_speed * 0.7))
                 self.last_cmd_v = rev_speed
                 self.last_cmd_w = 0.0
+                self.last_pub_v = rev_speed
+                self.last_pub_w = 0.0
                 cmd = Twist()
                 cmd.linear.x = rev_speed
                 cmd.angular.z = 0.0
@@ -1993,6 +2118,131 @@ class RouteRunner(Node):
             self._map_mismatch_strikes = 0
         return False
 
+    def _publish_health_ml(self, score: float, level: str, cause: str, ch: dict):
+        """Publish structured ML drift/slip diagnostics on /agv_health_ml."""
+        msg = String()
+        msg.data = json.dumps({
+            "score": round(float(score), 4),
+            "level": level,
+            "cause": cause,
+            "model_type": self.drift_detector.model_type,
+            "derated": self._drift_derated,
+            "channels": ch,
+        })
+        self.health_ml_pub.publish(msg)
+
+    def _reset_ml_drift_state(self, restore_limits: bool = True, clear_alert: bool = False):
+        """Reset ML drift sliding buffer & counters, optionally restoring speed limits."""
+        self.drift_detector.reset()
+        self._drift_warn_ticks = 0
+        self._drift_fault_ticks = 0
+        self._drift_ok_since = None
+        if restore_limits and self._drift_derated:
+            self.v_max = self._base_v_max
+            self.cruise_linear_speed = self._base_cruise_v
+            self.lookahead_dist = self._base_lookahead_dist
+            self._drift_derated = False
+        if clear_alert:
+            self._active_drift_alert_msg = ""
+        if not self._health_reset_published:
+            self._publish_health_ml(0.0, "OK", "NONE", {})
+            self._health_reset_published = True
+
+    def _check_ml_drift_and_slip(self, now: float) -> bool:
+        """Evaluate rolling 1.0s ML drift/slip detector with two-tier mitigation."""
+        is_actively_driving = (
+            self.state == "NAVIGATING"
+            and self._recovery_phase is None
+            and (abs(self.last_pub_v) >= 0.02 or abs(self.last_pub_w) >= 0.10)
+        )
+        if not self.enable_ml_drift or not is_actively_driving or self._odom_pose is None:
+            is_yielding = (self.state == "YIELDING")
+            self._reset_ml_drift_state(
+                restore_limits=is_yielding,
+                clear_alert=is_yielding,
+            )
+            return False
+
+        sample15 = np.array([
+            now,
+            self.last_pub_v,
+            self.last_pub_w,
+            self._ekf_vx,
+            self._ekf_wz,
+            self._odom_pose[0],
+            self._odom_pose[1],
+            self.current_x,
+            self.current_y,
+            self.current_yaw,
+            self._amcl_cov_xx,
+            self._amcl_cov_yy,
+            self._amcl_cov_yaw,
+            self._latest_min_scan,
+            float(self._latest_valid_beams),
+        ], dtype=np.float64)
+
+        score, level, cause, ch = self.drift_detector.push_and_evaluate(sample15)
+        self._health_reset_published = False
+
+        if level in ("WARN", "FAULT"):
+            self._drift_warn_ticks += 1
+            self._drift_ok_since = None
+        else:
+            self._drift_warn_ticks = 0
+            self._drift_fault_ticks = 0
+            if self._drift_derated:
+                if self._drift_ok_since is None:
+                    self._drift_ok_since = now
+                elif (now - self._drift_ok_since) >= 1.5:
+                    self.v_max = self._base_v_max
+                    self.cruise_linear_speed = self._base_cruise_v
+                    self.lookahead_dist = self._base_lookahead_dist
+                    self._drift_derated = False
+                    self._active_drift_alert_msg = ""
+                    self._drift_ok_since = None
+                    self.get_logger().info(
+                        "[ML_DRIFT] Drift/slip cleared for 1.5s — restored nominal speed & lookahead limits."
+                    )
+
+        if level == "FAULT":
+            self._drift_fault_ticks += 1
+        else:
+            self._drift_fault_ticks = 0
+
+        if self._drift_warn_ticks >= 5:
+            self.v_max = self._base_v_max * 0.65
+            self.cruise_linear_speed = self._base_cruise_v * 0.65
+            self.lookahead_dist = min(self._base_lookahead_dist, max(0.18, self._base_lookahead_dist * 0.80))
+            self._drift_derated = True
+            self._active_drift_alert_msg = f"DRIFT_{level}: {cause} (score={score:.2f})"
+            if (now - self._last_drift_warn_log_time) >= 1.5:
+                self._last_drift_warn_log_time = now
+                self.get_logger().warn(
+                    f"[ML_DRIFT] {level} ({cause}, score={score:.2f}) — derating speed to 65% "
+                    f"(v_max={self.v_max:.2f}m/s, lookahead={self.lookahead_dist:.2f}m) | {ch}"
+                )
+
+        self._publish_health_ml(score, level, cause, ch)
+
+        if self._drift_fault_ticks >= 12 and ch:
+            phys_corroborated = (
+                abs(ch.get('disp_ratio_1s', 0.0)) > 0.45
+                or ch.get('disp_diff_1s', 0.0) > 0.08
+                or ch.get('yaw_res_1s', 0.0) > 0.30
+                or ch.get('amcl_cov_pos', 0.0) > 0.25
+                or ch.get('amcl_cov_yaw', 0.0) > 0.45
+            )
+            if phys_corroborated:
+                fault_code = 'WHEEL_SLIP' if cause == 'SLIP_SUSPECT' else 'MAP_MISMATCH'
+                self._active_drift_alert_msg = f"FAULT_{fault_code}: {cause} (score={score:.2f})"
+                self._halt_with_fault(
+                    fault_code,
+                    f"ML drift/slip fault ({cause}, score={score:.2f}, ticks={self._drift_fault_ticks}, ch={ch}).",
+                )
+                return True
+
+        return False
+
     def control_loop(self):
         if self._estop_active:
             self._stop_robot()
@@ -2002,10 +2252,17 @@ class RouteRunner(Node):
             self._slip_anchor_odom = None
             self._slip_anchor_scan = None
             self._slip_strikes = 0
+            self._reset_ml_drift_state(restore_limits=True, clear_alert=False)
+            self._restore_nominal_mppi_params()
+            self.mppi_tuner.reset()
             return
 
         now = self._now_sec()
-        if self._check_wheel_slip() or self._check_runtime_map_consistency(now):
+        if (
+            self._check_wheel_slip()
+            or self._check_runtime_map_consistency(now)
+            or self._check_ml_drift_and_slip(now)
+        ):
             return
         self.restore_unblocked_edges()
 
@@ -2040,6 +2297,9 @@ class RouteRunner(Node):
             self._stop_robot()
             self.state = "IDLE"
             self.active_detour = None
+            self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
+            self._restore_nominal_mppi_params()
+            self.mppi_tuner.reset()
             self._publish_agv_state("ARRIVED")
             if self.goal_queue:
                 # More goals remain — dequeue and navigate to next waypoint
@@ -2087,6 +2347,7 @@ class RouteRunner(Node):
         (target_x, target_y, target_theta), target_idx = self.get_lookahead_target(lookahead_dist=self.lookahead_dist)
 
         # Continuous Path Deviation Monitoring & Milestone Node Tracking
+        cross_track_err = 0.0
         if len(self.path_plan) > 0:
             s_min = max(0, self.current_target_index - 5)
             s_max = min(len(self.path_plan), self.current_target_index + 12)
@@ -2173,6 +2434,108 @@ class RouteRunner(Node):
         # Calculate vector heading from current robot pose to lookahead target
         target_heading = math.atan2(target_y - self.current_y, target_x - self.current_x)
         heading_error = math.atan2(math.sin(target_heading - self.current_yaw), math.cos(target_heading - self.current_yaw))
+
+        # --- RL Adaptive MPPI Meta-Controller ---
+        left_clear, right_clear = self._compute_lateral_corridor_clearances(target_heading)
+        path_curvature = 0.0
+        n_plan = len(self.path_plan)
+        if n_plan > 1:
+            curv_a = max(0, min(self.current_target_index, n_plan - 1))
+            curv_b = min(n_plan - 1, curv_a + 8)
+            if curv_b > curv_a:
+                ya = float(self.path_plan[curv_a][2])
+                yb = float(self.path_plan[curv_b][2])
+                path_curvature = abs(math.atan2(math.sin(yb - ya), math.cos(yb - ya)))
+
+        nearest_dyn_dist = 99.0
+        min_cpa = 99.0
+        if len(self.dynamic_obstacles) > 0:
+            check_n = min(12, self.horizon)
+            t_vec = np.arange(1, check_n + 1, dtype=np.float32) * self.dt
+            nom_v = max(self.min_linear_speed, self._base_cruise_v * 0.7)
+            ego_x = self.current_x + nom_v * math.cos(self.current_yaw) * t_vec
+            ego_y = self.current_y + nom_v * math.sin(self.current_yaw) * t_vec
+            for dob in self.dynamic_obstacles:
+                d_obs = math.hypot(float(dob['pos'][0]) - self.current_x, float(dob['pos'][1]) - self.current_y)
+                if d_obs < nearest_dyn_dist:
+                    nearest_dyn_dist = d_obs
+                pred_traj = dob.get('pred_traj')
+                if pred_traj is not None and len(pred_traj) > 0:
+                    n_p = min(check_n, len(pred_traj))
+                    cpa = float(np.min(np.hypot(pred_traj[:n_p, 0] - ego_x[:n_p], pred_traj[:n_p, 1] - ego_y[:n_p])))
+                else:
+                    obs_vel = dob.get('vel', (0.0, 0.0))
+                    px = float(dob['pos'][0]) + float(obs_vel[0]) * t_vec
+                    py = float(dob['pos'][1]) + float(obs_vel[1]) * t_vec
+                    cpa = float(np.min(np.hypot(px - ego_x, py - ego_y)))
+                if cpa < min_cpa:
+                    min_cpa = cpa
+
+        if (
+            self.enable_rl_mppi_tuner
+            and self.mppi_tuner.loaded
+            and self.state == "NAVIGATING"
+            and self._recovery_phase is None
+        ):
+            obs = build_tuner_observation(
+                scan_local=self._latest_scan_local,
+                left_clear=left_clear,
+                right_clear=right_clear,
+                heading_error=heading_error,
+                path_curvature=path_curvature,
+                dist_to_final=dist_to_final,
+                cross_track_err=cross_track_err,
+                last_pub_v=self.last_pub_v,
+                last_pub_w=self.last_pub_w,
+                base_v_max=self._base_v_max,
+                base_w_max=self.w_max,
+                nearest_dyn_dist=nearest_dyn_dist,
+                min_cpa=min_cpa,
+            )
+            tuned = self.mppi_tuner.step(
+                obs,
+                base_cruise_v=self._base_cruise_v,
+                base_v_max=self._base_v_max,
+                base_lookahead=self._base_lookahead_dist,
+                base_w_cross_track=self._base_w_cross_track,
+                base_w_heading=self._base_w_heading,
+                base_static_rep_dist=self._base_static_repulsive_dist,
+                base_static_w_rep=self._base_static_w_repulsive,
+                drift_derated=self._drift_derated,
+            )
+            self.cruise_linear_speed = tuned['cruise_linear_speed']
+            self.lookahead_dist = tuned['lookahead_dist']
+            self.w_heading = tuned['w_heading']
+            self.static_repulsive_dist = tuned['static_rep_dist']
+            self.static_w_repulsive = tuned['static_w_rep']
+            if is_evading:
+                self.w_cross_track = min(
+                    tuned['w_cross_track'],
+                    max(self.w_cross_track_evasion, 0.5 * tuned['w_cross_track']),
+                )
+            else:
+                self.w_cross_track = tuned['w_cross_track']
+
+            if (now - self._last_tuner_pub_time) >= 0.5:
+                self._last_tuner_pub_time = now
+                tuner_msg = String()
+                tuner_msg.data = json.dumps({
+                    "active": bool(tuned.get("active", True)),
+                    "model_type": self.mppi_tuner.model_type,
+                    "drift_derated": bool(self._drift_derated),
+                    "is_evading": bool(is_evading),
+                    "cruise_linear_speed": round(float(self.cruise_linear_speed), 4),
+                    "lookahead_dist": round(float(self.lookahead_dist), 4),
+                    "w_cross_track": round(float(self.w_cross_track), 4),
+                    "w_heading": round(float(self.w_heading), 4),
+                    "static_rep_dist": round(float(self.static_repulsive_dist), 4),
+                    "static_w_rep": round(float(self.static_w_repulsive), 4),
+                    "scales": [round(float(s), 4) for s in tuned.get("scales", [])],
+                    "infer_ms": round(float(tuned.get("infer_ms", 0.0)), 4),
+                })
+                self.mppi_tuner_pub.publish(tuner_msg)
+        else:
+            self._restore_nominal_mppi_params(restore_cross_track=False)
 
         # --- MPPI Controller with Predictive Dynamic Rollout ---
         # 1. Sample control sequences
@@ -2603,6 +2966,7 @@ class RouteRunner(Node):
             # Forward motion: snap to minimum reliable moving speed
             pub_v = self.min_linear_speed
 
+        self.last_pub_v = pub_v
         self.last_pub_w = pub_w
 
         twist = Twist()

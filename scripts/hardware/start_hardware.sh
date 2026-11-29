@@ -50,6 +50,9 @@ if [ ! -f "$WS_DIR/install/agv_description/share/agv_description/launch/hardware
    [ "$WS_DIR/src/agv_description/launch/hardware_bringup.launch.py" -nt "$WS_DIR/install/agv_description/share/agv_description/launch/hardware_bringup.launch.py" ] || \
    [ "$WS_DIR/src/agv_description/config/ekf_hardware.yaml" -nt "$WS_DIR/install/agv_description/share/agv_description/config/ekf_hardware.yaml" ] || \
    [ "$WS_DIR/src/agv_description/config/mapper_params_hardware.yaml" -nt "$WS_DIR/install/agv_description/share/agv_description/config/mapper_params_hardware.yaml" ] || \
+   ( [ -f "$WS_DIR/src/agv_description/config/motor_feedforward.json" ] && \
+     ( [ ! -f "$WS_DIR/install/agv_description/share/agv_description/config/motor_feedforward.json" ] || \
+       [ "$WS_DIR/src/agv_description/config/motor_feedforward.json" -nt "$WS_DIR/install/agv_description/share/agv_description/config/motor_feedforward.json" ] ) ) || \
    [ "$WS_DIR/src/agv_description/scripts/amr_hardware_drive_node.py" -nt "$WS_DIR/install/agv_description/lib/agv_description/amr_hardware_drive_node.py" ] || \
    [ "$WS_DIR/src/agv_description/scripts/amr_imu_node.py" -nt "$WS_DIR/install/agv_description/lib/agv_description/amr_imu_node.py" ] || \
    [ "$WS_DIR/src/agv_description/scripts/amr_lidar_node.py" -nt "$WS_DIR/install/agv_description/lib/agv_description/amr_lidar_node.py" ]; then

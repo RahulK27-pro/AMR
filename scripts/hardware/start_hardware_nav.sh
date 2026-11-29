@@ -60,12 +60,23 @@ fi
 if [ ! -f "$WS_DIR/install/agv_navigation/lib/agv_navigation/route_runner" ]; then
     NEEDS_BUILD=1
 else
-    for pyf in "$WS_DIR"/src/agv_navigation/agv_navigation/*.py; do
+    for pyf in "$WS_DIR"/src/agv_navigation/agv_navigation/*.py "$WS_DIR"/src/agv_navigation/agv_navigation/ml_perception/*.py; do
+        [ -f "$pyf" ] || continue
         if [ "$pyf" -nt "$WS_DIR/install/agv_navigation/lib/agv_navigation/route_runner" ]; then
             NEEDS_BUILD=1
             break
         fi
     done
+    if [ "$NEEDS_BUILD" = "0" ]; then
+        for mf in "$WS_DIR"/src/agv_navigation/models/*.npz; do
+            [ -f "$mf" ] || continue
+            INST_MF="$WS_DIR/install/agv_navigation/share/agv_navigation/models/$(basename "$mf")"
+            if [ ! -e "$INST_MF" ] || [ "$mf" -nt "$INST_MF" ]; then
+                NEEDS_BUILD=1
+                break
+            fi
+        done
+    fi
 fi
 if [ "$NEEDS_BUILD" = "1" ]; then
     echo "[INFO] Updating package installation..."

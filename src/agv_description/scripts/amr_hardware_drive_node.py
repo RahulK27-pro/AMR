@@ -27,7 +27,9 @@ Topics:
   - Broadcasts: odom -> base_link TF (optional, default false when EKF is active)
 """
 
+import json
 import math
+import os
 import sys
 import time
 import rclpy
@@ -40,7 +42,7 @@ except ImportError:
 from geometry_msgs.msg import Twist, TransformStamped, Quaternion
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 from tf2_ros import TransformBroadcaster
 
 # GPIO Pinout
@@ -101,6 +103,9 @@ class AMRHardwareDriveNode(Node):
         self.declare_parameter('swap_encoders', False)
         self.declare_parameter('invert_odom_yaw', False)
         self.declare_parameter('invert_odom_linear', True)
+        self.declare_parameter('use_ml_feedforward', True)
+        self.declare_parameter('ff_model_path', '')
+        self.declare_parameter('motor_telemetry_rate', 20.0)
 
         # Read Parameters
         self.r = self.get_parameter('wheel_radius').value
@@ -124,6 +129,9 @@ class AMRHardwareDriveNode(Node):
         self.swap_encoders = self.get_parameter('swap_encoders').value
         self.invert_odom_yaw = self.get_parameter('invert_odom_yaw').value
         self.invert_odom_linear = self.get_parameter('invert_odom_linear').value
+        self.use_ml_feedforward = bool(self.get_parameter('use_ml_feedforward').value)
+        self.ff_model_path_param = str(self.get_parameter('ff_model_path').value).strip()
+        self.motor_telemetry_rate = max(1.0, float(self.get_parameter('motor_telemetry_rate').value))
 
         self.meters_per_tick = (2.0 * math.pi * self.r) / self.ticks_per_rev
 
@@ -151,16 +159,29 @@ class AMRHardwareDriveNode(Node):
         self.last_cmd_time = self.get_clock().now()
         self._watchdog_stopped = True
 
-        # Closed-loop per-wheel PI controller state
+        # Closed-loop per-wheel PI + ML residual feedforward state
         self.target_vx = 0.0
         self.target_wz = 0.0
+        self.target_v_l = 0.0
+        self.target_v_r = 0.0
         self.active_duty_l = 0.0
         self.active_duty_r = 0.0
         self._last_motor_log_sec = 0.0
+        self._last_telemetry_sec = 0.0
+        self._telemetry_period = 1.0 / self.motor_telemetry_rate
         self._wheel_pi = {
-            'left':  {'v_filt': 0.0, 'integ': 0.0, 'prev_sign': 0},
-            'right': {'v_filt': 0.0, 'integ': 0.0, 'prev_sign': 0},
+            'left':  {
+                'v_filt': 0.0, 'integ': 0.0, 'prev_sign': 0,
+                'prev_target_v': 0.0, 'slow_integ_bias': 0.0, 'last_ff': 0.0,
+            },
+            'right': {
+                'v_filt': 0.0, 'integ': 0.0, 'prev_sign': 0,
+                'prev_target_v': 0.0, 'slow_integ_bias': 0.0, 'last_ff': 0.0,
+            },
         }
+        self.ml_ff_active = False
+        self._ff_model = None
+        self._load_ff_model()
 
         # Hardware Initialization (lgpio)
         self.chip = None
@@ -185,6 +206,7 @@ class AMRHardwareDriveNode(Node):
         )
         self.odom_pub = self.create_publisher(Odometry, '/odom', 10)
         self.joint_pub = self.create_publisher(JointState, '/joint_states', 10)
+        self.motor_telemetry_pub = self.create_publisher(String, '/motor_telemetry', 10)
         self.tf_broadcaster = TransformBroadcaster(self) if self.publish_tf else None
 
         # Timer for Odometry & Watchdog (50 Hz)
@@ -275,6 +297,150 @@ class AMRHardwareDriveNode(Node):
         self.right_ticks += delta
         self.right_state = new_state
 
+    # ── Pure-Python ML Feedforward Loader & Evaluator (Zero NumPy) ─────────
+    def _resolve_ff_model_path(self):
+        if self.ff_model_path_param:
+            if os.path.exists(self.ff_model_path_param):
+                return self.ff_model_path_param
+            self.get_logger().warn(
+                f"[ML_FF] Explicit ff_model_path '{self.ff_model_path_param}' not found; falling back to linear feedforward."
+            )
+            return None
+        candidates = []
+        try:
+            from ament_index_python.packages import get_package_share_directory
+            candidates.append(os.path.join(get_package_share_directory('agv_description'), 'config', 'motor_feedforward.json'))
+        except Exception:
+            pass
+        env_ws = os.environ.get('AMR_WS', '').strip()
+        if env_ws:
+            candidates.append(os.path.join(env_ws, 'src', 'agv_description', 'config', 'motor_feedforward.json'))
+        candidates.append(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'config', 'motor_feedforward.json'))
+        candidates.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config', 'motor_feedforward.json'))
+        candidates.append(os.path.expanduser('~/AMR/AMR-main/src/agv_description/config/motor_feedforward.json'))
+        candidates.append(os.path.expanduser('~/AMR/src/agv_description/config/motor_feedforward.json'))
+        for c in candidates:
+            if os.path.exists(c):
+                return c
+        return None
+
+    @staticmethod
+    def _orient_matrix(mat, out_dim: int, in_dim: int):
+        if len(mat) == out_dim and len(mat[0]) == in_dim:
+            return [[float(v) for v in row] for row in mat]
+        if len(mat) == in_dim and len(mat[0]) == out_dim:
+            return [[float(mat[r][c]) for r in range(in_dim)] for c in range(out_dim)]
+        raise ValueError(f"Expected ({out_dim}, {in_dim}) matrix, got ({len(mat)}, {len(mat[0]) if mat else 0})")
+
+    def _load_ff_model(self):
+        self.ml_ff_active = False
+        self._ff_model = None
+        if not self.use_ml_feedforward:
+            self.get_logger().info("[ML_FF] Disabled by parameter (use_ml_feedforward=False); using linear feedforward.")
+            return
+        model_path = self._resolve_ff_model_path()
+        if not model_path:
+            self.get_logger().info("[ML_FF] motor_feedforward.json not found; falling back to linear feedforward.")
+            return
+        try:
+            with open(model_path, 'r') as f:
+                cfg = json.load(f)
+
+            mean = [float(v) for v in (cfg.get('mean') or cfg.get('feat_mean') or cfg.get('input_mean') or [0.0] * 7)]
+            std = [max(1e-5, float(v)) for v in (cfg.get('std') or cfg.get('feat_std') or cfg.get('input_std') or [1.0] * 7)]
+            if len(mean) != 7 or len(std) != 7:
+                raise ValueError(f"Expected 7-dim normalization vectors, got {len(mean)} and {len(std)}")
+
+            if 'layers' in cfg and isinstance(cfg['layers'], list) and len(cfg['layers']) == 3:
+                raw_layers = [(l['weight'], l['bias']) for l in cfg['layers']]
+            else:
+                key_triples = [
+                    (('w1', 'b1'), ('w2', 'b2'), ('w3', 'b3')),
+                    (('fc1_w', 'fc1_b'), ('fc2_w', 'fc2_b'), ('fc3_w', 'fc3_b')),
+                    (('W1', 'b1'), ('W2', 'b2'), ('W3', 'b3')),
+                ]
+                raw_layers = None
+                for t in key_triples:
+                    if all(wk in cfg and bk in cfg for wk, bk in t):
+                        raw_layers = [(cfg[wk], cfg[bk]) for wk, bk in t]
+                        break
+                if raw_layers is None:
+                    raise ValueError("Missing 7->16->8->1 MLP layer weights in motor_feedforward.json")
+
+            dims = None
+            hidden_dims = cfg.get('hidden_dims')
+            if isinstance(hidden_dims, list) and len(hidden_dims) == 2:
+                h1, h2 = int(hidden_dims[0]), int(hidden_dims[1])
+                dims = ((h1, 7), (h2, h1), (1, h2))
+            else:
+                h1 = len(raw_layers[0][1])
+                h2 = len(raw_layers[1][1])
+                if h1 > 0 and h2 > 0:
+                    dims = ((h1, 7), (h2, h1), (1, h2))
+            if dims is None:
+                raise ValueError("Invalid hidden layer dimensions in motor_feedforward.json")
+
+            layers = []
+            for (w_raw, b_raw), (out_d, in_d) in zip(raw_layers, dims):
+                w_mat = self._orient_matrix(w_raw, out_d, in_d)
+                b_vec = [float(v) for v in b_raw]
+                if len(b_vec) != out_d:
+                    raise ValueError(f"Expected bias len {out_d}, got {len(b_vec)}")
+                layers.append((w_mat, b_vec))
+
+            feat_names = cfg.get('feature_names')
+            if isinstance(feat_names, list) and len(feat_names) == 7:
+                feat_names = [str(x).lower() for x in feat_names]
+            else:
+                feat_names = None
+
+            has_tanh_residual = 'residual_bound' in cfg
+            still_sigma = float(cfg.get('still_blend_sigma', 0.0))
+            ff_off_cfg = float(cfg.get('ff_offset', cfg.get('anchor_offset', self.ff_offset)))
+            ff_slp_cfg = float(cfg.get('ff_slope', cfg.get('anchor_slope', self.ff_slope)))
+
+            self._ff_model = {
+                'mean': mean,
+                'std': std,
+                'layers': layers,
+                'hidden_dims': [dims[0][0], dims[1][0]],
+                'has_tanh_residual': has_tanh_residual,
+                'residual_bound': max(0.0, float(cfg.get('residual_bound', 15.0))),
+                'ff_offset': ff_off_cfg,
+                'ff_slope': ff_slp_cfg,
+                'anchor_offset': float(cfg.get('anchor_offset', ff_off_cfg)),
+                'anchor_slope': float(cfg.get('anchor_slope', ff_slp_cfg)),
+                'anchor_breakaway': float(cfg.get('anchor_breakaway', cfg.get('breakaway_pwm', self.breakaway_pwm))),
+                'residual_clip': max(0.0, float(cfg.get('residual_clip', 4.5))),
+                'max_pwm_cap_cfg': float(cfg.get('max_pwm_cap', self.max_pwm_cap)),
+                'still_blend_sigma': still_sigma,
+                'feature_names': feat_names,
+            }
+            self.ml_ff_active = True
+            self.get_logger().info(
+                f"[ML_FF] Loaded pure-Python 7->{dims[0][0]}->{dims[1][0]}->1 feedforward model "
+                f"({cfg.get('selected_model', 'MLP')}) from {model_path}"
+            )
+        except Exception as e:
+            self._ff_model = None
+            self.ml_ff_active = False
+            self.get_logger().warn(f"[ML_FF] Failed to load {model_path} ({e}); falling back to linear feedforward.")
+
+    def _eval_ff_mlp(self, raw_feats) -> float:
+        m = self._ff_model
+        x = [(v - mu) / sd for v, mu, sd in zip(raw_feats, m['mean'], m['std'])]
+        layers = m['layers']
+        for layer_idx, (w_mat, b_vec) in enumerate(layers):
+            relu = (layer_idx < len(layers) - 1)
+            nxt = []
+            for row, bias in zip(w_mat, b_vec):
+                acc = bias
+                for xi, wi in zip(x, row):
+                    acc += xi * wi
+                nxt.append(acc if (not relu or acc > 0.0) else 0.0)
+            x = nxt
+        return float(x[0])
+
     # ── Motor Driver Output (50 Hz Per-Wheel Closed-Loop PI) ───────────────
     def _compute_wheel_duty(self, side: str, target_v: float, dt: float) -> float:
         """Compute closed-loop PWM duty (%) for one wheel from filtered encoder velocity."""
@@ -282,6 +448,8 @@ class AMRHardwareDriveNode(Node):
         if abs(target_v) < 0.005:
             st['integ'] = 0.0
             st['prev_sign'] = 0
+            st['prev_target_v'] = 0.0
+            st['last_ff'] = 0.0
             return 0.0
 
         sign = 1 if target_v >= 0.0 else -1
@@ -293,17 +461,81 @@ class AMRHardwareDriveNode(Node):
         speed_tgt = abs(target_v)
         speed_meas = st['v_filt'] if sign > 0 else -st['v_filt']
         err = speed_tgt - speed_meas
+        prev_tgt = st['prev_target_v']
+        dv_tgt = max(-1.5, min(1.5, (speed_tgt - abs(prev_tgt)) / max(0.005, dt)))
 
-        ff = self.ff_offset + self.ff_slope * speed_tgt
-        # Temporary static-friction boost only while rotor is nearly stalled (< 0.008 m/s)
-        kick = max(0.0, min(5.5, self.breakaway_pwm - ff)) if abs(st['v_filt']) < 0.008 else 0.0
+        if self.ml_ff_active and self._ff_model is not None:
+            m = self._ff_model
+            sigma = m['still_blend_sigma']
+            if sigma > 0.0:
+                still_blend = math.exp(-((st['v_filt'] / sigma) ** 2))
+            else:
+                still_blend = max(0.0, min(1.0, (0.015 - abs(st['v_filt'])) / 0.015))
+            side_sign = -1.0 if side == 'left' else 1.0
+            abs_wz_tgt = abs(self.target_wz)
+            slow_bias = max(-0.20, min(0.20, st['slow_integ_bias']))
+            feat_names = m['feature_names']
+            if feat_names is not None:
+                feat_map = {
+                    'side_sign': side_sign,
+                    'speed_tgt': speed_tgt, 'v_tgt': speed_tgt, 'target_speed': speed_tgt,
+                    'abs_v_tgt': speed_tgt, 'v_target': speed_tgt,
+                    'speed_meas': speed_meas, 'v_meas': speed_meas, 'meas_speed': speed_meas,
+                    'v_filt': speed_meas, 'abs_v_meas': abs(speed_meas),
+                    'abs_wz_tgt': abs_wz_tgt, 'abs_wz': abs_wz_tgt,
+                    'dv_tgt': dv_tgt, 'accel_tgt': dv_tgt, 'dv_dt': dv_tgt,
+                    'delta_v_tgt': target_v - prev_tgt,
+                    'still_blend': still_blend, 'stiction_blend': still_blend, 'is_still': still_blend,
+                    'is_right': 1.0 if side == 'right' else 0.0,
+                    'wheel_side': 1.0 if side == 'right' else 0.0,
+                    'side': 1.0 if side == 'right' else 0.0,
+                    'sign': float(sign), 'dir_sign': float(sign), 'direction': float(sign),
+                    'slow_integ_bias': slow_bias,
+                    'integ_bias': slow_bias,
+                    'slow_bias': slow_bias,
+                }
+                if all(fn in feat_map for fn in feat_names):
+                    raw_feats = [feat_map[fn] for fn in feat_names]
+                else:
+                    raw_feats = [
+                        side_sign, speed_tgt, float(sign), abs_wz_tgt,
+                        dv_tgt, still_blend, slow_bias,
+                    ]
+            else:
+                raw_feats = [
+                    side_sign, speed_tgt, float(sign), abs_wz_tgt,
+                    dv_tgt, still_blend, slow_bias,
+                ]
 
-        u_unsat = ff + kick + self.pid_kp * err + self.pid_ki * st['integ']
+            raw_mlp = self._eval_ff_mlp(raw_feats)
+            pwm_ceil = min(self.max_pwm_cap, m['max_pwm_cap_cfg'])
+            if m['has_tanh_residual']:
+                anchor = m['ff_offset'] + m['ff_slope'] * speed_tgt
+                ff_total = max(0.0, min(pwm_ceil, anchor + m['residual_bound'] * math.tanh(raw_mlp)))
+            else:
+                rclip = m['residual_clip']
+                clipped_delta = max(-rclip, min(rclip, raw_mlp))
+                base_anchor = m['anchor_offset'] + m['anchor_slope'] * speed_tgt
+                anchor = base_anchor + max(0.0, m['anchor_breakaway'] - base_anchor) * still_blend
+                ff_total = max(0.0, min(pwm_ceil, anchor + clipped_delta))
+        else:
+            ff = self.ff_offset + self.ff_slope * speed_tgt
+            # Temporary static-friction boost only while rotor is nearly stalled (< 0.008 m/s)
+            kick = max(0.0, min(5.5, self.breakaway_pwm - ff)) if abs(st['v_filt']) < 0.008 else 0.0
+            ff_total = ff + kick
+
+        st['last_ff'] = ff_total
+        st['prev_target_v'] = target_v
+
+        u_unsat = ff_total + self.pid_kp * err + self.pid_ki * st['integ']
         duty = max(0.0, min(self.max_pwm_cap, u_unsat))
 
         # Conditional anti-windup: freeze integrator if saturated in the error direction
         if not ((duty >= self.max_pwm_cap and err > 0.0) or (duty <= 0.0 and err < 0.0)):
             st['integ'] = max(-0.20, min(0.20, st['integ'] + err * dt))
+
+        alpha = dt / (4.0 + dt)
+        st['slow_integ_bias'] = (1.0 - alpha) * st['slow_integ_bias'] + alpha * st['integ']
 
         return duty
 
@@ -315,6 +547,8 @@ class AMRHardwareDriveNode(Node):
 
         v_left = self.target_vx - (self.target_wz * self.L / 2.0)
         v_right = self.target_vx + (self.target_wz * self.L / 2.0)
+        self.target_v_l = v_left
+        self.target_v_r = v_right
 
         # Left Motor: 0 = Forward, 1 = Reverse | Right Motor: 1 = Forward, 0 = Reverse
         dir_left = 0 if v_left >= 0.0 else 1
@@ -346,11 +580,15 @@ class AMRHardwareDriveNode(Node):
     def stop_motors(self):
         self.target_vx = 0.0
         self.target_wz = 0.0
+        self.target_v_l = 0.0
+        self.target_v_r = 0.0
         self.active_duty_l = 0.0
         self.active_duty_r = 0.0
         for st in self._wheel_pi.values():
             st['integ'] = 0.0
             st['prev_sign'] = 0
+            st['prev_target_v'] = 0.0
+            st['last_ff'] = 0.0
         if self.mock_mode or self.chip is None:
             return
         self.lgpio.tx_pwm(self.chip, LEFT_PWM_PIN, PWM_FREQ, 0)
@@ -528,6 +766,26 @@ class AMRHardwareDriveNode(Node):
             t.transform.translation.z = 0.0
             t.transform.rotation = q
             self.tf_broadcaster.sendTransform(t)
+
+        # Throttled motor telemetry JSON (default 20 Hz) for run_logger & ML feedforward training
+        now_sec = current_time.nanoseconds / 1e9
+        if (now_sec - self._last_telemetry_sec) >= (self._telemetry_period - 1e-4):
+            self._last_telemetry_sec = now_sec
+            tel_msg = String()
+            tel_msg.data = json.dumps({
+                'v_tgt_l': round(float(self.target_v_l), 4),
+                'v_tgt_r': round(float(self.target_v_r), 4),
+                'v_meas_l': round(float(self._wheel_pi['left']['v_filt']), 4),
+                'v_meas_r': round(float(self._wheel_pi['right']['v_filt']), 4),
+                'duty_l': round(float(self.active_duty_l), 3),
+                'duty_r': round(float(self.active_duty_r), 3),
+                'ff_l': round(float(self._wheel_pi['left']['last_ff']), 3),
+                'ff_r': round(float(self._wheel_pi['right']['last_ff']), 3),
+                'integ_l': round(float(self._wheel_pi['left']['integ']), 5),
+                'integ_r': round(float(self._wheel_pi['right']['integ']), 5),
+                'ml_ff_active': bool(self.ml_ff_active),
+            })
+            self.motor_telemetry_pub.publish(tel_msg)
 
         self.last_odom_time = current_time
 

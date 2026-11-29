@@ -14,6 +14,12 @@ from .kalman_tracker import KalmanTracker, TrackedObstacle
 from .classifier_runtime import ObstacleClassifierRuntime
 from .predictor_runtime import TrajectoryPredictorRuntime
 from .perception_pipeline import PerceptionPipeline
+from .drift_detector_runtime import (
+    DRIFT_FEATURE_NAMES,
+    DRIFT_WINDOW_SIZE,
+    DriftDetectorRuntime,
+    extract_drift_window_features,
+)
 
 __all__ = [
     "CLASS_NAMES",
@@ -29,4 +35,8 @@ __all__ = [
     "ObstacleClassifierRuntime",
     "TrajectoryPredictorRuntime",
     "PerceptionPipeline",
+    "DRIFT_FEATURE_NAMES",
+    "DRIFT_WINDOW_SIZE",
+    "DriftDetectorRuntime",
+    "extract_drift_window_features",
 ]

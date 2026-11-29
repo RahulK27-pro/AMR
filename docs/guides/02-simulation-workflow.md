@@ -1,6 +1,6 @@
 # 02. Simulation Workflow (Build, Gazebo, SLAM, Graph & Navigation)
 
-> **Navigation:** [Root README](../../README.md) · [01. Directory & Scripts](01-directory-and-scripts.md) · **02. Simulation Workflow** · [03. Simulation Errors & Fixes](03-simulation-errors-and-fixes.md) · [04. Hardware Setup & Pi](04-hardware-setup-and-pi-workflow.md) · [05. Hardware Mapping & Nav](05-hardware-mapping-and-navigation.md) · [06. Web Dashboard, Bridge & ML](06-web-dashboard-bridge-and-ml.md)
+> **Navigation:** [Root README](../../README.md) · [01. Directory & Scripts](01-directory-and-scripts.md) · **02. Simulation Workflow** · [03. Simulation Errors & Fixes](03-simulation-errors-and-fixes.md) · [04. Hardware Setup & Pi](04-hardware-setup-and-pi-workflow.md) · [05. Hardware Mapping & Nav](05-hardware-mapping-and-navigation.md) · [06. Web Dashboard, Bridge & ML](06-web-dashboard-bridge-and-ml.md) · [07. Motor FF & Drift Detection ML](07-motor-feedforward-and-drift-detection-ml.md) · [08. LiDAR Obstacle ML & Prediction](08-lidar-obstacle-ml-and-prediction.md) · [09. RL Adaptive MPPI Tuner](09-rl-adaptive-mppi-tuner.md)
 
 This guide covers building the ROS 2 Jazzy workspace, running Gazebo Harmonic worlds, executing manual or autonomous `explore_lite` SLAM mapping, extracting topological roadmaps, running Nav2 localization with `route_runner` (Dijkstra + 10 Hz MPPI) and `bt_manager`, spawning dynamic obstacles, and attaching visualization GUIs.
 

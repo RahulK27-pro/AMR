@@ -573,6 +573,74 @@ Narrow Aisle Deadlocks & Static wall repulsion ($0.45\text{ m}$) overlapped in $
 \end{tabular}
 \end{center}
 
+\subsection{Comparative Evaluation: Classical Dijkstra + Fixed MPPI vs. RL-Adaptive MPPI}
+To address fixed-parameter trade-offs between tight doorway traversal and wide-aisle velocity tracking, the stack integrates a Sim-to-Real Reinforcement Learning (RL) meta-controller (\texttt{PPO\_MPPI\_Tuner\_64\_64}) that continuously modulates six local MPPI hyperparameters at $10\text{ Hz}$ atop the invariant Classical Dijkstra global planner.
+
+\subsubsection*{Policy Observation Space, Bounded Action Mapping, and Pure-NumPy Inference}
+At each control cycle $t$, the runtime extractor builds a $36$-dimensional observation vector $\mathbf{o}_t \in \mathbb{R}^{36}$ from local LiDAR geometry, path tracking state, ego kinematics, and dynamic obstacle risk:
+\begin{equation}
+\mathbf{o}_t = \Big[\, \underbrace{\tilde{r}_0, \dots, \tilde{r}_{23}}_{\text{24-sector min-pooled LiDAR}}, \; \underbrace{\tilde{c}_L, \tilde{c}_R, \tilde{g}_F}_{\text{corridor clearances}}, \; \underbrace{\sin e_\psi, \cos e_\psi, \tilde{\kappa}, \tilde{d}_g, \tilde{e}_{\text{ct}}}_{\text{path geometry}}, \; \underbrace{\tilde{v}, \tilde{\omega}}_{\text{ego kinematics}}, \; \underbrace{\tilde{d}_{\text{dyn}}, \tilde{d}_{\text{CPA}}}_{\text{dynamic risk}} \,\Big]^\top
+\end{equation}
+Specifically, $\mathbf{o}_t[0:24]$ min-pools planar beams across $24$ angular bins normalized over $[0.15, 4.0]\text{ m}$; $\mathbf{o}_t[24:27]$ encodes left/right corridor clearance and forward gap width (normalized by $2.0\text{ m}$); $\mathbf{o}_t[27:32]$ captures heading error $(\sin e_\psi, \cos e_\psi)$, path curvature $\tilde{\kappa} = \text{clip}(|\kappa|/\pi, 0, 1)$, remaining goal distance ($/3.0\text{ m}$), and cross-track error ($/1.0\text{ m}$); $\mathbf{o}_t[32:34]$ normalizes $(v, \omega)$ by $(v_{\max}, \omega_{\max})$; and $\mathbf{o}_t[34:36]$ encodes nearest dynamic obstacle distance ($/3.0\text{ m}$) and minimum closest-point-of-approach ($/1.5\text{ m}$).
+
+The actor network is a 3-layer $\tanh$ MLP ($36 \to 64 \to 64 \to 6$) trained with PPO over $122{,}880$ environment steps across $8$ parallel domain-randomized simulation workers (\texttt{sim} and \texttt{pi5} kinematic regimes) and exported without pickle to \texttt{mppi\_tuner\_policy.npz}. Pure-NumPy inference applies z-score standardization $\mathbf{z}_t = (\mathbf{o}_t - \boldsymbol{\mu}) / \max(\boldsymbol{\sigma}, 10^{-6})$, evaluates $\mathbf{a}_t \in [-1, 1]^6$ in $\mathbf{0.0328\text{ ms}}$ mean CPU latency with $\mathbf{1.192 \times 10^{-7}}$ maximum absolute parity error against PyTorch, applies temporal EMA smoothing ($\alpha = 0.50$), and maps $\bar{\mathbf{a}}_t$ affinely to bounded multipliers $\mathbf{s}_t$:
+\begin{equation}
+\mathbf{s}_t = \mathbf{s}_{\text{low}} + \frac{1}{2}(\bar{\mathbf{a}}_t + \mathbf{1}) \odot (\mathbf{s}_{\text{high}} - \mathbf{s}_{\text{low}}), \quad
+\begin{cases}
+\mathbf{s}_{\text{low}} = [0.45,\; 0.65,\; 0.25,\; 0.60,\; 0.65,\; 0.40]^\top \\
+\mathbf{s}_{\text{high}} = [1.15,\; 1.45,\; 1.60,\; 1.60,\; 1.35,\; 1.60]^\top
+\end{cases}
+\end{equation}
+The six components of $\mathbf{s}_t$ multiplicatively scale \texttt{cruise\_linear\_speed} (capped at $v_{\max}$), \texttt{lookahead\_dist}, \texttt{w\_cross\_track}, \texttt{w\_heading}, \texttt{static\_repulsive\_dist}, and \texttt{static\_w\_repulsive}, respectively.
+
+\subsubsection*{Table 1: Offline 500-Scenario Multi-Regime Validation}
+The policy was evaluated against the fixed-parameter baseline on held-out validation splits from the $500$-scenario benchmark bank across five geometry/traffic categories (\texttt{tight\_doorway}, \texttt{narrow\_aisle\_turn}, \texttt{open\_aisle}, \texttt{dynamic\_corridor}, and \texttt{real\_map\_route}) under both \texttt{sim} ($35$ validation episodes) and \texttt{pi5} ($20$ validation episodes) kinematic regimes (\texttt{model\_metadata.json}):
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{|l|l|c|c|c|c|c|}
+\hline
+\textbf{Regime / Subset} & \textbf{Policy} & \textbf{Success} & \textbf{Collision} & \textbf{Timeout} & \textbf{Mean Ret.} & \textbf{Min Scan} \\
+\hline
+\texttt{sim} All ($35$ ep.) & Classical Fixed MPPI & $77.14\%$ & $11.43\%$ & $11.43\%$ & $19.362$ & $0.257\text{ m}$ \\
+\texttt{sim} All ($35$ ep.) & RL-Adaptive MPPI & $77.14\%$ & $\mathbf{8.57\%}$ & $14.29\%$ & $\mathbf{19.540}$ & $\mathbf{0.260\text{ m}}$ \\
+\hline
+\texttt{sim} \texttt{dynamic\_corridor} ($7$ ep.) & Classical Fixed MPPI & $14.29\%$ & $28.57\%$ & $57.14\%$ & $4.987$ & $0.237\text{ m}$ \\
+\texttt{sim} \texttt{dynamic\_corridor} ($7$ ep.) & RL-Adaptive MPPI & $14.29\%$ & $\mathbf{14.29\%}$ & $71.43\%$ & $\mathbf{6.286}$ & $\mathbf{0.249\text{ m}}$ \\
+\hline
+\texttt{pi5} All ($20$ ep.) & Classical Fixed MPPI & $80.00\%$ & $20.00\%$ & $0.00\%$ & $24.957$ & $0.227\text{ m}$ \\
+\texttt{pi5} All ($20$ ep.) & RL-Adaptive MPPI & $80.00\%$ & $20.00\%$ & $0.00\%$ & $24.938$ & $0.226\text{ m}$ \\
+\hline
+\end{tabular}
+\end{center}
+Across both regimes, \texttt{tight\_doorway}, \texttt{narrow\_aisle\_turn}, and \texttt{real\_map\_route} achieved $100.0\%$ success with $0.0\%$ collisions for both controllers. In \texttt{sim}, RL-Adaptive MPPI reduced aggregate collision rate from $11.43\%$ to $8.57\%$ ($-25.0\%$ relative), driven by halving \texttt{dynamic\_corridor} collisions ($28.57\% \to 14.29\%$) via preemptive deceleration and increased standoff clearance ($0.237\text{ m} \to 0.249\text{ m}$).
+
+\subsubsection*{Table 2: Live Headless Gazebo Harmonic Closed-Loop A/B Benchmark}
+Both controllers were evaluated end-to-end in headless Gazebo Harmonic over an identical $7$-waypoint \texttt{warehouse\_map} patrol spanning doorways, alcoves, and main aisles (\texttt{logs/rl\_benchmark\_summary.json}). Baseline telemetry was recorded in \texttt{navigation\_run\_20261129\_180541.csv} ($852$ rows) and RL-adaptive telemetry in \texttt{navigation\_run\_20261129\_180732.csv} ($875$ rows):
+\begin{center}
+\footnotesize
+\begin{tabular}{|l|c|c|c|}
+\hline
+\textbf{Closed-Loop Telemetry Metric} & \textbf{Classical Fixed MPPI} & \textbf{RL-Adaptive MPPI} & \textbf{Delta / Relative Change} \\
+\hline
+Waypoints Completed & $7 / 7\text{ (ARRIVED)}$ & $7 / 7\text{ (ARRIVED)}$ & $\text{Parity}$ \\
+Total Mission Duration & $82.70\text{ s}$ & $83.50\text{ s}$ & $+0.80\text{ s } (+0.97\%)$ \\
+Total Path Distance & $23.195\text{ m}$ & $23.280\text{ m}$ & $+0.085\text{ m } (+0.37\%)$ \\
+Mean / Peak Linear Speed & $0.2762 / 0.565\text{ m/s}$ & $0.2741 / 0.597\text{ m/s}$ & $-0.76\%\text{ mean} / \mathbf{+5.66\%}\text{ peak}$ \\
+Mean Angular Rate ($|\omega|$) & $0.2322\text{ rad/s}$ & $0.2243\text{ rad/s}$ & $\mathbf{-3.40\%}$ \\
+Control Smoothness ($\Delta v / \Delta \omega$) & $0.05357 / 0.11977$ & $0.05292 / 0.11764$ & $\mathbf{-1.21\% / -1.78\%}$ \\
+Minimum Scan Clearance & $0.201\text{ m}$ & $0.202\text{ m}$ & $+0.001\text{ m } (+0.50\%)$ \\
+$P_{05}$ Scan Clearance & $0.2909\text{ m}$ & $0.3139\text{ m}$ & $\mathbf{+0.0230\text{ m } (+7.91\%)}$ \\
+Near-Collision / Yield / Recovery Ticks & $0 / 0 / 0$ & $0 / 0 / 0$ & $\text{Zero Incidents}$ \\
+Tight-Clearance Ticks & $11$ & $12$ & $+1\text{ tick } (+9.09\%)$ \\
+Mean / Final Goal Distance & $1.865\text{ m} / 0.080\text{ m}$ & $1.766\text{ m} / 0.071\text{ m}$ & $\mathbf{-5.31\% / -11.25\%}$ \\
+Mean Drift Score & $0.5224$ & $0.4830$ & $\mathbf{-7.54\%}$ \\
+Mean ML Pipeline Inference Time & $11.197\text{ ms}$ & $11.563\text{ ms}$ & $+0.366\text{ ms } (+3.27\%)$ \\
+\hline
+\end{tabular}
+\end{center}
+Across $163$ active tuner samples in the live run (mean RL tuner inference overhead $0.1828\text{ ms}$), the policy demonstrated context-aware spatial adaptation between confined doorways ($n = 46$) and open-floor segments ($n = 117$): in doorways it tightened wall repulsion distance (\texttt{static\_rep\_dist} $= 0.2156\text{ m}$ vs. $0.2221\text{ m}$ on open floor; \texttt{static\_w\_rep} $= 49.6393$ vs. $51.2277$) while elevating path-tracking gains (\texttt{w\_cross\_track} $= 8.5952$ vs. $8.4971$, \texttt{w\_heading} $= 4.3875$ vs. $4.3657$) and doorway transit speed ($0.4271\text{ m/s}$ vs. $0.3890\text{ m/s}$). On open-floor segments, higher wall repulsion margins yielded a $+7.91\%$ improvement in $5\text{th}$-percentile LiDAR clearance ($0.3139\text{ m}$ vs. $0.2909\text{ m}$), smoother linear and angular actuation, and $-11.25\%$ tighter terminal goal convergence ($0.071\text{ m}$ vs. $0.080\text{ m}$) with zero collisions, yields, or recovery triggers.
+
 \vspace{0.4cm}
 \begin{center}
 \footnotesize \textcolor{darkgray}{\textit{--- End of Comprehensive Technical Report ---}}
