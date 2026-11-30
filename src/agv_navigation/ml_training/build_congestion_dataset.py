@@ -537,7 +537,7 @@ def build_dataset(
             or (map_name in SIM_MAPS)
             or (float(nav_rows[0]["ros_time_sec"]) < 1e6)
         )
-        nominal_speed = 0.55 if is_sim else 0.45
+        nominal_speed = 0.55 if is_sim else 0.10
 
         edge_idx, edge_dist = _project_points_to_edges(pts, bundle["p0"], bundle["p1"])
 

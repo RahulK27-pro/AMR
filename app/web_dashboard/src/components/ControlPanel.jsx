@@ -604,8 +604,11 @@ export default function ControlPanel({
                   fontWeight: 600,
                 }}
               >
-                {telemetry?.localization_status?.message ||
-                  'MAP_MISMATCH: Live LiDAR scan does not match this floorplan. Switch to the matching map before navigating.'}
+                {telemetry?.localization_status?.status === 'MAP_MISMATCH'
+                  ? (telemetry?.localization_status?.message ||
+                      'MAP_MISMATCH: Live LiDAR scan does not match this floorplan. Switch to the matching map before navigating.')
+                  : (telemetry?.obstacle_alert ||
+                      'MAP_MISMATCH: Runtime AMCL drift/odometry mismatch detected during navigation. Re-localize or verify wheels before re-dispatching.')}
               </div>
             )}
             {navState === 'WHEEL_SLIP' && (

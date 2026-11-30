@@ -31,6 +31,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 import rclpy
 from rclpy.node import Node
@@ -141,6 +142,7 @@ class AMRHardwareDriveNode(Node):
         )
 
         # Initialize all state variables BEFORE claiming hardware interrupts
+        self._enc_lock = threading.Lock()
         self.left_ticks = 0
         self.right_ticks = 0
         self.prev_left_ticks = 0
@@ -266,36 +268,40 @@ class AMRHardwareDriveNode(Node):
     def _on_left_a(self, chip, gpio, level, tick):
         lb = self.lgpio.gpio_read(self.chip, LEFT_ENC_B)
         new_state = (level << 1) | lb
-        transition = (self.left_state << 2) | new_state
-        delta = QUAD_TABLE[transition & 0x0F]
-        # Left encoder polarity is inverted to match forward rotation
-        self.left_ticks -= delta
-        self.left_state = new_state
+        with self._enc_lock:
+            transition = (self.left_state << 2) | new_state
+            delta = QUAD_TABLE[transition & 0x0F]
+            # Left encoder polarity is inverted to match forward rotation
+            self.left_ticks -= delta
+            self.left_state = new_state
 
     def _on_left_b(self, chip, gpio, level, tick):
         la = self.lgpio.gpio_read(self.chip, LEFT_ENC_A)
         new_state = (la << 1) | level
-        transition = (self.left_state << 2) | new_state
-        delta = QUAD_TABLE[transition & 0x0F]
-        self.left_ticks -= delta
-        self.left_state = new_state
+        with self._enc_lock:
+            transition = (self.left_state << 2) | new_state
+            delta = QUAD_TABLE[transition & 0x0F]
+            self.left_ticks -= delta
+            self.left_state = new_state
 
     def _on_right_a(self, chip, gpio, level, tick):
         rb = self.lgpio.gpio_read(self.chip, RIGHT_ENC_B)
         new_state = (level << 1) | rb
-        transition = (self.right_state << 2) | new_state
-        delta = QUAD_TABLE[transition & 0x0F]
-        # Right encoder polarity is normal
-        self.right_ticks += delta
-        self.right_state = new_state
+        with self._enc_lock:
+            transition = (self.right_state << 2) | new_state
+            delta = QUAD_TABLE[transition & 0x0F]
+            # Right encoder polarity is normal
+            self.right_ticks += delta
+            self.right_state = new_state
 
     def _on_right_b(self, chip, gpio, level, tick):
         ra = self.lgpio.gpio_read(self.chip, RIGHT_ENC_A)
         new_state = (ra << 1) | level
-        transition = (self.right_state << 2) | new_state
-        delta = QUAD_TABLE[transition & 0x0F]
-        self.right_ticks += delta
-        self.right_state = new_state
+        with self._enc_lock:
+            transition = (self.right_state << 2) | new_state
+            delta = QUAD_TABLE[transition & 0x0F]
+            self.right_ticks += delta
+            self.right_state = new_state
 
     # ── Pure-Python ML Feedforward Loader & Evaluator (Zero NumPy) ─────────
     def _resolve_ff_model_path(self):
@@ -655,13 +661,14 @@ class AMRHardwareDriveNode(Node):
                         f"[WATCHDOG] /cmd_vel silent for {time_since_cmd:.2f}s (> {self.cmd_timeout:.2f}s); motors halted."
                     )
 
-        # Capture encoder deltas (swap channels if physically inverted)
-        if self.swap_encoders:
-            cur_l = self.right_ticks
-            cur_r = self.left_ticks
-        else:
-            cur_l = self.left_ticks
-            cur_r = self.right_ticks
+        # Capture encoder deltas atomically (swap channels if physically inverted)
+        with self._enc_lock:
+            if self.swap_encoders:
+                cur_l = self.right_ticks
+                cur_r = self.left_ticks
+            else:
+                cur_l = self.left_ticks
+                cur_r = self.right_ticks
 
         delta_l = cur_l - self.prev_left_ticks
         delta_r = cur_r - self.prev_right_ticks

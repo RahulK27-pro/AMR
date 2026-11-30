@@ -502,6 +502,7 @@ class RouteRunner(Node):
             self.cruise_linear_speed = self._base_cruise_v * 0.65
             self.lookahead_dist = min(self._base_lookahead_dist, max(0.18, self._base_lookahead_dist * 0.80))
         else:
+            self.v_max = self._base_v_max
             self.cruise_linear_speed = self._base_cruise_v
             self.lookahead_dist = self._base_lookahead_dist
 
@@ -695,7 +696,7 @@ class RouteRunner(Node):
                     self.static_map_origin_y,
                 )
             if getattr(self, 'edge_cost_runtime', None) is not None:
-                self._score_edge_multipliers(only_missing=True)
+                self._score_edge_multipliers(only_missing=False)
             self.get_logger().info(f"[MAP_MASK] Updated static wall mask from /map topic ({w}x{h}).")
         except Exception as e:
             self.get_logger().warn(f"[MAP_MASK] Error parsing /map: {e}")
@@ -1073,7 +1074,11 @@ class RouteRunner(Node):
         for tr in tracks:
             if tr.age < 2:
                 continue
-            if tr.class_id == CLASS_PERSON and (tr.speed >= 0.08 or float(tr.class_probs[CLASS_PERSON]) >= 0.58):
+            if (
+                tr.class_id == CLASS_PERSON
+                and tr.speed >= 0.06
+                and (tr.speed >= 0.08 or float(tr.class_probs[CLASS_PERSON]) >= 0.58)
+            ):
                 new_dynamic_obs.append({
                     'id': tr.track_id,
                     'pos': tr.pos,
@@ -1087,7 +1092,7 @@ class RouteRunner(Node):
                     'pred_std': tr.pred_std,
                     'is_leg_pair': tr.is_leg_pair,
                 })
-            elif tr.class_id == CLASS_CLUTTER:
+            elif tr.class_id in (CLASS_CLUTTER, CLASS_PERSON):
                 new_clutter_obs.append({
                     'id': tr.track_id,
                     'pos': tr.pos,
@@ -2454,8 +2459,12 @@ class RouteRunner(Node):
         self._publish_health_ml(score, level, cause, ch)
 
         if self._drift_fault_ticks >= 12 and ch:
-            phys_corroborated = (
+            disp_ratio_corroborated = (
                 abs(ch.get('disp_ratio_1s', 0.0)) > 0.45
+                and ch.get('disp_diff_1s', 0.0) >= 0.045
+            )
+            phys_corroborated = (
+                disp_ratio_corroborated
                 or ch.get('disp_diff_1s', 0.0) > 0.08
                 or ch.get('yaw_res_1s', 0.0) > 0.30
                 or ch.get('amcl_cov_pos', 0.0) > 0.25
@@ -2738,10 +2747,7 @@ class RouteRunner(Node):
             self.static_repulsive_dist = tuned['static_rep_dist']
             self.static_w_repulsive = tuned['static_w_rep']
             if is_evading:
-                self.w_cross_track = min(
-                    tuned['w_cross_track'],
-                    max(self.w_cross_track_evasion, 0.5 * tuned['w_cross_track']),
-                )
+                self.w_cross_track = min(self.w_cross_track_evasion, tuned['w_cross_track'])
             else:
                 self.w_cross_track = tuned['w_cross_track']
 
