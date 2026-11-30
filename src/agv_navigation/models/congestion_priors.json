@@ -1,0 +1,1008 @@
+{
+  "cell_size_m": 0.4,
+  "sigma_m": 0.55,
+  "maps": {
+    "final_map": {
+      "num_runs": 0,
+      "num_episodes": 0,
+      "num_yields": 0,
+      "cells": []
+    },
+    "hardware_map": {
+      "num_runs": 0,
+      "num_episodes": 0,
+      "num_yields": 0,
+      "cells": []
+    },
+    "hospital_map": {
+      "num_runs": 0,
+      "num_episodes": 0,
+      "num_yields": 0,
+      "cells": []
+    },
+    "my_room_map": {
+      "num_runs": 12,
+      "num_episodes": 1273,
+      "num_yields": 34,
+      "cells": [
+        {
+          "x": -0.6,
+          "y": -0.2,
+          "visits": 254.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.2643,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.6,
+          "y": -0.6,
+          "visits": 120.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 2.0,
+          "person_mean": 0.2079,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.6,
+          "y": -1.0,
+          "visits": 15.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 2.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.0,
+          "y": -0.6,
+          "visits": 73.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 2.25,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.4,
+          "y": -0.2,
+          "visits": 93.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.3252,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.0,
+          "y": -0.2,
+          "visits": 122.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.1802,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.2,
+          "y": -0.6,
+          "visits": 44.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 2.0,
+          "person_mean": 0.3152,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.2,
+          "y": -1.0,
+          "visits": 29.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.3448,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 0.2,
+          "y": -0.6,
+          "visits": 83.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 12.0,
+          "person_mean": 1.261,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 0.2,
+          "y": -0.2,
+          "visits": 7.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 0.2,
+          "y": 0.2,
+          "visits": 2.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.2,
+          "y": 0.2,
+          "visits": 49.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 1.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.6,
+          "y": 0.2,
+          "visits": 40.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.3025,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.0,
+          "y": 0.2,
+          "visits": 29.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.269,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.2,
+          "y": -0.2,
+          "visits": 102.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.0196,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.4,
+          "y": -0.6,
+          "visits": 5.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 0.2,
+          "y": -1.0,
+          "visits": 92.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.9449,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 0.6,
+          "y": -1.0,
+          "visits": 86.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 14.5,
+          "person_mean": 0.6132,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.6,
+          "y": -1.4,
+          "visits": 16.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 0.6,
+          "y": -0.6,
+          "visits": 9.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 1.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 1.0,
+          "y": -1.0,
+          "visits": 3.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 1.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.8,
+          "y": -0.6,
+          "visits": 0.0,
+          "slowdown_mean": 1.0,
+          "yield_count": 1.25,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        }
+      ]
+    },
+    "prakash_room": {
+      "num_runs": 9,
+      "num_episodes": 1433,
+      "num_yields": 63,
+      "cells": [
+        {
+          "x": -0.2,
+          "y": -0.2,
+          "visits": 135.0,
+          "slowdown_mean": 2.5111,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.2,
+          "y": -0.6,
+          "visits": 180.0,
+          "slowdown_mean": 2.4953,
+          "yield_count": 5.0,
+          "person_mean": 0.0587,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.2,
+          "y": -1.0,
+          "visits": 51.0,
+          "slowdown_mean": 2.283,
+          "yield_count": 2.0,
+          "person_mean": 0.052,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.6,
+          "y": -1.0,
+          "visits": 186.0,
+          "slowdown_mean": 2.7383,
+          "yield_count": 1.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.0,
+          "y": -1.0,
+          "visits": 168.0,
+          "slowdown_mean": 2.655,
+          "yield_count": 6.25,
+          "person_mean": 0.0512,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 0.2,
+          "y": -0.6,
+          "visits": 73.0,
+          "slowdown_mean": 2.589,
+          "yield_count": 5.0,
+          "person_mean": 0.0475,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 0.2,
+          "y": -0.2,
+          "visits": 80.0,
+          "slowdown_mean": 2.5187,
+          "yield_count": 0.0,
+          "person_mean": 0.0138,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 0.6,
+          "y": -0.2,
+          "visits": 9.0,
+          "slowdown_mean": 2.8179,
+          "yield_count": 3.0,
+          "person_mean": 0.0741,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 0.6,
+          "y": -0.6,
+          "visits": 28.0,
+          "slowdown_mean": 2.7416,
+          "yield_count": 1.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.6,
+          "y": -0.2,
+          "visits": 41.0,
+          "slowdown_mean": 1.5078,
+          "yield_count": 7.25,
+          "person_mean": 0.1737,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 0.2,
+          "y": 0.2,
+          "visits": 5.0,
+          "slowdown_mean": 2.9579,
+          "yield_count": 0.0,
+          "person_mean": 0.0296,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.0,
+          "y": -0.6,
+          "visits": 118.0,
+          "slowdown_mean": 2.4572,
+          "yield_count": 3.25,
+          "person_mean": 0.3049,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.0,
+          "y": -0.2,
+          "visits": 53.0,
+          "slowdown_mean": 2.3763,
+          "yield_count": 4.0,
+          "person_mean": 0.4583,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.6,
+          "y": -0.6,
+          "visits": 117.0,
+          "slowdown_mean": 2.605,
+          "yield_count": 14.5,
+          "person_mean": 0.2393,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 0.2,
+          "y": -1.0,
+          "visits": 2.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.6,
+          "y": -1.4,
+          "visits": 10.0,
+          "slowdown_mean": 2.6111,
+          "yield_count": 0.0,
+          "person_mean": 0.02,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.4,
+          "y": -1.0,
+          "visits": 68.0,
+          "slowdown_mean": 2.8359,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.0,
+          "y": -1.4,
+          "visits": 3.0,
+          "slowdown_mean": 2.4586,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.2,
+          "y": -1.4,
+          "visits": 2.0,
+          "slowdown_mean": 2.0054,
+          "yield_count": 1.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.0,
+          "y": 0.2,
+          "visits": 19.0,
+          "slowdown_mean": 1.7839,
+          "yield_count": 1.0,
+          "person_mean": 0.2105,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.0,
+          "y": 0.6,
+          "visits": 4.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.7829,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.4,
+          "y": -0.2,
+          "visits": 20.0,
+          "slowdown_mean": 2.4284,
+          "yield_count": 0.0,
+          "person_mean": 0.4807,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.4,
+          "y": -0.6,
+          "visits": 20.0,
+          "slowdown_mean": 2.5749,
+          "yield_count": 7.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.4,
+          "y": 0.2,
+          "visits": 29.0,
+          "slowdown_mean": 1.9888,
+          "yield_count": 0.0,
+          "person_mean": 0.0414,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.4,
+          "y": 0.6,
+          "visits": 2.0,
+          "slowdown_mean": 2.1872,
+          "yield_count": 0.0,
+          "person_mean": 0.0556,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 1.0,
+          "y": -0.6,
+          "visits": 1.0,
+          "slowdown_mean": 1.4046,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": 0.6,
+          "y": 0.2,
+          "visits": 1.0,
+          "slowdown_mean": 2.0403,
+          "yield_count": 1.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.6,
+          "y": 0.2,
+          "visits": 1.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -0.2,
+          "y": 0.2,
+          "visits": 7.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        },
+        {
+          "x": -1.4,
+          "y": -1.4,
+          "visits": 0.0,
+          "slowdown_mean": 1.0,
+          "yield_count": 2.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.0
+        }
+      ]
+    },
+    "warehouse_map": {
+      "num_runs": 2,
+      "num_episodes": 1289,
+      "num_yields": 0,
+      "cells": [
+        {
+          "x": 0.2,
+          "y": 0.2,
+          "visits": 66.0,
+          "slowdown_mean": 2.5835,
+          "yield_count": 0.0,
+          "person_mean": 0.4697,
+          "drift_mean": 0.8735
+        },
+        {
+          "x": 0.2,
+          "y": 0.6,
+          "visits": 9.0,
+          "slowdown_mean": 1.7812,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4807
+        },
+        {
+          "x": 0.6,
+          "y": 0.6,
+          "visits": 15.0,
+          "slowdown_mean": 1.6716,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5134
+        },
+        {
+          "x": 0.6,
+          "y": 1.0,
+          "visits": 20.0,
+          "slowdown_mean": 1.6739,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4903
+        },
+        {
+          "x": 1.0,
+          "y": 1.0,
+          "visits": 3.0,
+          "slowdown_mean": 1.2753,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.6661
+        },
+        {
+          "x": 1.0,
+          "y": 1.4,
+          "visits": 24.0,
+          "slowdown_mean": 1.6648,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5961
+        },
+        {
+          "x": 1.0,
+          "y": 1.8,
+          "visits": 10.0,
+          "slowdown_mean": 1.7343,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.6042
+        },
+        {
+          "x": 1.4,
+          "y": 1.8,
+          "visits": 17.0,
+          "slowdown_mean": 1.7254,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.6789
+        },
+        {
+          "x": 1.4,
+          "y": 2.2,
+          "visits": 29.0,
+          "slowdown_mean": 1.8941,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.6432
+        },
+        {
+          "x": 1.8,
+          "y": 2.2,
+          "visits": 2.0,
+          "slowdown_mean": 2.0001,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5379
+        },
+        {
+          "x": 1.8,
+          "y": 2.6,
+          "visits": 65.0,
+          "slowdown_mean": 2.4469,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4188
+        },
+        {
+          "x": 2.2,
+          "y": 2.6,
+          "visits": 38.0,
+          "slowdown_mean": 1.8086,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4943
+        },
+        {
+          "x": 2.6,
+          "y": 2.6,
+          "visits": 41.0,
+          "slowdown_mean": 1.4565,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4976
+        },
+        {
+          "x": 3.0,
+          "y": 2.6,
+          "visits": 38.0,
+          "slowdown_mean": 1.3251,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4849
+        },
+        {
+          "x": 3.4,
+          "y": 2.6,
+          "visits": 38.0,
+          "slowdown_mean": 1.3888,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.529
+        },
+        {
+          "x": 3.8,
+          "y": 2.6,
+          "visits": 51.0,
+          "slowdown_mean": 2.0292,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4729
+        },
+        {
+          "x": 4.2,
+          "y": 2.6,
+          "visits": 74.0,
+          "slowdown_mean": 2.6964,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.3629
+        },
+        {
+          "x": 4.2,
+          "y": 2.2,
+          "visits": 53.0,
+          "slowdown_mean": 1.9787,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5466
+        },
+        {
+          "x": 4.6,
+          "y": 1.8,
+          "visits": 31.0,
+          "slowdown_mean": 1.7224,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5392
+        },
+        {
+          "x": 4.6,
+          "y": 1.4,
+          "visits": 39.0,
+          "slowdown_mean": 1.3815,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5352
+        },
+        {
+          "x": 5.0,
+          "y": 1.4,
+          "visits": 1.0,
+          "slowdown_mean": 1.5625,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4301
+        },
+        {
+          "x": 5.0,
+          "y": 1.0,
+          "visits": 24.0,
+          "slowdown_mean": 1.6049,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5565
+        },
+        {
+          "x": 5.0,
+          "y": 0.6,
+          "visits": 40.0,
+          "slowdown_mean": 1.6222,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5359
+        },
+        {
+          "x": 5.0,
+          "y": 0.2,
+          "visits": 17.0,
+          "slowdown_mean": 1.2942,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4529
+        },
+        {
+          "x": 5.4,
+          "y": 0.2,
+          "visits": 16.0,
+          "slowdown_mean": 1.5818,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.6795
+        },
+        {
+          "x": 5.4,
+          "y": -0.2,
+          "visits": 41.0,
+          "slowdown_mean": 1.8139,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4852
+        },
+        {
+          "x": 5.4,
+          "y": -0.6,
+          "visits": 62.0,
+          "slowdown_mean": 2.1072,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5294
+        },
+        {
+          "x": 5.4,
+          "y": -1.0,
+          "visits": 29.0,
+          "slowdown_mean": 2.9576,
+          "yield_count": 0.0,
+          "person_mean": 0.069,
+          "drift_mean": 0.4685
+        },
+        {
+          "x": 5.0,
+          "y": -0.2,
+          "visits": 5.0,
+          "slowdown_mean": 1.2694,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.3546
+        },
+        {
+          "x": 4.6,
+          "y": 0.6,
+          "visits": 4.0,
+          "slowdown_mean": 1.3163,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4886
+        },
+        {
+          "x": 4.6,
+          "y": 1.0,
+          "visits": 19.0,
+          "slowdown_mean": 1.2713,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5308
+        },
+        {
+          "x": 4.2,
+          "y": 1.8,
+          "visits": 18.0,
+          "slowdown_mean": 1.7971,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5259
+        },
+        {
+          "x": 1.4,
+          "y": 2.6,
+          "visits": 13.0,
+          "slowdown_mean": 1.2004,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.3836
+        },
+        {
+          "x": 1.0,
+          "y": 2.6,
+          "visits": 17.0,
+          "slowdown_mean": 1.3222,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4205
+        },
+        {
+          "x": 0.6,
+          "y": 2.6,
+          "visits": 18.0,
+          "slowdown_mean": 1.3082,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4072
+        },
+        {
+          "x": 0.2,
+          "y": 2.6,
+          "visits": 7.0,
+          "slowdown_mean": 1.1065,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4736
+        },
+        {
+          "x": 0.2,
+          "y": 2.2,
+          "visits": 8.0,
+          "slowdown_mean": 1.1752,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.6091
+        },
+        {
+          "x": -0.2,
+          "y": 2.2,
+          "visits": 22.0,
+          "slowdown_mean": 1.6131,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5757
+        },
+        {
+          "x": -0.6,
+          "y": 2.2,
+          "visits": 23.0,
+          "slowdown_mean": 1.6271,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5594
+        },
+        {
+          "x": -1.0,
+          "y": 2.2,
+          "visits": 21.0,
+          "slowdown_mean": 1.662,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5438
+        },
+        {
+          "x": -1.4,
+          "y": 2.2,
+          "visits": 20.0,
+          "slowdown_mean": 1.6514,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5365
+        },
+        {
+          "x": -1.8,
+          "y": 2.2,
+          "visits": 9.0,
+          "slowdown_mean": 1.7317,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.6536
+        },
+        {
+          "x": -1.8,
+          "y": 1.8,
+          "visits": 16.0,
+          "slowdown_mean": 1.6943,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5068
+        },
+        {
+          "x": -2.2,
+          "y": 1.8,
+          "visits": 17.0,
+          "slowdown_mean": 2.0639,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4978
+        },
+        {
+          "x": -2.6,
+          "y": 1.8,
+          "visits": 16.0,
+          "slowdown_mean": 2.8385,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5382
+        },
+        {
+          "x": -1.8,
+          "y": 1.4,
+          "visits": 10.0,
+          "slowdown_mean": 1.25,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5696
+        },
+        {
+          "x": -1.4,
+          "y": 1.4,
+          "visits": 17.0,
+          "slowdown_mean": 1.2723,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5494
+        },
+        {
+          "x": -1.4,
+          "y": 1.0,
+          "visits": 5.0,
+          "slowdown_mean": 1.3945,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.564
+        },
+        {
+          "x": -1.0,
+          "y": 1.0,
+          "visits": 28.0,
+          "slowdown_mean": 1.7243,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5913
+        },
+        {
+          "x": -0.6,
+          "y": 1.0,
+          "visits": 4.0,
+          "slowdown_mean": 1.6303,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5969
+        },
+        {
+          "x": -0.6,
+          "y": 0.6,
+          "visits": 22.0,
+          "slowdown_mean": 1.6997,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5399
+        },
+        {
+          "x": -0.2,
+          "y": 0.6,
+          "visits": 12.0,
+          "slowdown_mean": 1.8149,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.5946
+        },
+        {
+          "x": -0.2,
+          "y": 0.2,
+          "visits": 29.0,
+          "slowdown_mean": 2.4982,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.6152
+        },
+        {
+          "x": 4.6,
+          "y": 2.2,
+          "visits": 1.0,
+          "slowdown_mean": 1.2168,
+          "yield_count": 0.0,
+          "person_mean": 0.0,
+          "drift_mean": 0.4856
+        },
+        {
+          "x": 5.8,
+          "y": -1.0,
+          "visits": 15.0,
+          "slowdown_mean": 3.0,
+          "yield_count": 0.0,
+          "person_mean": 0.0667,
+          "drift_mean": 0.5113
+        }
+      ]
+    }
+  }
+}

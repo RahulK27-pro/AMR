@@ -1,0 +1,240 @@
+{
+  "selected_model": "GradientBoostingRegressor",
+  "selected_model_type": "gbdt_ensemble",
+  "model_path": "/home/rahul/AMR/AMR-main/src/agv_navigation/models/edge_cost_model.npz",
+  "dataset_path": "/home/rahul/AMR/AMR-main/ml_datasets/edge_congestion_dataset.npz",
+  "feature_names": [
+    "edge_length_m",
+    "min_clearance_m",
+    "mean_clearance_m",
+    "frac_doorway",
+    "frac_corridor",
+    "frac_open_room",
+    "endpoint_degree_max",
+    "hist_visit_weight",
+    "hist_slowdown_ratio",
+    "hist_yield_rate",
+    "hist_person_density",
+    "hist_drift_rate"
+  ],
+  "num_samples": 7510,
+  "num_observed": 3995,
+  "num_structural": 3515,
+  "cv_folds": 5,
+  "benchmarks": {
+    "RidgeRegressor": {
+      "rmse": 0.27352,
+      "mae": 0.1661,
+      "r2": 0.64354,
+      "spearman_rho": 0.82792,
+      "top20_congested_recall": 0.76728,
+      "infer_1000_edges_ms": 0.0613,
+      "train_fold_sec": 0.004,
+      "observed_only": {
+        "rmse": 0.37382,
+        "mae": 0.28959,
+        "r2": 0.14442,
+        "spearman_rho": 0.32429,
+        "top20_congested_recall": 0.02628
+      },
+      "lomo": {
+        "my_room_map": {
+          "rmse": 0.75342,
+          "mae": 0.64882,
+          "r2": -14.76614,
+          "spearman_rho": -0.58037,
+          "top20_congested_recall": 0.02924,
+          "obs_rmse": 0.76516,
+          "obs_mae": 0.6685
+        },
+        "prakash_room": {
+          "rmse": 0.47706,
+          "mae": 0.33706,
+          "r2": -0.45257,
+          "spearman_rho": -0.46263,
+          "top20_congested_recall": 0.15017,
+          "obs_rmse": 0.48267,
+          "obs_mae": 0.34458
+        },
+        "warehouse_map": {
+          "rmse": 1.22403,
+          "mae": 0.84928,
+          "r2": -12.04648,
+          "spearman_rho": 0.63624,
+          "top20_congested_recall": 0.26506,
+          "obs_rmse": 1.70077,
+          "obs_mae": 1.62576
+        }
+      },
+      "model_type": "ridge",
+      "composite_score": 0.53399
+    },
+    "CompactMLP": {
+      "rmse": 0.23367,
+      "mae": 0.11524,
+      "r2": 0.73984,
+      "spearman_rho": 0.86915,
+      "top20_congested_recall": 0.87927,
+      "infer_1000_edges_ms": 1.099,
+      "train_fold_sec": 9.681,
+      "observed_only": {
+        "rmse": 0.32022,
+        "mae": 0.20967,
+        "r2": 0.37221,
+        "spearman_rho": 0.46667,
+        "top20_congested_recall": 0.07384
+      },
+      "lomo": {
+        "my_room_map": {
+          "rmse": 0.58996,
+          "mae": 0.50813,
+          "r2": -8.66686,
+          "spearman_rho": -0.18865,
+          "top20_congested_recall": 0.02924,
+          "obs_rmse": 0.59915,
+          "obs_mae": 0.52389
+        },
+        "prakash_room": {
+          "rmse": 0.506,
+          "mae": 0.33626,
+          "r2": -0.63413,
+          "spearman_rho": -0.1713,
+          "top20_congested_recall": 0.24232,
+          "obs_rmse": 0.51196,
+          "obs_mae": 0.34393
+        },
+        "warehouse_map": {
+          "rmse": 0.44443,
+          "mae": 0.25929,
+          "r2": -0.71995,
+          "spearman_rho": 0.07386,
+          "top20_congested_recall": 0.0,
+          "obs_rmse": 0.61744,
+          "obs_mae": 0.49113
+        }
+      },
+      "model_type": "mlp",
+      "composite_score": 0.61136
+    },
+    "RandomForestRegressor": {
+      "rmse": 0.27489,
+      "mae": 0.12869,
+      "r2": 0.63997,
+      "spearman_rho": 0.84502,
+      "top20_congested_recall": 0.77852,
+      "infer_1000_edges_ms": 18.3508,
+      "train_fold_sec": 0.587,
+      "observed_only": {
+        "rmse": 0.37686,
+        "mae": 0.23876,
+        "r2": 0.13049,
+        "spearman_rho": 0.33741,
+        "top20_congested_recall": 0.12766
+      },
+      "lomo": {
+        "my_room_map": {
+          "rmse": 0.63043,
+          "mae": 0.61349,
+          "r2": -10.03884,
+          "spearman_rho": 0.39495,
+          "top20_congested_recall": 0.49415,
+          "obs_rmse": 0.64026,
+          "obs_mae": 0.63265
+        },
+        "prakash_room": {
+          "rmse": 0.46325,
+          "mae": 0.27887,
+          "r2": -0.3697,
+          "spearman_rho": -0.02488,
+          "top20_congested_recall": 0.15358,
+          "obs_rmse": 0.46871,
+          "obs_mae": 0.2854
+        },
+        "warehouse_map": {
+          "rmse": 0.28291,
+          "mae": 0.17774,
+          "r2": 0.30304,
+          "spearman_rho": 0.72674,
+          "top20_congested_recall": 0.45382,
+          "obs_rmse": 0.39309,
+          "obs_mae": 0.3401
+        }
+      },
+      "model_type": "tree_ensemble",
+      "composite_score": 0.61261
+    },
+    "GradientBoostingRegressor": {
+      "rmse": 0.23134,
+      "mae": 0.12013,
+      "r2": 0.745,
+      "spearman_rho": 0.86457,
+      "top20_congested_recall": 0.8622,
+      "infer_1000_edges_ms": 6.8642,
+      "train_fold_sec": 0.992,
+      "observed_only": {
+        "rmse": 0.31669,
+        "mae": 0.21251,
+        "r2": 0.38597,
+        "spearman_rho": 0.4615,
+        "top20_congested_recall": 0.09011
+      },
+      "lomo": {
+        "my_room_map": {
+          "rmse": 0.58543,
+          "mae": 0.56801,
+          "r2": -8.51902,
+          "spearman_rho": 0.5191,
+          "top20_congested_recall": 0.55263,
+          "obs_rmse": 0.59455,
+          "obs_mae": 0.58549
+        },
+        "prakash_room": {
+          "rmse": 0.46492,
+          "mae": 0.27879,
+          "r2": -0.3796,
+          "spearman_rho": -0.13605,
+          "top20_congested_recall": 0.17065,
+          "obs_rmse": 0.4704,
+          "obs_mae": 0.28517
+        },
+        "warehouse_map": {
+          "rmse": 0.28225,
+          "mae": 0.18464,
+          "r2": 0.3063,
+          "spearman_rho": 0.72471,
+          "top20_congested_recall": 0.44779,
+          "obs_rmse": 0.39209,
+          "obs_mae": 0.34888
+        }
+      },
+      "model_type": "gbdt_ensemble",
+      "composite_score": 0.68014
+    }
+  },
+  "feature_importance": {
+    "hist_slowdown_ratio": 0.90194,
+    "hist_drift_rate": 0.02759,
+    "hist_visit_weight": 0.02388,
+    "hist_yield_rate": 0.01302,
+    "frac_doorway": 0.01281,
+    "min_clearance_m": 0.00696,
+    "hist_person_density": 0.00573,
+    "mean_clearance_m": 0.00475,
+    "frac_corridor": 0.00159,
+    "endpoint_degree_max": 0.00081,
+    "frac_open_room": 0.00074,
+    "edge_length_m": 0.00018
+  },
+  "parity_check": {
+    "max_abs_diff": 2.384185791015625e-07,
+    "mean_abs_diff": 2.7921323919599672e-08,
+    "passed": true
+  },
+  "sanity_check": {
+    "open_clear": 1.0324,
+    "narrow_door_unvisited": 1.2638,
+    "open_visited_fast": 1.0324,
+    "congested_high_yield_narrow": 1.6742,
+    "passed": true
+  }
+}

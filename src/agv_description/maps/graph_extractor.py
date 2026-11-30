@@ -3,10 +3,290 @@ import numpy as np
 import yaml
 import json
 import os
+import sys
 import argparse
 import base64
 import math
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def _ensure_agv_navigation_on_path() -> None:
+    """Ensure ``agv_navigation`` is importable from direct script, bridge, or ros2 launch."""
+    try:
+        import agv_navigation.ml_perception  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[2] / "agv_navigation",  # <ws>/src/agv_navigation
+    ]
+    env_ws = os.environ.get("AMR_WS", "").strip()
+    if env_ws:
+        candidates.append(Path(env_ws) / "src" / "agv_navigation")
+    candidates.append(Path.home() / "AMR" / "AMR-main" / "src" / "agv_navigation")
+
+    for cand in candidates:
+        if cand.is_dir() and str(cand) not in sys.path:
+            sys.path.insert(0, str(cand))
+            try:
+                import agv_navigation.ml_perception  # noqa: F401
+                return
+            except ImportError:
+                continue
+
+
+_ensure_agv_navigation_on_path()
+
+try:
+    from agv_navigation.ml_perception.map_segmenter_runtime import (
+        CLASS_CORRIDOR,
+        CLASS_DOORWAY,
+        CLASS_NON_TRAVERSABLE,
+        CLASS_OPEN_ROOM,
+        MapSegmenterRuntime,
+    )
+    from agv_navigation.ml_perception.edge_cost_runtime import EdgeCostRuntime
+    _ML_MODULES_AVAILABLE = True
+except ImportError:
+    CLASS_NON_TRAVERSABLE = 0
+    CLASS_CORRIDOR = 1
+    CLASS_DOORWAY = 2
+    CLASS_OPEN_ROOM = 3
+    MapSegmenterRuntime = None  # type: ignore[assignment]
+    EdgeCostRuntime = None  # type: ignore[assignment]
+    _ML_MODULES_AVAILABLE = False
+
+
+def _resolve_model_file(explicit_path: Optional[str], filename: str) -> Optional[str]:
+    """Resolve an ML model or priors file from explicit path, source tree, or ament share dir."""
+    if explicit_path:
+        return explicit_path if os.path.exists(explicit_path) else None
+
+    candidates: List[str] = []
+    here = Path(__file__).resolve()
+    candidates.append(str(here.parents[2] / "agv_navigation" / "models" / filename))
+
+    try:
+        import agv_navigation
+        pkg_dir = Path(agv_navigation.__file__).resolve().parent
+        candidates.append(str(pkg_dir.parent / "models" / filename))
+    except Exception:
+        pass
+
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        share_dir = get_package_share_directory("agv_navigation")
+        candidates.append(os.path.join(share_dir, "models", filename))
+    except Exception:
+        pass
+
+    env_ws = os.environ.get("AMR_WS", "").strip()
+    if env_ws:
+        candidates.append(os.path.join(env_ws, "src", "agv_navigation", "models", filename))
+    candidates.append(str(Path.home() / "AMR" / "AMR-main" / "src" / "agv_navigation" / "models" / filename))
+
+    for cand in candidates:
+        if cand and os.path.exists(cand):
+            return cand
+    return None
+
+
+def _zone_name_from_label(label: int, clearance_m: float) -> str:
+    if label == CLASS_DOORWAY:
+        return "doorway"
+    if label == CLASS_CORRIDOR:
+        return "corridor"
+    if label == CLASS_OPEN_ROOM:
+        return "open_room"
+    if clearance_m < 0.42:
+        return "doorway"
+    if clearance_m < 0.85:
+        return "corridor"
+    return "open_room"
+
+
+def _extract_doorway_portals(
+    pred_mask: np.ndarray,
+    dist_transform: np.ndarray,
+    resolution: float,
+    min_clearance: float,
+    try_add_node,
+) -> int:
+    """Detect doorway blobs from semantic segmentation and add centroid + portal nodes."""
+    door_u8 = (pred_mask == CLASS_DOORWAY).astype(np.uint8)
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(door_u8, connectivity=8)
+    height, width = pred_mask.shape
+    added = 0
+
+    for lbl in range(1, num_labels):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < 4:
+            continue
+
+        ys, xs = np.where(labels == lbl)
+        cx = int(round(float(centroids[lbl][0])))
+        cy = int(round(float(centroids[lbl][1])))
+
+        if not (0 <= cx < width and 0 <= cy < height and dist_transform[cy, cx] * resolution >= min_clearance):
+            blob_clr = dist_transform[ys, xs] * resolution
+            best_idx = int(np.argmax(blob_clr))
+            if float(blob_clr[best_idx]) < min_clearance:
+                continue
+            cx = int(xs[best_idx])
+            cy = int(ys[best_idx])
+
+        if try_add_node(cx, cy):
+            added += 1
+
+        # Determine traversal axis via PCA + clearance-gradient probing (~0.40m)
+        pts = np.column_stack((xs - np.mean(xs), ys - np.mean(ys))).astype(np.float64)
+        if len(pts) >= 2:
+            cov = np.cov(pts, rowvar=False)
+            _, eigvecs = np.linalg.eigh(cov)
+            axes = [eigvecs[:, 0], eigvecs[:, 1]]
+        else:
+            axes = [np.array([1.0, 0.0]), np.array([0.0, 1.0])]
+
+        probe_px = 0.40 / resolution
+        best_axis = axes[0]
+        best_score = (-1.0, -1.0)
+        for ax in axes:
+            px_p = int(round(cx + ax[0] * probe_px))
+            py_p = int(round(cy + ax[1] * probe_px))
+            px_m = int(round(cx - ax[0] * probe_px))
+            py_m = int(round(cy - ax[1] * probe_px))
+            c_p = float(dist_transform[py_p, px_p] * resolution) if (0 <= px_p < width and 0 <= py_p < height) else 0.0
+            c_m = float(dist_transform[py_m, px_m] * resolution) if (0 <= px_m < width and 0 <= py_m < height) else 0.0
+            score = (min(c_p, c_m), c_p + c_m)
+            if score > best_score:
+                best_score = score
+                best_axis = ax
+
+        for sign in (-1.0, 1.0):
+            for d_m in (0.40, 0.50, 0.30):
+                d_px = d_m / resolution
+                nx = int(round(cx + sign * best_axis[0] * d_px))
+                ny = int(round(cy + sign * best_axis[1] * d_px))
+                if 0 <= nx < width and 0 <= ny < height and dist_transform[ny, nx] * resolution >= min_clearance:
+                    if try_add_node(nx, ny):
+                        added += 1
+                    break
+
+    return added
+
+
+def _sample_ml_guided_nodes(
+    pred_mask: np.ndarray,
+    seg_probs: np.ndarray,
+    dist_transform: np.ndarray,
+    resolution: float,
+    min_clearance: float,
+    step_c_px: int,
+    step_m_px: int,
+    step_o_px: int,
+    try_add_node,
+) -> None:
+    """Sample doorway portals, corridor ridges + grid, open room grid, and transition zones."""
+    height, width = pred_mask.shape
+    edt_m = dist_transform * resolution
+
+    # 1. Doorway portals
+    _extract_doorway_portals(pred_mask, dist_transform, resolution, min_clearance, try_add_node)
+
+    # 2. Corridor centerline ridge + grid fill with minimum spacing guard
+    min_corr_spacing_px = max(1.0, 0.75 * float(step_c_px))
+    ridge_spacing_px = max(1.0, float(step_c_px))
+    cell_sz = max(1, int(math.ceil(max(min_corr_spacing_px, ridge_spacing_px))))
+    corr_buckets: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+
+    def _near_corridor(px: int, py: int, min_dist_px: float) -> bool:
+        bx, by = px // cell_sz, py // cell_sz
+        min_d2 = min_dist_px * min_dist_px
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for ox, oy in corr_buckets.get((bx + dx, by + dy), ()):
+                    if (px - ox) * (px - ox) + (py - oy) * (py - oy) < min_d2:
+                        return True
+        return False
+
+    def _register_corridor(px: int, py: int) -> None:
+        key = (px // cell_sz, py // cell_sz)
+        corr_buckets.setdefault(key, []).append((px, py))
+
+    # Include narrow passages (min_clearance <= c < 0.50m) that the segmenter may label as OPEN_ROOM
+    # so tight aisles between furniture/walls never lose ridge/corridor connectivity.
+    corridor_or_narrow = (pred_mask == CLASS_CORRIDOR) | (
+        (edt_m >= min_clearance) & (edt_m < 0.50)
+    )
+    local_max = cv2.dilate(edt_m, np.ones((5, 5), dtype=np.uint8))
+    ridge_mask = (
+        corridor_or_narrow
+        & (edt_m >= min_clearance)
+        & (edt_m >= local_max - 0.5 * resolution)
+    )
+    ry, rx = np.where(ridge_mask)
+    if len(rx) > 0:
+        # Process highest-clearance ridge spine pixels first
+        order = np.argsort(-edt_m[ry, rx], kind="stable")
+        for idx in order:
+            px = int(rx[idx])
+            py = int(ry[idx])
+            if not _near_corridor(px, py, ridge_spacing_px):
+                if try_add_node(px, py):
+                    _register_corridor(px, py)
+
+    # Fill remaining corridor/narrow space at step_corridor
+    for y in range(0, height, step_c_px):
+        for x in range(0, width, step_c_px):
+            if corridor_or_narrow[y, x] and edt_m[y, x] >= min_clearance:
+                if not _near_corridor(x, y, min_corr_spacing_px):
+                    if try_add_node(x, y):
+                        _register_corridor(x, y)
+
+    # 3. Open room grid
+    for y in range(0, height, step_o_px):
+        for x in range(0, width, step_o_px):
+            if pred_mask[y, x] == CLASS_OPEN_ROOM:
+                try_add_node(x, y)
+
+    # 4. Transition zones (0.5 <= c <= 1.2 or low-confidence segmentation boundary)
+    max_prob = np.max(seg_probs, axis=0)
+    for y in range(0, height, step_m_px):
+        for x in range(0, width, step_m_px):
+            c = float(edt_m[y, x])
+            if c >= min_clearance and ((0.5 <= c <= 1.2) or float(max_prob[y, x]) < 0.65):
+                try_add_node(x, y)
+
+
+def _snap_places_file(places_path: str, nodes: List[Dict[str, Any]]) -> int:
+    """Re-snap each place's node_id to the closest node in the newly extracted graph."""
+    if not os.path.exists(places_path) or not nodes:
+        return 0
+    try:
+        with open(places_path, "r", encoding="utf-8") as f:
+            places = json.load(f)
+        if not isinstance(places, list):
+            return 0
+        updated = 0
+        for place in places:
+            if isinstance(place, dict) and "x" in place and "y" in place:
+                px_w = float(place["x"])
+                py_w = float(place["y"])
+                best_node = min(
+                    nodes,
+                    key=lambda n: (n["x"] - px_w) ** 2 + (n["y"] - py_w) ** 2,
+                )
+                place["node_id"] = best_node["id"]
+                updated += 1
+        with open(places_path, "w", encoding="utf-8") as f:
+            json.dump(places, f, indent=2)
+        return updated
+    except Exception as e:
+        print(f"Note: Could not re-snap places file {places_path}: {e}")
+        return 0
 
 
 def bresenham_line(x0, y0, x1, y1):
@@ -50,6 +330,12 @@ def extract_graph(
     output_json: str = None,
     output_vis: str = None,
     sync_default: bool = False,
+    use_ml_segmentation: bool = True,
+    use_congestion_costs: bool = True,
+    congestion_weight: float = 1.0,
+    segmenter_model_path: Optional[str] = None,
+    edge_cost_model_path: Optional[str] = None,
+    priors_path: Optional[str] = None,
 ) -> dict:
     """Extracts a topological navigation roadmap (nodes & edges) from an occupancy grid map."""
     print(f"Loading map from {map_yaml_path}...")
@@ -86,12 +372,34 @@ def extract_graph(
     # Distance transform
     print("Computing Distance Transform...")
     dist_transform = cv2.distanceTransform(binary, cv2.DIST_L2, 5)
+    dist_transform_m = (dist_transform * resolution).astype(np.float32)
 
     min_clearance = float(robot_radius) + float(safety_margin)  # e.g. 0.20m
 
+    pred_mask: Optional[np.ndarray] = None
+    seg_probs: Optional[np.ndarray] = None
+    ml_segmentation_used = False
+
+    if use_ml_segmentation and _ML_MODULES_AVAILABLE and MapSegmenterRuntime is not None:
+        try:
+            seg_mp = _resolve_model_file(segmenter_model_path, "map_segmenter.npz")
+            seg_rt = MapSegmenterRuntime(model_path=seg_mp)
+            pred_mask, seg_probs = seg_rt.predict(img, resolution=resolution)
+            ml_segmentation_used = bool(seg_rt.loaded)
+            print(
+                f"Map segmentation ({seg_rt.model_type}, loaded={seg_rt.loaded}) complete: "
+                f"corridor={int((pred_mask == CLASS_CORRIDOR).sum())} px, "
+                f"doorway={int((pred_mask == CLASS_DOORWAY).sum())} px, "
+                f"open_room={int((pred_mask == CLASS_OPEN_ROOM).sum())} px"
+            )
+        except Exception as e:
+            print(f"Note: ML map segmentation failed ({e}); falling back to legacy multi-resolution sampling.")
+            pred_mask = None
+            seg_probs = None
+            ml_segmentation_used = False
+
     print("Generating Adaptive Multi-Resolution Grid...")
-    # Multi-resolution candidate grids
-    candidate_nodes = []
+    candidate_nodes: List[Tuple[int, int]] = []
     candidate_set = set()
 
     def try_add_node(px, py):
@@ -106,71 +414,80 @@ def extract_graph(
     step_m_px = max(1, int(step_medium / resolution))
     step_o_px = max(1, int(step_open / resolution))
 
-    # Sample nodes based on local clearance
-    for y in range(0, height, step_o_px):
-        for x in range(0, width, step_o_px):
-            if dist_transform[y, x] * resolution > 2.0:
-                try_add_node(x, y)
+    if use_ml_segmentation and pred_mask is not None and seg_probs is not None:
+        _sample_ml_guided_nodes(
+            pred_mask=pred_mask,
+            seg_probs=seg_probs,
+            dist_transform=dist_transform,
+            resolution=resolution,
+            min_clearance=min_clearance,
+            step_c_px=step_c_px,
+            step_m_px=step_m_px,
+            step_o_px=step_o_px,
+            try_add_node=try_add_node,
+        )
+    else:
+        # Legacy multi-resolution clearance sampling
+        for y in range(0, height, step_o_px):
+            for x in range(0, width, step_o_px):
+                if dist_transform[y, x] * resolution > 2.0:
+                    try_add_node(x, y)
 
-    for y in range(0, height, step_m_px):
-        for x in range(0, width, step_m_px):
-            c = dist_transform[y, x] * resolution
-            if 1.0 <= c <= 2.0:
-                try_add_node(x, y)
+        for y in range(0, height, step_m_px):
+            for x in range(0, width, step_m_px):
+                c = dist_transform[y, x] * resolution
+                if 1.0 <= c <= 2.0:
+                    try_add_node(x, y)
 
-    for y in range(0, height, step_c_px):
-        for x in range(0, width, step_c_px):
-            c = dist_transform[y, x] * resolution
-            if min_clearance <= c < 1.0:
-                try_add_node(x, y)
+        for y in range(0, height, step_c_px):
+            for x in range(0, width, step_c_px):
+                c = dist_transform[y, x] * resolution
+                if min_clearance <= c < 1.0:
+                    try_add_node(x, y)
 
-    # For hospital environments (width ~ 17m, height ~ 13m):
-    # inject key doorway transit waypoints to ensure 100% inter-room connectivity
-    if abs(width * resolution - 17.0) < 1.0 and abs(height * resolution - 13.0) < 1.0:
-        print("Hospital environment detected. Adding verified doorway transit waypoints...")
-        hospital_waypoints = [
-            # R1 (Patient Room 1)
-            (-5.30, 0.0), (-5.30, 1.075), (-5.30, 1.60), (-6.0, 2.5), (-6.0, 4.5),
-            # R2 (Patient Room 2)
-            (-2.10, 0.0), (-2.10, 1.075), (-2.10, 1.60), (-3.2, 2.5), (-3.2, 4.5),
-            # DR (Doctor's Room): Entry and West Aisle past desk to northern area
-            (-1.00, 0.0), (-1.00, 1.075), (-1.00, 1.60), (-1.25, 2.40), (-1.25, 3.20), (-1.25, 4.00), (-0.30, 5.20),
-            # LAB (Laboratory)
-            ( 2.15, 0.0), ( 2.15, 1.075), ( 2.15, 1.60), ( 3.0, 2.8), ( 3.0, 4.5),
-            # SC (Sample Collection): Entry and West Aisle past phlebotomy chair
-            ( 5.30, 0.0), ( 5.30, 1.075), ( 5.30, 1.60), ( 5.08, 2.50), ( 5.08, 3.80), ( 6.0, 5.0),
-            # PH (Pharmacy): Doorway and clear transit aisle between counter (X=-5.45) and wall (X=-4.60)
-            (-5.10, 0.0), (-5.10, -1.075), (-5.10, -1.60),
-            (-5.05, -2.20), (-5.05, -2.80), (-5.05, -3.40), (-5.05, -4.00), (-5.05, -4.60),
-            (-5.60, -4.60), (-6.00, -4.60), (-6.00, -2.20),
-            # RW (Reception & Waiting)
-            (-1.95, 0.0), (-1.95, -1.075), (-1.95, -1.60), (-1.95, -3.0), (-1.95, -4.5),
-            # NS (Nurses Station): Entry and Middle Aisle past cabinet
-            ( 1.20, 0.0), ( 1.20, -1.075), ( 1.20, -1.60), ( 1.50, -2.50), ( 1.50, -3.50), ( 1.50, -4.80),
-            # UT (Utility)
-            ( 4.35, 0.0), ( 4.35, -1.075), ( 4.35, -1.60), ( 5.0, -2.5), ( 5.0, -4.5),
-            # Toilet M: Doorway at X=7.15
-            ( 7.15, 0.0), ( 7.15, -1.075), ( 7.15, -1.55), ( 7.15, -2.30),
-            # Toilet F: Doorway from UT at X=6.325, Y=-4.45
-            ( 5.50, -4.45), ( 5.90, -4.45), ( 6.325, -4.45), ( 6.70, -4.45), ( 7.00, -4.45), ( 7.00, -5.20),
-            # Main South Entrance
-            (-1.95, -5.20), (-1.95, -5.925),
-        ]
-
-        # Continuous corridor central spine along Y = 0.00 from X = -6.80 to +6.80
-        # Spaced at 0.35m intervals to provide a direct, straight-line highway for transit
-        corridor_xs = [round(float(x), 2) for x in np.arange(-6.80, 6.81, 0.35)]
-        if 0.0 not in corridor_xs:
-            corridor_xs.append(0.0)
-            corridor_xs.sort()
-        for cx in corridor_xs:
-            hospital_waypoints.append((cx, 0.0))
-        for wx, wy in hospital_waypoints:
-            gx = int(round((wx - origin[0]) / resolution))
-            gy = int(round((wy - origin[1]) / resolution))
-            py = (height - 1) - gy
-            px = gx
-            try_add_node(px, py)
+        # Legacy hardcoded hospital doorway waypoints (only when ML segmentation is disabled/unavailable)
+        if abs(width * resolution - 17.0) < 1.0 and abs(height * resolution - 13.0) < 1.0:
+            print("Hospital environment detected (legacy mode). Adding hardcoded doorway transit waypoints...")
+            hospital_waypoints = [
+                # R1 (Patient Room 1)
+                (-5.30, 0.0), (-5.30, 1.075), (-5.30, 1.60), (-6.0, 2.5), (-6.0, 4.5),
+                # R2 (Patient Room 2)
+                (-2.10, 0.0), (-2.10, 1.075), (-2.10, 1.60), (-3.2, 2.5), (-3.2, 4.5),
+                # DR (Doctor's Room): Entry and West Aisle past desk to northern area
+                (-1.00, 0.0), (-1.00, 1.075), (-1.00, 1.60), (-1.25, 2.40), (-1.25, 3.20), (-1.25, 4.00), (-0.30, 5.20),
+                # LAB (Laboratory)
+                ( 2.15, 0.0), ( 2.15, 1.075), ( 2.15, 1.60), ( 3.0, 2.8), ( 3.0, 4.5),
+                # SC (Sample Collection): Entry and West Aisle past phlebotomy chair
+                ( 5.30, 0.0), ( 5.30, 1.075), ( 5.30, 1.60), ( 5.08, 2.50), ( 5.08, 3.80), ( 6.0, 5.0),
+                # PH (Pharmacy): Doorway and clear transit aisle between counter (X=-5.45) and wall (X=-4.60)
+                (-5.10, 0.0), (-5.10, -1.075), (-5.10, -1.60),
+                (-5.05, -2.20), (-5.05, -2.80), (-5.05, -3.40), (-5.05, -4.00), (-5.05, -4.60),
+                (-5.60, -4.60), (-6.00, -4.60), (-6.00, -2.20),
+                # RW (Reception & Waiting)
+                (-1.95, 0.0), (-1.95, -1.075), (-1.95, -1.60), (-1.95, -3.0), (-1.95, -4.5),
+                # NS (Nurses Station): Entry and Middle Aisle past cabinet
+                ( 1.20, 0.0), ( 1.20, -1.075), ( 1.20, -1.60), ( 1.50, -2.50), ( 1.50, -3.50), ( 1.50, -4.80),
+                # UT (Utility)
+                ( 4.35, 0.0), ( 4.35, -1.075), ( 4.35, -1.60), ( 5.0, -2.5), ( 5.0, -4.5),
+                # Toilet M: Doorway at X=7.15
+                ( 7.15, 0.0), ( 7.15, -1.075), ( 7.15, -1.55), ( 7.15, -2.30),
+                # Toilet F: Doorway from UT at X=6.325, Y=-4.45
+                ( 5.50, -4.45), ( 5.90, -4.45), ( 6.325, -4.45), ( 6.70, -4.45), ( 7.00, -4.45), ( 7.00, -5.20),
+                # Main South Entrance
+                (-1.95, -5.20), (-1.95, -5.925),
+            ]
+            corridor_xs = [round(float(x), 2) for x in np.arange(-6.80, 6.81, 0.35)]
+            if 0.0 not in corridor_xs:
+                corridor_xs.append(0.0)
+                corridor_xs.sort()
+            for cx in corridor_xs:
+                hospital_waypoints.append((cx, 0.0))
+            for wx, wy in hospital_waypoints:
+                gx = int(round((wx - origin[0]) / resolution))
+                gy = int(round((wy - origin[1]) / resolution))
+                py = (height - 1) - gy
+                px = gx
+                try_add_node(px, py)
 
     print(f"Generated {len(candidate_nodes)} candidate nodes.")
 
@@ -270,6 +587,8 @@ def extract_graph(
         "nodes": [],
         "edges": []
     }
+    zone_counts = {"doorway": 0, "corridor": 0, "open_room": 0}
+    node_zone_by_old_idx: Dict[int, str] = {}
 
     for old_idx in sorted(list(valid_nodes)):
         n = old_to_new[old_idx]
@@ -278,6 +597,10 @@ def extract_graph(
         wx = origin[0] + px * resolution
         wy = origin[1] + (height - py - 1) * resolution
         c = float(dist_transform[py, px] * resolution)
+        lbl = int(pred_mask[py, px]) if pred_mask is not None else -1
+        zone_type = _zone_name_from_label(lbl, c)
+        zone_counts[zone_type] = zone_counts.get(zone_type, 0) + 1
+        node_zone_by_old_idx[old_idx] = zone_type
 
         json_graph["nodes"].append({
             "id": f"N{n}",
@@ -285,35 +608,92 @@ def extract_graph(
             "y": round(wy, 4),
             "px": int(px),
             "py": int(py),
-            "clearance": round(c, 3)
+            "clearance": round(c, 3),
+            "zone_type": zone_type,
         })
 
-    exported_edges = set()
-
+    # Deduplicate undirected edges among valid_nodes
+    valid_undir_edges: List[Tuple[int, int, float]] = []
+    seen_undir = set()
     for u, v, weight in edges:
         if u in valid_nodes and v in valid_nodes:
-            new_u = old_to_new[u]
-            new_v = old_to_new[v]
+            key = (u, v) if u <= v else (v, u)
+            if key not in seen_undir:
+                seen_undir.add(key)
+                valid_undir_edges.append((u, v, float(weight)))
 
-            # Forward edge
-            edge_fwd = (f"N{new_u}", f"N{new_v}")
-            if edge_fwd not in exported_edges:
-                json_graph["edges"].append({
-                    "from": edge_fwd[0],
-                    "to": edge_fwd[1],
-                    "cost": round(weight, 4)
-                })
-                exported_edges.add(edge_fwd)
+    # Score congestion multipliers using EdgeCostRuntime
+    congestion_model_used = False
+    mult_map: Dict[Tuple[str, str], float] = {}
+    if use_congestion_costs and _ML_MODULES_AVAILABLE and EdgeCostRuntime is not None and valid_undir_edges:
+        try:
+            ec_mp = _resolve_model_file(edge_cost_model_path, "edge_cost_model.npz")
+            pr_mp = _resolve_model_file(priors_path, "congestion_priors.json")
+            cost_rt = EdgeCostRuntime(model_path=ec_mp, priors_path=pr_mp)
+            congestion_model_used = bool(cost_rt.loaded)
+            undir_dicts = [
+                {"from": f"N{old_to_new[u]}", "to": f"N{old_to_new[v]}"}
+                for u, v, _ in valid_undir_edges
+            ]
+            mult_map = cost_rt.score_graph_edges(
+                nodes=json_graph["nodes"],
+                edges=undir_dicts,
+                dist_transform_m=dist_transform_m,
+                resolution=resolution,
+                origin=origin,
+                width=width,
+                height=height,
+                seg_probs=seg_probs,
+                map_name=map_base_name,
+            )
+            print(
+                f"Edge congestion scoring ({cost_rt.model_type}, loaded={cost_rt.loaded}, "
+                f"priors={len(cost_rt.priors)} maps) complete."
+            )
+        except Exception as e:
+            print(f"Note: Edge congestion scoring failed ({e}); using base geometric distances.")
+            mult_map = {}
+            congestion_model_used = False
 
-            # Reverse edge
-            edge_rev = (f"N{new_v}", f"N{new_u}")
-            if edge_rev not in exported_edges:
-                json_graph["edges"].append({
-                    "from": edge_rev[0],
-                    "to": edge_rev[1],
-                    "cost": round(weight, 4)
-                })
-                exported_edges.add(edge_rev)
+    exported_edges = set()
+    edge_mults_for_vis: List[Tuple[int, int, float]] = []
+    all_mults: List[float] = []
+
+    for u, v, base_dist in valid_undir_edges:
+        nid_u = f"N{old_to_new[u]}"
+        nid_v = f"N{old_to_new[v]}"
+        mult = float(mult_map.get((nid_u, nid_v), mult_map.get((nid_v, nid_u), 1.0))) if use_congestion_costs else 1.0
+        eff_cost = base_dist * (1.0 + float(congestion_weight) * (mult - 1.0)) if use_congestion_costs else base_dist
+        eff_cost = max(0.0001, eff_cost)
+        edge_mults_for_vis.append((u, v, mult))
+        all_mults.append(mult)
+
+        # Forward edge
+        edge_fwd = (nid_u, nid_v)
+        if edge_fwd not in exported_edges:
+            json_graph["edges"].append({
+                "from": edge_fwd[0],
+                "to": edge_fwd[1],
+                "base_cost": round(base_dist, 4),
+                "congestion_multiplier": round(mult, 4),
+                "cost": round(eff_cost, 4),
+            })
+            exported_edges.add(edge_fwd)
+
+        # Reverse edge
+        edge_rev = (nid_v, nid_u)
+        if edge_rev not in exported_edges:
+            json_graph["edges"].append({
+                "from": edge_rev[0],
+                "to": edge_rev[1],
+                "base_cost": round(base_dist, 4),
+                "congestion_multiplier": round(mult, 4),
+                "cost": round(eff_cost, 4),
+            })
+            exported_edges.add(edge_rev)
+
+    mean_mult = round(float(np.mean(all_mults)), 4) if all_mults else 1.0
+    max_mult = round(float(np.max(all_mults)), 4) if all_mults else 1.0
 
     norm_dir = os.path.normpath(dir_name)
     if os.path.basename(norm_dir) == 'yaml':
@@ -331,6 +711,14 @@ def extract_graph(
         json.dump(json_graph, f, indent=4)
     print(f"Graph exported to {json_path}")
 
+    # Re-snap places JSON only when writing default <map_base_name>_graph.json (output_json is None)
+    if output_json is None:
+        places_path = os.path.join(default_json_dir, f"{map_base_name}_places.json")
+        if os.path.exists(places_path):
+            snapped = _snap_places_file(places_path, json_graph["nodes"])
+            if snapped:
+                print(f"Re-snapped {snapped} places in {places_path} to new graph nodes.")
+
     # Only overwrite warehouse_graph.json when explicitly requested (prevents cross-map pollution)
     if sync_default:
         default_graph_path = os.path.join(default_json_dir, "warehouse_graph.json")
@@ -344,17 +732,23 @@ def extract_graph(
     # Visualization
     vis_img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
 
-    # Draw edges
-    for u, v, weight in edges:
-        if u in valid_nodes and v in valid_nodes:
-            pt1 = (candidate_nodes[u][0], candidate_nodes[u][1])
-            pt2 = (candidate_nodes[v][0], candidate_nodes[v][1])
-            cv2.line(vis_img, pt1, pt2, (255, 120, 0), 1)  # cyan/blue connection line
+    # Draw edges sorted by congestion multiplier so congested edges remain visible on top
+    for u, v, mult in sorted(edge_mults_for_vis, key=lambda item: item[2]):
+        pt1 = (candidate_nodes[u][0], candidate_nodes[u][1])
+        pt2 = (candidate_nodes[v][0], candidate_nodes[v][1])
+        if mult <= 1.15:
+            color = (255, 160, 0)  # cyan/blue (BGR)
+        elif mult <= 1.65:
+            color = (0, 180, 255)  # amber (BGR)
+        else:
+            color = (0, 60, 255)   # red (BGR)
+        cv2.line(vis_img, pt1, pt2, color, 1)
 
-    # Draw nodes
+    # Draw nodes: highlight doorway nodes in green, others in red
     for u in valid_nodes:
         pt = (candidate_nodes[u][0], candidate_nodes[u][1])
-        cv2.circle(vis_img, pt, 2, (0, 0, 255), -1)
+        node_color = (0, 230, 80) if node_zone_by_old_idx.get(u) == "doorway" else (0, 0, 255)
+        cv2.circle(vis_img, pt, 2, node_color, -1)
 
     vis_path = output_vis or os.path.join(default_png_dir, f"{map_base_name}_graph_vis.png")
     os.makedirs(os.path.dirname(vis_path) or '.', exist_ok=True)
@@ -387,7 +781,12 @@ def extract_graph(
             "min_clearance": min_clearance,
             "global_search_radius": global_search_radius,
             "avg_connectivity": round(len(json_graph["edges"]) / max(1, len(valid_nodes)), 2),
-            "connected_components": len(components)
+            "connected_components": len(components),
+            "ml_segmentation_used": ml_segmentation_used,
+            "congestion_model_used": congestion_model_used,
+            "zone_counts": zone_counts,
+            "mean_congestion_multiplier": mean_mult,
+            "max_congestion_multiplier": max_mult,
         }
     }
 
@@ -403,6 +802,10 @@ if __name__ == "__main__":
     parser.add_argument("--step-open", type=float, default=0.85, help="Open space grid step in meters")
     parser.add_argument("--sync-default", action="store_true", help="Also copy to warehouse_graph.json in map dir")
     parser.add_argument("--output", type=str, default=None, help="Output JSON path")
+    parser.add_argument("--output-vis", type=str, default=None, help="Output visualization PNG path")
+    parser.add_argument("--no-ml-segmentation", dest="use_ml_segmentation", action="store_false", default=True, help="Disable ML map segmentation")
+    parser.add_argument("--no-congestion-costs", dest="use_congestion_costs", action="store_false", default=True, help="Disable ML edge congestion costs")
+    parser.add_argument("--congestion-weight", type=float, default=1.0, help="Weight applied to (congestion_multiplier - 1.0)")
     args = parser.parse_args()
 
     extract_graph(
@@ -414,5 +817,9 @@ if __name__ == "__main__":
         step_medium=args.step_medium,
         step_open=args.step_open,
         output_json=args.output,
+        output_vis=args.output_vis,
         sync_default=args.sync_default,
+        use_ml_segmentation=args.use_ml_segmentation,
+        use_congestion_costs=args.use_congestion_costs,
+        congestion_weight=args.congestion_weight,
     )

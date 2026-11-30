@@ -2,35 +2,39 @@
     "nodes": [
         {
             "id": "N0",
-            "x": -0.921,
-            "y": 0.787,
-            "px": 24,
-            "py": 8,
-            "clearance": 0.25
+            "x": -1.421,
+            "y": 0.087,
+            "px": 14,
+            "py": 22,
+            "clearance": 0.489,
+            "zone_type": "corridor"
         },
         {
             "id": "N1",
+            "x": -0.871,
+            "y": 0.737,
+            "px": 25,
+            "py": 9,
+            "clearance": 0.3,
+            "zone_type": "open_room"
+        },
+        {
+            "id": "N2",
             "x": -1.721,
             "y": 0.387,
             "px": 8,
             "py": 16,
-            "clearance": 0.27
-        },
-        {
-            "id": "N2",
-            "x": -1.321,
-            "y": 0.387,
-            "px": 16,
-            "py": 16,
-            "clearance": 0.3
+            "clearance": 0.27,
+            "zone_type": "corridor"
         },
         {
             "id": "N3",
             "x": -1.321,
-            "y": -0.013,
+            "y": 0.387,
             "px": 16,
-            "py": 24,
-            "clearance": 0.5
+            "py": 16,
+            "clearance": 0.3,
+            "zone_type": "corridor"
         },
         {
             "id": "N4",
@@ -38,7 +42,8 @@
             "y": -0.013,
             "px": 24,
             "py": 24,
-            "clearance": 0.4
+            "clearance": 0.4,
+            "zone_type": "open_room"
         },
         {
             "id": "N5",
@@ -46,7 +51,8 @@
             "y": -0.013,
             "px": 32,
             "py": 24,
-            "clearance": 0.45
+            "clearance": 0.45,
+            "zone_type": "open_room"
         },
         {
             "id": "N6",
@@ -54,7 +60,8 @@
             "y": -0.013,
             "px": 40,
             "py": 24,
-            "clearance": 0.45
+            "clearance": 0.45,
+            "zone_type": "open_room"
         },
         {
             "id": "N7",
@@ -62,7 +69,8 @@
             "y": -0.013,
             "px": 48,
             "py": 24,
-            "clearance": 0.36
+            "clearance": 0.36,
+            "zone_type": "open_room"
         },
         {
             "id": "N8",
@@ -70,1905 +78,4083 @@
             "y": -0.413,
             "px": 16,
             "py": 32,
-            "clearance": 0.46
+            "clearance": 0.46,
+            "zone_type": "open_room"
         },
         {
             "id": "N9",
-            "x": -0.921,
-            "y": -0.413,
-            "px": 24,
-            "py": 32,
-            "clearance": 0.8
-        },
-        {
-            "id": "N10",
-            "x": -0.521,
-            "y": -0.413,
-            "px": 32,
-            "py": 32,
-            "clearance": 0.75
-        },
-        {
-            "id": "N11",
-            "x": -0.121,
-            "y": -0.413,
-            "px": 40,
-            "py": 32,
-            "clearance": 0.589
-        },
-        {
-            "id": "N12",
             "x": 0.279,
             "y": -0.413,
             "px": 48,
             "py": 32,
-            "clearance": 0.49
+            "clearance": 0.49,
+            "zone_type": "open_room"
         },
         {
-            "id": "N13",
+            "id": "N10",
             "x": 0.679,
             "y": -0.413,
             "px": 56,
             "py": 32,
-            "clearance": 0.25
+            "clearance": 0.25,
+            "zone_type": "corridor"
         },
         {
-            "id": "N14",
+            "id": "N11",
             "x": -1.321,
             "y": -0.813,
             "px": 16,
             "py": 40,
-            "clearance": 0.37
+            "clearance": 0.37,
+            "zone_type": "open_room"
         },
         {
-            "id": "N15",
-            "x": -0.921,
-            "y": -0.813,
-            "px": 24,
-            "py": 40,
-            "clearance": 0.77
-        },
-        {
-            "id": "N16",
+            "id": "N12",
             "x": -0.521,
             "y": -0.813,
             "px": 32,
             "py": 40,
-            "clearance": 0.489
+            "clearance": 0.489,
+            "zone_type": "open_room"
         },
         {
-            "id": "N17",
+            "id": "N13",
             "x": -0.121,
             "y": -0.813,
             "px": 40,
             "py": 40,
-            "clearance": 0.21
+            "clearance": 0.21,
+            "zone_type": "open_room"
         },
         {
-            "id": "N18",
+            "id": "N14",
             "x": -1.321,
             "y": -1.213,
             "px": 16,
             "py": 48,
-            "clearance": 0.3
+            "clearance": 0.3,
+            "zone_type": "open_room"
         },
         {
-            "id": "N19",
+            "id": "N15",
             "x": -0.921,
             "y": -1.213,
             "px": 24,
             "py": 48,
-            "clearance": 0.439
+            "clearance": 0.439,
+            "zone_type": "open_room"
         },
         {
-            "id": "N20",
+            "id": "N16",
             "x": -0.521,
             "y": -1.213,
             "px": 32,
             "py": 48,
-            "clearance": 0.35
+            "clearance": 0.35,
+            "zone_type": "open_room"
+        },
+        {
+            "id": "N17",
+            "x": -1.271,
+            "y": -0.513,
+            "px": 17,
+            "py": 34,
+            "clearance": 0.489,
+            "zone_type": "open_room"
+        },
+        {
+            "id": "N18",
+            "x": -0.421,
+            "y": -0.513,
+            "px": 34,
+            "py": 34,
+            "clearance": 0.61,
+            "zone_type": "open_room"
+        },
+        {
+            "id": "N19",
+            "x": -1.271,
+            "y": -1.363,
+            "px": 17,
+            "py": 51,
+            "clearance": 0.26,
+            "zone_type": "open_room"
+        },
+        {
+            "id": "N20",
+            "x": -1.571,
+            "y": 0.637,
+            "px": 11,
+            "py": 11,
+            "clearance": 0.25,
+            "zone_type": "corridor"
+        },
+        {
+            "id": "N21",
+            "x": -0.471,
+            "y": 0.087,
+            "px": 33,
+            "py": 22,
+            "clearance": 0.35,
+            "zone_type": "open_room"
+        },
+        {
+            "id": "N22",
+            "x": 0.079,
+            "y": 0.087,
+            "px": 44,
+            "py": 22,
+            "clearance": 0.4,
+            "zone_type": "corridor"
+        },
+        {
+            "id": "N23",
+            "x": -1.021,
+            "y": -0.463,
+            "px": 22,
+            "py": 33,
+            "clearance": 0.749,
+            "zone_type": "open_room"
+        },
+        {
+            "id": "N24",
+            "x": -0.471,
+            "y": -0.463,
+            "px": 33,
+            "py": 33,
+            "clearance": 0.68,
+            "zone_type": "open_room"
+        },
+        {
+            "id": "N25",
+            "x": -1.021,
+            "y": -1.013,
+            "px": 22,
+            "py": 44,
+            "clearance": 0.639,
+            "zone_type": "open_room"
         }
     ],
     "edges": [
         {
             "from": "N0",
-            "to": "N1",
-            "cost": 0.8944
+            "to": "N2",
+            "base_cost": 0.4243,
+            "congestion_multiplier": 2.086,
+            "cost": 0.885
         },
         {
-            "from": "N1",
+            "from": "N2",
             "to": "N0",
-            "cost": 0.8944
+            "base_cost": 0.4243,
+            "congestion_multiplier": 2.086,
+            "cost": 0.885
         },
         {
             "from": "N0",
-            "to": "N2",
-            "cost": 0.5657
+            "to": "N3",
+            "base_cost": 0.3162,
+            "congestion_multiplier": 2.086,
+            "cost": 0.6597
         },
         {
-            "from": "N2",
+            "from": "N3",
             "to": "N0",
-            "cost": 0.5657
+            "base_cost": 0.3162,
+            "congestion_multiplier": 2.086,
+            "cost": 0.6597
+        },
+        {
+            "from": "N0",
+            "to": "N4",
+            "base_cost": 0.5099,
+            "congestion_multiplier": 2.086,
+            "cost": 1.0637
+        },
+        {
+            "from": "N4",
+            "to": "N0",
+            "base_cost": 0.5099,
+            "congestion_multiplier": 2.086,
+            "cost": 1.0637
+        },
+        {
+            "from": "N0",
+            "to": "N5",
+            "base_cost": 0.9055,
+            "congestion_multiplier": 2.0823,
+            "cost": 1.8856
+        },
+        {
+            "from": "N5",
+            "to": "N0",
+            "base_cost": 0.9055,
+            "congestion_multiplier": 2.0823,
+            "cost": 1.8856
+        },
+        {
+            "from": "N0",
+            "to": "N6",
+            "base_cost": 1.3038,
+            "congestion_multiplier": 2.0252,
+            "cost": 2.6405
+        },
+        {
+            "from": "N6",
+            "to": "N0",
+            "base_cost": 1.3038,
+            "congestion_multiplier": 2.0252,
+            "cost": 2.6405
+        },
+        {
+            "from": "N0",
+            "to": "N7",
+            "base_cost": 1.7029,
+            "congestion_multiplier": 2.0502,
+            "cost": 3.4913
+        },
+        {
+            "from": "N7",
+            "to": "N0",
+            "base_cost": 1.7029,
+            "congestion_multiplier": 2.0502,
+            "cost": 3.4913
+        },
+        {
+            "from": "N0",
+            "to": "N8",
+            "base_cost": 0.5099,
+            "congestion_multiplier": 2.1001,
+            "cost": 1.0709
+        },
+        {
+            "from": "N8",
+            "to": "N0",
+            "base_cost": 0.5099,
+            "congestion_multiplier": 2.1001,
+            "cost": 1.0709
+        },
+        {
+            "from": "N0",
+            "to": "N9",
+            "base_cost": 1.772,
+            "congestion_multiplier": 2.0643,
+            "cost": 3.6579
+        },
+        {
+            "from": "N9",
+            "to": "N0",
+            "base_cost": 1.772,
+            "congestion_multiplier": 2.0643,
+            "cost": 3.6579
+        },
+        {
+            "from": "N0",
+            "to": "N11",
+            "base_cost": 0.9055,
+            "congestion_multiplier": 2.0253,
+            "cost": 1.834
+        },
+        {
+            "from": "N11",
+            "to": "N0",
+            "base_cost": 0.9055,
+            "congestion_multiplier": 2.0253,
+            "cost": 1.834
+        },
+        {
+            "from": "N0",
+            "to": "N12",
+            "base_cost": 1.2728,
+            "congestion_multiplier": 2.0216,
+            "cost": 2.5731
+        },
+        {
+            "from": "N12",
+            "to": "N0",
+            "base_cost": 1.2728,
+            "congestion_multiplier": 2.0216,
+            "cost": 2.5731
+        },
+        {
+            "from": "N0",
+            "to": "N13",
+            "base_cost": 1.5811,
+            "congestion_multiplier": 2.0716,
+            "cost": 3.2755
+        },
+        {
+            "from": "N13",
+            "to": "N0",
+            "base_cost": 1.5811,
+            "congestion_multiplier": 2.0716,
+            "cost": 3.2755
+        },
+        {
+            "from": "N0",
+            "to": "N14",
+            "base_cost": 1.3038,
+            "congestion_multiplier": 1.9514,
+            "cost": 2.5443
+        },
+        {
+            "from": "N14",
+            "to": "N0",
+            "base_cost": 1.3038,
+            "congestion_multiplier": 1.9514,
+            "cost": 2.5443
+        },
+        {
+            "from": "N0",
+            "to": "N15",
+            "base_cost": 1.3928,
+            "congestion_multiplier": 1.8956,
+            "cost": 2.6403
+        },
+        {
+            "from": "N15",
+            "to": "N0",
+            "base_cost": 1.3928,
+            "congestion_multiplier": 1.8956,
+            "cost": 2.6403
+        },
+        {
+            "from": "N0",
+            "to": "N16",
+            "base_cost": 1.5811,
+            "congestion_multiplier": 1.9645,
+            "cost": 3.1061
+        },
+        {
+            "from": "N16",
+            "to": "N0",
+            "base_cost": 1.5811,
+            "congestion_multiplier": 1.9645,
+            "cost": 3.1061
+        },
+        {
+            "from": "N0",
+            "to": "N17",
+            "base_cost": 0.6185,
+            "congestion_multiplier": 2.1001,
+            "cost": 1.2989
+        },
+        {
+            "from": "N17",
+            "to": "N0",
+            "base_cost": 0.6185,
+            "congestion_multiplier": 2.1001,
+            "cost": 1.2989
+        },
+        {
+            "from": "N0",
+            "to": "N18",
+            "base_cost": 1.1662,
+            "congestion_multiplier": 2.0643,
+            "cost": 2.4073
+        },
+        {
+            "from": "N18",
+            "to": "N0",
+            "base_cost": 1.1662,
+            "congestion_multiplier": 2.0643,
+            "cost": 2.4073
+        },
+        {
+            "from": "N0",
+            "to": "N20",
+            "base_cost": 0.5701,
+            "congestion_multiplier": 2.086,
+            "cost": 1.1892
+        },
+        {
+            "from": "N20",
+            "to": "N0",
+            "base_cost": 0.5701,
+            "congestion_multiplier": 2.086,
+            "cost": 1.1892
+        },
+        {
+            "from": "N0",
+            "to": "N21",
+            "base_cost": 0.95,
+            "congestion_multiplier": 2.0636,
+            "cost": 1.9604
+        },
+        {
+            "from": "N21",
+            "to": "N0",
+            "base_cost": 0.95,
+            "congestion_multiplier": 2.0636,
+            "cost": 1.9604
+        },
+        {
+            "from": "N0",
+            "to": "N22",
+            "base_cost": 1.5,
+            "congestion_multiplier": 2.0502,
+            "cost": 3.0753
+        },
+        {
+            "from": "N22",
+            "to": "N0",
+            "base_cost": 1.5,
+            "congestion_multiplier": 2.0502,
+            "cost": 3.0753
+        },
+        {
+            "from": "N0",
+            "to": "N23",
+            "base_cost": 0.6801,
+            "congestion_multiplier": 2.091,
+            "cost": 1.422
+        },
+        {
+            "from": "N23",
+            "to": "N0",
+            "base_cost": 0.6801,
+            "congestion_multiplier": 2.091,
+            "cost": 1.422
+        },
+        {
+            "from": "N0",
+            "to": "N24",
+            "base_cost": 1.0977,
+            "congestion_multiplier": 2.0643,
+            "cost": 2.266
+        },
+        {
+            "from": "N24",
+            "to": "N0",
+            "base_cost": 1.0977,
+            "congestion_multiplier": 2.0643,
+            "cost": 2.266
+        },
+        {
+            "from": "N0",
+            "to": "N25",
+            "base_cost": 1.1705,
+            "congestion_multiplier": 1.8865,
+            "cost": 2.2081
+        },
+        {
+            "from": "N25",
+            "to": "N0",
+            "base_cost": 1.1705,
+            "congestion_multiplier": 1.8865,
+            "cost": 2.2081
+        },
+        {
+            "from": "N0",
+            "to": "N19",
+            "base_cost": 1.4577,
+            "congestion_multiplier": 1.9356,
+            "cost": 2.8216
+        },
+        {
+            "from": "N19",
+            "to": "N0",
+            "base_cost": 1.4577,
+            "congestion_multiplier": 1.9356,
+            "cost": 2.8216
+        },
+        {
+            "from": "N0",
+            "to": "N10",
+            "base_cost": 2.1587,
+            "congestion_multiplier": 2.074,
+            "cost": 4.4771
+        },
+        {
+            "from": "N10",
+            "to": "N0",
+            "base_cost": 2.1587,
+            "congestion_multiplier": 2.074,
+            "cost": 4.4771
         },
         {
             "from": "N1",
             "to": "N2",
-            "cost": 0.4
+            "base_cost": 0.9192,
+            "congestion_multiplier": 1.9308,
+            "cost": 1.7749
         },
         {
             "from": "N2",
             "to": "N1",
-            "cost": 0.4
+            "base_cost": 0.9192,
+            "congestion_multiplier": 1.9308,
+            "cost": 1.7749
         },
         {
             "from": "N1",
+            "to": "N20",
+            "base_cost": 0.7071,
+            "congestion_multiplier": 1.9426,
+            "cost": 1.3736
+        },
+        {
+            "from": "N20",
+            "to": "N1",
+            "base_cost": 0.7071,
+            "congestion_multiplier": 1.9426,
+            "cost": 1.3736
+        },
+        {
+            "from": "N2",
             "to": "N3",
-            "cost": 0.5657
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.9916,
+            "cost": 0.7967
         },
         {
             "from": "N3",
-            "to": "N1",
-            "cost": 0.5657
+            "to": "N2",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.9916,
+            "cost": 0.7967
         },
         {
-            "from": "N1",
+            "from": "N2",
             "to": "N4",
-            "cost": 0.8944
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.086,
+            "cost": 1.8658
         },
         {
             "from": "N4",
-            "to": "N1",
-            "cost": 0.8944
+            "to": "N2",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.086,
+            "cost": 1.8658
         },
         {
-            "from": "N1",
+            "from": "N2",
             "to": "N5",
-            "cost": 1.2649
+            "base_cost": 1.2649,
+            "congestion_multiplier": 2.0672,
+            "cost": 2.6148
         },
         {
             "from": "N5",
-            "to": "N1",
-            "cost": 1.2649
+            "to": "N2",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 2.0672,
+            "cost": 2.6148
         },
         {
-            "from": "N1",
+            "from": "N2",
             "to": "N8",
-            "cost": 0.8944
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.086,
+            "cost": 1.8658
         },
         {
             "from": "N8",
-            "to": "N1",
-            "cost": 0.8944
+            "to": "N2",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.086,
+            "cost": 1.8658
         },
         {
-            "from": "N1",
+            "from": "N2",
             "to": "N9",
-            "cost": 1.1314
+            "base_cost": 2.1541,
+            "congestion_multiplier": 2.0252,
+            "cost": 4.3624
         },
         {
             "from": "N9",
-            "to": "N1",
-            "cost": 1.1314
+            "to": "N2",
+            "base_cost": 2.1541,
+            "congestion_multiplier": 2.0252,
+            "cost": 4.3624
         },
         {
-            "from": "N1",
-            "to": "N10",
-            "cost": 1.4422
-        },
-        {
-            "from": "N10",
-            "to": "N1",
-            "cost": 1.4422
-        },
-        {
-            "from": "N1",
+            "from": "N2",
             "to": "N11",
-            "cost": 1.7889
+            "base_cost": 1.2649,
+            "congestion_multiplier": 1.7125,
+            "cost": 2.1662
         },
         {
             "from": "N11",
-            "to": "N1",
-            "cost": 1.7889
+            "to": "N2",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 1.7125,
+            "cost": 2.1662
         },
         {
-            "from": "N1",
+            "from": "N2",
             "to": "N12",
-            "cost": 2.1541
+            "base_cost": 1.6971,
+            "congestion_multiplier": 2.0166,
+            "cost": 3.4223
         },
         {
             "from": "N12",
-            "to": "N1",
-            "cost": 2.1541
+            "to": "N2",
+            "base_cost": 1.6971,
+            "congestion_multiplier": 2.0166,
+            "cost": 3.4223
         },
         {
-            "from": "N1",
+            "from": "N2",
+            "to": "N13",
+            "base_cost": 2.0,
+            "congestion_multiplier": 2.0575,
+            "cost": 4.115
+        },
+        {
+            "from": "N13",
+            "to": "N2",
+            "base_cost": 2.0,
+            "congestion_multiplier": 2.0575,
+            "cost": 4.115
+        },
+        {
+            "from": "N2",
             "to": "N14",
-            "cost": 1.2649
+            "base_cost": 1.6492,
+            "congestion_multiplier": 1.7095,
+            "cost": 2.8194
         },
         {
             "from": "N14",
-            "to": "N1",
-            "cost": 1.2649
+            "to": "N2",
+            "base_cost": 1.6492,
+            "congestion_multiplier": 1.7095,
+            "cost": 2.8194
         },
         {
-            "from": "N1",
+            "from": "N2",
             "to": "N15",
-            "cost": 1.4422
+            "base_cost": 1.7889,
+            "congestion_multiplier": 1.6638,
+            "cost": 2.9762
         },
         {
             "from": "N15",
-            "to": "N1",
-            "cost": 1.4422
+            "to": "N2",
+            "base_cost": 1.7889,
+            "congestion_multiplier": 1.6638,
+            "cost": 2.9762
         },
         {
-            "from": "N1",
+            "from": "N2",
             "to": "N16",
-            "cost": 1.6971
+            "base_cost": 2.0,
+            "congestion_multiplier": 1.9645,
+            "cost": 3.9289
         },
         {
             "from": "N16",
-            "to": "N1",
-            "cost": 1.6971
+            "to": "N2",
+            "base_cost": 2.0,
+            "congestion_multiplier": 1.9645,
+            "cost": 3.9289
         },
         {
-            "from": "N1",
+            "from": "N2",
             "to": "N17",
+            "base_cost": 1.0062,
+            "congestion_multiplier": 2.0774,
+            "cost": 2.0904
+        },
+        {
+            "from": "N17",
+            "to": "N2",
+            "base_cost": 1.0062,
+            "congestion_multiplier": 2.0774,
+            "cost": 2.0904
+        },
+        {
+            "from": "N2",
+            "to": "N18",
+            "base_cost": 1.5811,
+            "congestion_multiplier": 2.0252,
+            "cost": 3.2021
+        },
+        {
+            "from": "N18",
+            "to": "N2",
+            "base_cost": 1.5811,
+            "congestion_multiplier": 2.0252,
+            "cost": 3.2021
+        },
+        {
+            "from": "N2",
+            "to": "N20",
+            "base_cost": 0.2915,
+            "congestion_multiplier": 1.9308,
+            "cost": 0.5629
+        },
+        {
+            "from": "N20",
+            "to": "N2",
+            "base_cost": 0.2915,
+            "congestion_multiplier": 1.9308,
+            "cost": 0.5629
+        },
+        {
+            "from": "N2",
+            "to": "N23",
+            "base_cost": 1.1011,
+            "congestion_multiplier": 2.086,
+            "cost": 2.297
+        },
+        {
+            "from": "N23",
+            "to": "N2",
+            "base_cost": 1.1011,
+            "congestion_multiplier": 2.086,
+            "cost": 2.297
+        },
+        {
+            "from": "N2",
+            "to": "N24",
+            "base_cost": 1.5116,
+            "congestion_multiplier": 2.0502,
+            "cost": 3.0991
+        },
+        {
+            "from": "N24",
+            "to": "N2",
+            "base_cost": 1.5116,
+            "congestion_multiplier": 2.0502,
+            "cost": 3.0991
+        },
+        {
+            "from": "N2",
+            "to": "N25",
+            "base_cost": 1.5652,
+            "congestion_multiplier": 1.6638,
+            "cost": 2.6042
+        },
+        {
+            "from": "N25",
+            "to": "N2",
+            "base_cost": 1.5652,
+            "congestion_multiplier": 1.6638,
+            "cost": 2.6042
+        },
+        {
+            "from": "N2",
+            "to": "N19",
+            "base_cost": 1.8069,
+            "congestion_multiplier": 1.7227,
+            "cost": 3.1128
+        },
+        {
+            "from": "N19",
+            "to": "N2",
+            "base_cost": 1.8069,
+            "congestion_multiplier": 1.7227,
+            "cost": 3.1128
+        },
+        {
+            "from": "N3",
+            "to": "N4",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 2.0837,
+            "cost": 1.1787
+        },
+        {
+            "from": "N4",
+            "to": "N3",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 2.0837,
+            "cost": 1.1787
+        },
+        {
+            "from": "N3",
+            "to": "N8",
+            "base_cost": 0.8,
+            "congestion_multiplier": 2.086,
+            "cost": 1.6688
+        },
+        {
+            "from": "N8",
+            "to": "N3",
+            "base_cost": 0.8,
+            "congestion_multiplier": 2.086,
+            "cost": 1.6688
+        },
+        {
+            "from": "N3",
+            "to": "N11",
+            "base_cost": 1.2,
+            "congestion_multiplier": 2.0345,
+            "cost": 2.4414
+        },
+        {
+            "from": "N11",
+            "to": "N3",
+            "base_cost": 1.2,
+            "congestion_multiplier": 2.0345,
+            "cost": 2.4414
+        },
+        {
+            "from": "N3",
+            "to": "N12",
+            "base_cost": 1.4422,
+            "congestion_multiplier": 2.0466,
+            "cost": 2.9517
+        },
+        {
+            "from": "N12",
+            "to": "N3",
+            "base_cost": 1.4422,
+            "congestion_multiplier": 2.0466,
+            "cost": 2.9517
+        },
+        {
+            "from": "N3",
+            "to": "N13",
+            "base_cost": 1.6971,
+            "congestion_multiplier": 2.0325,
+            "cost": 3.4493
+        },
+        {
+            "from": "N13",
+            "to": "N3",
+            "base_cost": 1.6971,
+            "congestion_multiplier": 2.0325,
+            "cost": 3.4493
+        },
+        {
+            "from": "N3",
+            "to": "N14",
+            "base_cost": 1.6,
+            "congestion_multiplier": 2.0253,
+            "cost": 3.2405
+        },
+        {
+            "from": "N14",
+            "to": "N3",
+            "base_cost": 1.6,
+            "congestion_multiplier": 2.0253,
+            "cost": 3.2405
+        },
+        {
+            "from": "N3",
+            "to": "N15",
+            "base_cost": 1.6492,
+            "congestion_multiplier": 1.9895,
+            "cost": 3.2811
+        },
+        {
+            "from": "N15",
+            "to": "N3",
+            "base_cost": 1.6492,
+            "congestion_multiplier": 1.9895,
+            "cost": 3.2811
+        },
+        {
+            "from": "N3",
+            "to": "N16",
+            "base_cost": 1.7889,
+            "congestion_multiplier": 2.022,
+            "cost": 3.617
+        },
+        {
+            "from": "N16",
+            "to": "N3",
+            "base_cost": 1.7889,
+            "congestion_multiplier": 2.022,
+            "cost": 3.617
+        },
+        {
+            "from": "N3",
+            "to": "N17",
+            "base_cost": 0.9014,
+            "congestion_multiplier": 2.086,
+            "cost": 1.8803
+        },
+        {
+            "from": "N17",
+            "to": "N3",
+            "base_cost": 0.9014,
+            "congestion_multiplier": 2.086,
+            "cost": 1.8803
+        },
+        {
+            "from": "N3",
+            "to": "N18",
+            "base_cost": 1.2728,
+            "congestion_multiplier": 2.0325,
+            "cost": 2.587
+        },
+        {
+            "from": "N18",
+            "to": "N3",
+            "base_cost": 1.2728,
+            "congestion_multiplier": 2.0325,
+            "cost": 2.587
+        },
+        {
+            "from": "N3",
+            "to": "N20",
+            "base_cost": 0.3536,
+            "congestion_multiplier": 1.9916,
+            "cost": 0.7041
+        },
+        {
+            "from": "N20",
+            "to": "N3",
+            "base_cost": 0.3536,
+            "congestion_multiplier": 1.9916,
+            "cost": 0.7041
+        },
+        {
+            "from": "N3",
+            "to": "N23",
+            "base_cost": 0.9014,
+            "congestion_multiplier": 2.086,
+            "cost": 1.8803
+        },
+        {
+            "from": "N23",
+            "to": "N3",
+            "base_cost": 0.9014,
+            "congestion_multiplier": 2.086,
+            "cost": 1.8803
+        },
+        {
+            "from": "N3",
+            "to": "N24",
+            "base_cost": 1.2021,
+            "congestion_multiplier": 2.0575,
+            "cost": 2.4733
+        },
+        {
+            "from": "N24",
+            "to": "N3",
+            "base_cost": 1.2021,
+            "congestion_multiplier": 2.0575,
+            "cost": 2.4733
+        },
+        {
+            "from": "N3",
+            "to": "N25",
+            "base_cost": 1.4318,
+            "congestion_multiplier": 1.9895,
+            "cost": 2.8485
+        },
+        {
+            "from": "N25",
+            "to": "N3",
+            "base_cost": 1.4318,
+            "congestion_multiplier": 1.9895,
+            "cost": 2.8485
+        },
+        {
+            "from": "N3",
+            "to": "N19",
+            "base_cost": 1.7507,
+            "congestion_multiplier": 2.0253,
+            "cost": 3.5457
+        },
+        {
+            "from": "N19",
+            "to": "N3",
+            "base_cost": 1.7507,
+            "congestion_multiplier": 2.0253,
+            "cost": 3.5457
+        },
+        {
+            "from": "N4",
+            "to": "N5",
+            "base_cost": 0.4,
+            "congestion_multiplier": 2.091,
+            "cost": 0.8364
+        },
+        {
+            "from": "N5",
+            "to": "N4",
+            "base_cost": 0.4,
+            "congestion_multiplier": 2.091,
+            "cost": 0.8364
+        },
+        {
+            "from": "N4",
+            "to": "N6",
+            "base_cost": 0.8,
+            "congestion_multiplier": 2.0643,
+            "cost": 1.6514
+        },
+        {
+            "from": "N6",
+            "to": "N4",
+            "base_cost": 0.8,
+            "congestion_multiplier": 2.0643,
+            "cost": 1.6514
+        },
+        {
+            "from": "N4",
+            "to": "N7",
+            "base_cost": 1.2,
+            "congestion_multiplier": 2.074,
+            "cost": 2.4888
+        },
+        {
+            "from": "N7",
+            "to": "N4",
+            "base_cost": 1.2,
+            "congestion_multiplier": 2.074,
+            "cost": 2.4888
+        },
+        {
+            "from": "N4",
+            "to": "N8",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 2.1001,
+            "cost": 1.188
+        },
+        {
+            "from": "N8",
+            "to": "N4",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 2.1001,
+            "cost": 1.188
+        },
+        {
+            "from": "N4",
+            "to": "N9",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 2.0643,
+            "cost": 2.6111
+        },
+        {
+            "from": "N9",
+            "to": "N4",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 2.0643,
+            "cost": 2.6111
+        },
+        {
+            "from": "N4",
+            "to": "N11",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.0825,
+            "cost": 1.8626
+        },
+        {
+            "from": "N11",
+            "to": "N4",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.0825,
+            "cost": 1.8626
+        },
+        {
+            "from": "N4",
+            "to": "N12",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.0216,
+            "cost": 1.8082
+        },
+        {
+            "from": "N12",
+            "to": "N4",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.0216,
+            "cost": 1.8082
+        },
+        {
+            "from": "N4",
+            "to": "N13",
+            "base_cost": 1.1314,
+            "congestion_multiplier": 2.0716,
+            "cost": 2.3438
+        },
+        {
+            "from": "N13",
+            "to": "N4",
+            "base_cost": 1.1314,
+            "congestion_multiplier": 2.0716,
+            "cost": 2.3438
+        },
+        {
+            "from": "N4",
+            "to": "N14",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 2.0395,
+            "cost": 2.5798
+        },
+        {
+            "from": "N14",
+            "to": "N4",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 2.0395,
+            "cost": 2.5798
+        },
+        {
+            "from": "N4",
+            "to": "N15",
+            "base_cost": 1.2,
+            "congestion_multiplier": 1.9901,
+            "cost": 2.3881
+        },
+        {
+            "from": "N15",
+            "to": "N4",
+            "base_cost": 1.2,
+            "congestion_multiplier": 1.9901,
+            "cost": 2.3881
+        },
+        {
+            "from": "N4",
+            "to": "N16",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 2.0129,
+            "cost": 2.5461
+        },
+        {
+            "from": "N16",
+            "to": "N4",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 2.0129,
+            "cost": 2.5461
+        },
+        {
+            "from": "N4",
+            "to": "N17",
+            "base_cost": 0.6103,
+            "congestion_multiplier": 2.1001,
+            "cost": 1.2818
+        },
+        {
+            "from": "N17",
+            "to": "N4",
+            "base_cost": 0.6103,
+            "congestion_multiplier": 2.1001,
+            "cost": 1.2818
+        },
+        {
+            "from": "N4",
+            "to": "N18",
+            "base_cost": 0.7071,
+            "congestion_multiplier": 2.0643,
+            "cost": 1.4597
+        },
+        {
+            "from": "N18",
+            "to": "N4",
+            "base_cost": 0.7071,
+            "congestion_multiplier": 2.0643,
+            "cost": 1.4597
+        },
+        {
+            "from": "N4",
+            "to": "N20",
+            "base_cost": 0.9192,
+            "congestion_multiplier": 2.0837,
+            "cost": 1.9154
+        },
+        {
+            "from": "N20",
+            "to": "N4",
+            "base_cost": 0.9192,
+            "congestion_multiplier": 2.0837,
+            "cost": 1.9154
+        },
+        {
+            "from": "N4",
+            "to": "N21",
+            "base_cost": 0.461,
+            "congestion_multiplier": 2.0947,
+            "cost": 0.9656
+        },
+        {
+            "from": "N21",
+            "to": "N4",
+            "base_cost": 0.461,
+            "congestion_multiplier": 2.0947,
+            "cost": 0.9656
+        },
+        {
+            "from": "N4",
+            "to": "N22",
+            "base_cost": 1.005,
+            "congestion_multiplier": 2.0599,
+            "cost": 2.0701
+        },
+        {
+            "from": "N22",
+            "to": "N4",
+            "base_cost": 1.005,
+            "congestion_multiplier": 2.0599,
+            "cost": 2.0701
+        },
+        {
+            "from": "N4",
+            "to": "N23",
+            "base_cost": 0.461,
+            "congestion_multiplier": 2.1001,
+            "cost": 0.9681
+        },
+        {
+            "from": "N23",
+            "to": "N4",
+            "base_cost": 0.461,
+            "congestion_multiplier": 2.1001,
+            "cost": 0.9681
+        },
+        {
+            "from": "N4",
+            "to": "N24",
+            "base_cost": 0.6364,
+            "congestion_multiplier": 2.0552,
+            "cost": 1.3079
+        },
+        {
+            "from": "N24",
+            "to": "N4",
+            "base_cost": 0.6364,
+            "congestion_multiplier": 2.0552,
+            "cost": 1.3079
+        },
+        {
+            "from": "N4",
+            "to": "N25",
+            "base_cost": 1.005,
+            "congestion_multiplier": 1.9901,
             "cost": 2.0
         },
         {
-            "from": "N17",
-            "to": "N1",
+            "from": "N25",
+            "to": "N4",
+            "base_cost": 1.005,
+            "congestion_multiplier": 1.9901,
             "cost": 2.0
         },
         {
-            "from": "N1",
-            "to": "N18",
-            "cost": 1.6492
-        },
-        {
-            "from": "N18",
-            "to": "N1",
-            "cost": 1.6492
-        },
-        {
-            "from": "N1",
+            "from": "N4",
             "to": "N19",
-            "cost": 1.7889
+            "base_cost": 1.3946,
+            "congestion_multiplier": 2.0395,
+            "cost": 2.8444
         },
         {
             "from": "N19",
-            "to": "N1",
-            "cost": 1.7889
+            "to": "N4",
+            "base_cost": 1.3946,
+            "congestion_multiplier": 2.0395,
+            "cost": 2.8444
         },
         {
-            "from": "N1",
+            "from": "N4",
+            "to": "N10",
+            "base_cost": 1.6492,
+            "congestion_multiplier": 2.074,
+            "cost": 3.4205
+        },
+        {
+            "from": "N10",
+            "to": "N4",
+            "base_cost": 1.6492,
+            "congestion_multiplier": 2.074,
+            "cost": 3.4205
+        },
+        {
+            "from": "N5",
+            "to": "N6",
+            "base_cost": 0.4,
+            "congestion_multiplier": 2.0302,
+            "cost": 0.8121
+        },
+        {
+            "from": "N6",
+            "to": "N5",
+            "base_cost": 0.4,
+            "congestion_multiplier": 2.0302,
+            "cost": 0.8121
+        },
+        {
+            "from": "N5",
+            "to": "N7",
+            "base_cost": 0.8,
+            "congestion_multiplier": 2.074,
+            "cost": 1.6592
+        },
+        {
+            "from": "N7",
+            "to": "N5",
+            "base_cost": 0.8,
+            "congestion_multiplier": 2.074,
+            "cost": 1.6592
+        },
+        {
+            "from": "N5",
+            "to": "N8",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.0819,
+            "cost": 1.8621
+        },
+        {
+            "from": "N8",
+            "to": "N5",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.0819,
+            "cost": 1.8621
+        },
+        {
+            "from": "N5",
+            "to": "N9",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.0223,
+            "cost": 1.8088
+        },
+        {
+            "from": "N9",
+            "to": "N5",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.0223,
+            "cost": 1.8088
+        },
+        {
+            "from": "N5",
+            "to": "N11",
+            "base_cost": 1.1314,
+            "congestion_multiplier": 2.07,
+            "cost": 2.342
+        },
+        {
+            "from": "N11",
+            "to": "N5",
+            "base_cost": 1.1314,
+            "congestion_multiplier": 2.07,
+            "cost": 2.342
+        },
+        {
+            "from": "N5",
+            "to": "N12",
+            "base_cost": 0.8,
+            "congestion_multiplier": 1.9669,
+            "cost": 1.5735
+        },
+        {
+            "from": "N12",
+            "to": "N5",
+            "base_cost": 0.8,
+            "congestion_multiplier": 1.9669,
+            "cost": 1.5735
+        },
+        {
+            "from": "N5",
+            "to": "N13",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.042,
+            "cost": 1.8264
+        },
+        {
+            "from": "N13",
+            "to": "N5",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.042,
+            "cost": 1.8264
+        },
+        {
+            "from": "N5",
+            "to": "N14",
+            "base_cost": 1.4422,
+            "congestion_multiplier": 1.9804,
+            "cost": 2.8561
+        },
+        {
+            "from": "N14",
+            "to": "N5",
+            "base_cost": 1.4422,
+            "congestion_multiplier": 1.9804,
+            "cost": 2.8561
+        },
+        {
+            "from": "N5",
+            "to": "N15",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 1.8885,
+            "cost": 2.3887
+        },
+        {
+            "from": "N15",
+            "to": "N5",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 1.8885,
+            "cost": 2.3887
+        },
+        {
+            "from": "N5",
+            "to": "N16",
+            "base_cost": 1.2,
+            "congestion_multiplier": 1.976,
+            "cost": 2.3712
+        },
+        {
+            "from": "N16",
+            "to": "N5",
+            "base_cost": 1.2,
+            "congestion_multiplier": 1.976,
+            "cost": 2.3712
+        },
+        {
+            "from": "N5",
+            "to": "N17",
+            "base_cost": 0.9014,
+            "congestion_multiplier": 2.0819,
+            "cost": 1.8766
+        },
+        {
+            "from": "N17",
+            "to": "N5",
+            "base_cost": 0.9014,
+            "congestion_multiplier": 2.0819,
+            "cost": 1.8766
+        },
+        {
+            "from": "N5",
+            "to": "N18",
+            "base_cost": 0.5099,
+            "congestion_multiplier": 2.0211,
+            "cost": 1.0305
+        },
+        {
+            "from": "N18",
+            "to": "N5",
+            "base_cost": 0.5099,
+            "congestion_multiplier": 2.0211,
+            "cost": 1.0305
+        },
+        {
+            "from": "N5",
+            "to": "N21",
+            "base_cost": 0.1118,
+            "congestion_multiplier": 2.0796,
+            "cost": 0.2325
+        },
+        {
+            "from": "N21",
+            "to": "N5",
+            "base_cost": 0.1118,
+            "congestion_multiplier": 2.0796,
+            "cost": 0.2325
+        },
+        {
+            "from": "N5",
+            "to": "N22",
+            "base_cost": 0.6083,
+            "congestion_multiplier": 2.0502,
+            "cost": 1.2471
+        },
+        {
+            "from": "N22",
+            "to": "N5",
+            "base_cost": 0.6083,
+            "congestion_multiplier": 2.0502,
+            "cost": 1.2471
+        },
+        {
+            "from": "N5",
+            "to": "N23",
+            "base_cost": 0.6727,
+            "congestion_multiplier": 2.0856,
+            "cost": 1.403
+        },
+        {
+            "from": "N23",
+            "to": "N5",
+            "base_cost": 0.6727,
+            "congestion_multiplier": 2.0856,
+            "cost": 1.403
+        },
+        {
+            "from": "N5",
+            "to": "N24",
+            "base_cost": 0.4528,
+            "congestion_multiplier": 2.0211,
+            "cost": 0.9151
+        },
+        {
+            "from": "N24",
+            "to": "N5",
+            "base_cost": 0.4528,
+            "congestion_multiplier": 2.0211,
+            "cost": 0.9151
+        },
+        {
+            "from": "N5",
+            "to": "N25",
+            "base_cost": 1.118,
+            "congestion_multiplier": 1.8793,
+            "cost": 2.1012
+        },
+        {
+            "from": "N25",
+            "to": "N5",
+            "base_cost": 1.118,
+            "congestion_multiplier": 1.8793,
+            "cost": 2.1012
+        },
+        {
+            "from": "N5",
+            "to": "N19",
+            "base_cost": 1.5443,
+            "congestion_multiplier": 1.8885,
+            "cost": 2.9164
+        },
+        {
+            "from": "N19",
+            "to": "N5",
+            "base_cost": 1.5443,
+            "congestion_multiplier": 1.8885,
+            "cost": 2.9164
+        },
+        {
+            "from": "N5",
+            "to": "N10",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 2.0564,
+            "cost": 2.6011
+        },
+        {
+            "from": "N10",
+            "to": "N5",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 2.0564,
+            "cost": 2.6011
+        },
+        {
+            "from": "N6",
+            "to": "N7",
+            "base_cost": 0.4,
+            "congestion_multiplier": 2.0354,
+            "cost": 0.8142
+        },
+        {
+            "from": "N7",
+            "to": "N6",
+            "base_cost": 0.4,
+            "congestion_multiplier": 2.0354,
+            "cost": 0.8142
+        },
+        {
+            "from": "N6",
+            "to": "N8",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 2.0782,
+            "cost": 2.6288
+        },
+        {
+            "from": "N8",
+            "to": "N6",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 2.0782,
+            "cost": 2.6288
+        },
+        {
+            "from": "N6",
+            "to": "N9",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 2.0411,
+            "cost": 1.1546
+        },
+        {
+            "from": "N9",
+            "to": "N6",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 2.0411,
+            "cost": 1.1546
+        },
+        {
+            "from": "N6",
+            "to": "N11",
+            "base_cost": 1.4422,
+            "congestion_multiplier": 1.9554,
+            "cost": 2.8201
+        },
+        {
+            "from": "N11",
+            "to": "N6",
+            "base_cost": 1.4422,
+            "congestion_multiplier": 1.9554,
+            "cost": 2.8201
+        },
+        {
+            "from": "N6",
+            "to": "N12",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.8684,
+            "cost": 1.6712
+        },
+        {
+            "from": "N12",
+            "to": "N6",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.8684,
+            "cost": 1.6712
+        },
+        {
+            "from": "N6",
+            "to": "N13",
+            "base_cost": 0.8,
+            "congestion_multiplier": 1.9962,
+            "cost": 1.597
+        },
+        {
+            "from": "N13",
+            "to": "N6",
+            "base_cost": 0.8,
+            "congestion_multiplier": 1.9962,
+            "cost": 1.597
+        },
+        {
+            "from": "N6",
+            "to": "N14",
+            "base_cost": 1.6971,
+            "congestion_multiplier": 1.6609,
+            "cost": 2.8186
+        },
+        {
+            "from": "N14",
+            "to": "N6",
+            "base_cost": 1.6971,
+            "congestion_multiplier": 1.6609,
+            "cost": 2.8186
+        },
+        {
+            "from": "N6",
+            "to": "N15",
+            "base_cost": 1.4422,
+            "congestion_multiplier": 1.6848,
+            "cost": 2.4298
+        },
+        {
+            "from": "N15",
+            "to": "N6",
+            "base_cost": 1.4422,
+            "congestion_multiplier": 1.6848,
+            "cost": 2.4298
+        },
+        {
+            "from": "N6",
+            "to": "N16",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 1.8775,
+            "cost": 2.3749
+        },
+        {
+            "from": "N16",
+            "to": "N6",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 1.8775,
+            "cost": 2.3749
+        },
+        {
+            "from": "N6",
+            "to": "N17",
+            "base_cost": 1.254,
+            "congestion_multiplier": 2.0472,
+            "cost": 2.5672
+        },
+        {
+            "from": "N17",
+            "to": "N6",
+            "base_cost": 1.254,
+            "congestion_multiplier": 2.0472,
+            "cost": 2.5672
+        },
+        {
+            "from": "N6",
+            "to": "N18",
+            "base_cost": 0.5831,
+            "congestion_multiplier": 2.0101,
+            "cost": 1.1721
+        },
+        {
+            "from": "N18",
+            "to": "N6",
+            "base_cost": 0.5831,
+            "congestion_multiplier": 2.0101,
+            "cost": 1.1721
+        },
+        {
+            "from": "N6",
+            "to": "N21",
+            "base_cost": 0.364,
+            "congestion_multiplier": 2.0229,
+            "cost": 0.7364
+        },
+        {
+            "from": "N21",
+            "to": "N6",
+            "base_cost": 0.364,
+            "congestion_multiplier": 2.0229,
+            "cost": 0.7364
+        },
+        {
+            "from": "N6",
+            "to": "N22",
+            "base_cost": 0.2236,
+            "congestion_multiplier": 2.0361,
+            "cost": 0.4553
+        },
+        {
+            "from": "N22",
+            "to": "N6",
+            "base_cost": 0.2236,
+            "congestion_multiplier": 2.0361,
+            "cost": 0.4553
+        },
+        {
+            "from": "N6",
+            "to": "N23",
+            "base_cost": 1.0062,
+            "congestion_multiplier": 2.0375,
+            "cost": 2.0502
+        },
+        {
+            "from": "N23",
+            "to": "N6",
+            "base_cost": 1.0062,
+            "congestion_multiplier": 2.0375,
+            "cost": 2.0502
+        },
+        {
+            "from": "N6",
+            "to": "N24",
+            "base_cost": 0.5701,
+            "congestion_multiplier": 2.0049,
+            "cost": 1.143
+        },
+        {
+            "from": "N24",
+            "to": "N6",
+            "base_cost": 0.5701,
+            "congestion_multiplier": 2.0049,
+            "cost": 1.143
+        },
+        {
+            "from": "N6",
+            "to": "N25",
+            "base_cost": 1.3454,
+            "congestion_multiplier": 1.6518,
+            "cost": 2.2222
+        },
+        {
+            "from": "N25",
+            "to": "N6",
+            "base_cost": 1.3454,
+            "congestion_multiplier": 1.6518,
+            "cost": 2.2222
+        },
+        {
+            "from": "N6",
+            "to": "N19",
+            "base_cost": 1.7734,
+            "congestion_multiplier": 1.6609,
+            "cost": 2.9454
+        },
+        {
+            "from": "N19",
+            "to": "N6",
+            "base_cost": 1.7734,
+            "congestion_multiplier": 1.6609,
+            "cost": 2.9454
+        },
+        {
+            "from": "N6",
+            "to": "N10",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.0354,
+            "cost": 1.8205
+        },
+        {
+            "from": "N10",
+            "to": "N6",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 2.0354,
+            "cost": 1.8205
+        },
+        {
+            "from": "N7",
+            "to": "N8",
+            "base_cost": 1.6492,
+            "congestion_multiplier": 2.1038,
+            "cost": 3.4697
+        },
+        {
+            "from": "N8",
+            "to": "N7",
+            "base_cost": 1.6492,
+            "congestion_multiplier": 2.1038,
+            "cost": 3.4697
+        },
+        {
+            "from": "N7",
+            "to": "N9",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.9697,
+            "cost": 0.7879
+        },
+        {
+            "from": "N9",
+            "to": "N7",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.9697,
+            "cost": 0.7879
+        },
+        {
+            "from": "N7",
+            "to": "N11",
+            "base_cost": 1.7889,
+            "congestion_multiplier": 1.8627,
+            "cost": 3.3322
+        },
+        {
+            "from": "N11",
+            "to": "N7",
+            "base_cost": 1.7889,
+            "congestion_multiplier": 1.8627,
+            "cost": 3.3322
+        },
+        {
+            "from": "N7",
+            "to": "N12",
+            "base_cost": 1.1314,
+            "congestion_multiplier": 1.6848,
+            "cost": 1.9061
+        },
+        {
+            "from": "N12",
+            "to": "N7",
+            "base_cost": 1.1314,
+            "congestion_multiplier": 1.6848,
+            "cost": 1.9061
+        },
+        {
+            "from": "N7",
+            "to": "N13",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.8739,
+            "cost": 1.6761
+        },
+        {
+            "from": "N13",
+            "to": "N7",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.8739,
+            "cost": 1.6761
+        },
+        {
+            "from": "N7",
+            "to": "N14",
+            "base_cost": 2.0,
+            "congestion_multiplier": 1.67,
+            "cost": 3.3399
+        },
+        {
+            "from": "N14",
+            "to": "N7",
+            "base_cost": 2.0,
+            "congestion_multiplier": 1.67,
+            "cost": 3.3399
+        },
+        {
+            "from": "N7",
+            "to": "N15",
+            "base_cost": 1.6971,
+            "congestion_multiplier": 1.5303,
+            "cost": 2.5969
+        },
+        {
+            "from": "N15",
+            "to": "N7",
+            "base_cost": 1.6971,
+            "congestion_multiplier": 1.5303,
+            "cost": 2.5969
+        },
+        {
+            "from": "N7",
+            "to": "N16",
+            "base_cost": 1.4422,
+            "congestion_multiplier": 1.6779,
+            "cost": 2.4199
+        },
+        {
+            "from": "N16",
+            "to": "N7",
+            "base_cost": 1.4422,
+            "congestion_multiplier": 1.6779,
+            "cost": 2.4199
+        },
+        {
+            "from": "N7",
+            "to": "N17",
+            "base_cost": 1.6286,
+            "congestion_multiplier": 2.0567,
+            "cost": 3.3496
+        },
+        {
+            "from": "N17",
+            "to": "N7",
+            "base_cost": 1.6286,
+            "congestion_multiplier": 2.0567,
+            "cost": 3.3496
+        },
+        {
+            "from": "N7",
+            "to": "N18",
+            "base_cost": 0.8602,
+            "congestion_multiplier": 1.9799,
+            "cost": 1.7031
+        },
+        {
+            "from": "N18",
+            "to": "N7",
+            "base_cost": 0.8602,
+            "congestion_multiplier": 1.9799,
+            "cost": 1.7031
+        },
+        {
+            "from": "N7",
+            "to": "N21",
+            "base_cost": 0.7566,
+            "congestion_multiplier": 2.0173,
+            "cost": 1.5263
+        },
+        {
+            "from": "N21",
+            "to": "N7",
+            "base_cost": 0.7566,
+            "congestion_multiplier": 2.0173,
+            "cost": 1.5263
+        },
+        {
+            "from": "N7",
+            "to": "N22",
+            "base_cost": 0.2236,
+            "congestion_multiplier": 2.0361,
+            "cost": 0.4553
+        },
+        {
+            "from": "N22",
+            "to": "N7",
+            "base_cost": 0.2236,
+            "congestion_multiplier": 2.0361,
+            "cost": 0.4553
+        },
+        {
+            "from": "N7",
+            "to": "N23",
+            "base_cost": 1.3757,
+            "congestion_multiplier": 2.0654,
+            "cost": 2.8413
+        },
+        {
+            "from": "N23",
+            "to": "N7",
+            "base_cost": 1.3757,
+            "congestion_multiplier": 2.0654,
+            "cost": 2.8413
+        },
+        {
+            "from": "N7",
+            "to": "N24",
+            "base_cost": 0.8746,
+            "congestion_multiplier": 2.0141,
+            "cost": 1.7616
+        },
+        {
+            "from": "N24",
+            "to": "N7",
+            "base_cost": 0.8746,
+            "congestion_multiplier": 2.0141,
+            "cost": 1.7616
+        },
+        {
+            "from": "N7",
+            "to": "N25",
+            "base_cost": 1.6401,
+            "congestion_multiplier": 1.67,
+            "cost": 2.7389
+        },
+        {
+            "from": "N25",
+            "to": "N7",
+            "base_cost": 1.6401,
+            "congestion_multiplier": 1.67,
+            "cost": 2.7389
+        },
+        {
+            "from": "N7",
+            "to": "N19",
+            "base_cost": 2.0555,
+            "congestion_multiplier": 1.5155,
+            "cost": 3.115
+        },
+        {
+            "from": "N19",
+            "to": "N7",
+            "base_cost": 2.0555,
+            "congestion_multiplier": 1.5155,
+            "cost": 3.115
+        },
+        {
+            "from": "N7",
+            "to": "N10",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 1.9588,
+            "cost": 1.1081
+        },
+        {
+            "from": "N10",
+            "to": "N7",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 1.9588,
+            "cost": 1.1081
+        },
+        {
+            "from": "N8",
+            "to": "N9",
+            "base_cost": 1.6,
+            "congestion_multiplier": 2.0476,
+            "cost": 3.2761
+        },
+        {
+            "from": "N9",
+            "to": "N8",
+            "base_cost": 1.6,
+            "congestion_multiplier": 2.0476,
+            "cost": 3.2761
+        },
+        {
+            "from": "N8",
+            "to": "N11",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.7138,
+            "cost": 0.6855
+        },
+        {
+            "from": "N11",
+            "to": "N8",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.7138,
+            "cost": 0.6855
+        },
+        {
+            "from": "N8",
+            "to": "N12",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.8885,
+            "cost": 1.6892
+        },
+        {
+            "from": "N12",
+            "to": "N8",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.8885,
+            "cost": 1.6892
+        },
+        {
+            "from": "N8",
+            "to": "N13",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 1.9968,
+            "cost": 2.5258
+        },
+        {
+            "from": "N13",
+            "to": "N8",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 1.9968,
+            "cost": 2.5258
+        },
+        {
+            "from": "N8",
+            "to": "N14",
+            "base_cost": 0.8,
+            "congestion_multiplier": 1.7138,
+            "cost": 1.3711
+        },
+        {
+            "from": "N14",
+            "to": "N8",
+            "base_cost": 0.8,
+            "congestion_multiplier": 1.7138,
+            "cost": 1.3711
+        },
+        {
+            "from": "N8",
+            "to": "N15",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.5393,
+            "cost": 1.3768
+        },
+        {
+            "from": "N15",
+            "to": "N8",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.5393,
+            "cost": 1.3768
+        },
+        {
+            "from": "N8",
+            "to": "N16",
+            "base_cost": 1.1314,
+            "congestion_multiplier": 1.6688,
+            "cost": 1.888
+        },
+        {
+            "from": "N16",
+            "to": "N8",
+            "base_cost": 1.1314,
+            "congestion_multiplier": 1.6688,
+            "cost": 1.888
+        },
+        {
+            "from": "N8",
+            "to": "N17",
+            "base_cost": 0.1118,
+            "congestion_multiplier": 2.0304,
+            "cost": 0.227
+        },
+        {
+            "from": "N17",
+            "to": "N8",
+            "base_cost": 0.1118,
+            "congestion_multiplier": 2.0304,
+            "cost": 0.227
+        },
+        {
+            "from": "N8",
+            "to": "N18",
+            "base_cost": 0.9055,
+            "congestion_multiplier": 2.0385,
+            "cost": 1.8459
+        },
+        {
+            "from": "N18",
+            "to": "N8",
+            "base_cost": 0.9055,
+            "congestion_multiplier": 2.0385,
+            "cost": 1.8459
+        },
+        {
+            "from": "N8",
             "to": "N20",
+            "base_cost": 1.0794,
+            "congestion_multiplier": 2.086,
+            "cost": 2.2515
+        },
+        {
+            "from": "N20",
+            "to": "N8",
+            "base_cost": 1.0794,
+            "congestion_multiplier": 2.086,
+            "cost": 2.2515
+        },
+        {
+            "from": "N8",
+            "to": "N21",
+            "base_cost": 0.9862,
+            "congestion_multiplier": 2.091,
+            "cost": 2.0621
+        },
+        {
+            "from": "N21",
+            "to": "N8",
+            "base_cost": 0.9862,
+            "congestion_multiplier": 2.091,
+            "cost": 2.0621
+        },
+        {
+            "from": "N8",
+            "to": "N22",
+            "base_cost": 1.4866,
+            "congestion_multiplier": 2.0947,
+            "cost": 3.1141
+        },
+        {
+            "from": "N22",
+            "to": "N8",
+            "base_cost": 1.4866,
+            "congestion_multiplier": 2.0947,
+            "cost": 3.1141
+        },
+        {
+            "from": "N8",
+            "to": "N23",
+            "base_cost": 0.3041,
+            "congestion_multiplier": 2.0733,
+            "cost": 0.6306
+        },
+        {
+            "from": "N23",
+            "to": "N8",
+            "base_cost": 0.3041,
+            "congestion_multiplier": 2.0733,
+            "cost": 0.6306
+        },
+        {
+            "from": "N8",
+            "to": "N24",
+            "base_cost": 0.8515,
+            "congestion_multiplier": 2.0472,
+            "cost": 1.7431
+        },
+        {
+            "from": "N24",
+            "to": "N8",
+            "base_cost": 0.8515,
+            "congestion_multiplier": 2.0472,
+            "cost": 1.7431
+        },
+        {
+            "from": "N8",
+            "to": "N25",
+            "base_cost": 0.6708,
+            "congestion_multiplier": 1.5399,
+            "cost": 1.033
+        },
+        {
+            "from": "N25",
+            "to": "N8",
+            "base_cost": 0.6708,
+            "congestion_multiplier": 1.5399,
+            "cost": 1.033
+        },
+        {
+            "from": "N8",
+            "to": "N19",
+            "base_cost": 0.9513,
+            "congestion_multiplier": 1.7138,
+            "cost": 1.6304
+        },
+        {
+            "from": "N19",
+            "to": "N8",
+            "base_cost": 0.9513,
+            "congestion_multiplier": 1.7138,
+            "cost": 1.6304
+        },
+        {
+            "from": "N8",
+            "to": "N10",
+            "base_cost": 2.0,
+            "congestion_multiplier": 2.0567,
+            "cost": 4.1133
+        },
+        {
+            "from": "N10",
+            "to": "N8",
+            "base_cost": 2.0,
+            "congestion_multiplier": 2.0567,
+            "cost": 4.1133
+        },
+        {
+            "from": "N9",
+            "to": "N11",
+            "base_cost": 1.6492,
+            "congestion_multiplier": 1.67,
+            "cost": 2.7542
+        },
+        {
+            "from": "N11",
+            "to": "N9",
+            "base_cost": 1.6492,
+            "congestion_multiplier": 1.67,
+            "cost": 2.7542
+        },
+        {
+            "from": "N9",
+            "to": "N12",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.6798,
+            "cost": 1.5025
+        },
+        {
+            "from": "N12",
+            "to": "N9",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.6798,
+            "cost": 1.5025
+        },
+        {
+            "from": "N9",
+            "to": "N13",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 1.667,
+            "cost": 0.943
+        },
+        {
+            "from": "N13",
+            "to": "N9",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 1.667,
+            "cost": 0.943
+        },
+        {
+            "from": "N9",
+            "to": "N14",
+            "base_cost": 1.7889,
+            "congestion_multiplier": 1.5054,
+            "cost": 2.6929
+        },
+        {
+            "from": "N14",
+            "to": "N9",
+            "base_cost": 1.7889,
+            "congestion_multiplier": 1.5054,
+            "cost": 2.6929
+        },
+        {
+            "from": "N9",
+            "to": "N15",
+            "base_cost": 1.4422,
+            "congestion_multiplier": 1.5133,
+            "cost": 2.1825
+        },
+        {
+            "from": "N15",
+            "to": "N9",
+            "base_cost": 1.4422,
+            "congestion_multiplier": 1.5133,
+            "cost": 2.1825
+        },
+        {
+            "from": "N9",
+            "to": "N17",
+            "base_cost": 1.5532,
+            "congestion_multiplier": 2.003,
+            "cost": 3.111
+        },
+        {
+            "from": "N17",
+            "to": "N9",
+            "base_cost": 1.5532,
+            "congestion_multiplier": 2.003,
+            "cost": 3.111
+        },
+        {
+            "from": "N9",
+            "to": "N18",
+            "base_cost": 0.7071,
+            "congestion_multiplier": 1.9424,
+            "cost": 1.3735
+        },
+        {
+            "from": "N18",
+            "to": "N9",
+            "base_cost": 0.7071,
+            "congestion_multiplier": 1.9424,
+            "cost": 1.3735
+        },
+        {
+            "from": "N9",
+            "to": "N21",
+            "base_cost": 0.9014,
+            "congestion_multiplier": 2.0314,
+            "cost": 1.8311
+        },
+        {
+            "from": "N21",
+            "to": "N9",
+            "base_cost": 0.9014,
+            "congestion_multiplier": 2.0314,
+            "cost": 1.8311
+        },
+        {
+            "from": "N9",
+            "to": "N22",
+            "base_cost": 0.5385,
+            "congestion_multiplier": 2.0272,
+            "cost": 1.0917
+        },
+        {
+            "from": "N22",
+            "to": "N9",
+            "base_cost": 0.5385,
+            "congestion_multiplier": 2.0272,
+            "cost": 1.0917
+        },
+        {
+            "from": "N9",
+            "to": "N23",
+            "base_cost": 1.301,
+            "congestion_multiplier": 2.0134,
+            "cost": 2.6193
+        },
+        {
+            "from": "N23",
+            "to": "N9",
+            "base_cost": 1.301,
+            "congestion_multiplier": 2.0134,
+            "cost": 2.6193
+        },
+        {
+            "from": "N9",
+            "to": "N24",
+            "base_cost": 0.7517,
+            "congestion_multiplier": 1.9707,
+            "cost": 1.4813
+        },
+        {
+            "from": "N24",
+            "to": "N9",
+            "base_cost": 0.7517,
+            "congestion_multiplier": 1.9707,
+            "cost": 1.4813
+        },
+        {
+            "from": "N9",
+            "to": "N25",
+            "base_cost": 1.4318,
+            "congestion_multiplier": 1.5054,
+            "cost": 2.1554
+        },
+        {
+            "from": "N25",
+            "to": "N9",
+            "base_cost": 1.4318,
+            "congestion_multiplier": 1.5054,
+            "cost": 2.1554
+        },
+        {
+            "from": "N9",
+            "to": "N19",
+            "base_cost": 1.818,
+            "congestion_multiplier": 1.5133,
+            "cost": 2.7511
+        },
+        {
+            "from": "N19",
+            "to": "N9",
+            "base_cost": 1.818,
+            "congestion_multiplier": 1.5133,
+            "cost": 2.7511
+        },
+        {
+            "from": "N9",
+            "to": "N10",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.9556,
+            "cost": 0.7822
+        },
+        {
+            "from": "N10",
+            "to": "N9",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.9556,
+            "cost": 0.7822
+        },
+        {
+            "from": "N11",
+            "to": "N12",
+            "base_cost": 0.8,
+            "congestion_multiplier": 1.4963,
+            "cost": 1.197
+        },
+        {
+            "from": "N12",
+            "to": "N11",
+            "base_cost": 0.8,
+            "congestion_multiplier": 1.4963,
+            "cost": 1.197
+        },
+        {
+            "from": "N11",
+            "to": "N13",
+            "base_cost": 1.2,
+            "congestion_multiplier": 1.5127,
+            "cost": 1.8152
+        },
+        {
+            "from": "N13",
+            "to": "N11",
+            "base_cost": 1.2,
+            "congestion_multiplier": 1.5127,
+            "cost": 1.8152
+        },
+        {
+            "from": "N11",
+            "to": "N14",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.5493,
+            "cost": 0.6197
+        },
+        {
+            "from": "N14",
+            "to": "N11",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.5493,
+            "cost": 0.6197
+        },
+        {
+            "from": "N11",
+            "to": "N15",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 1.5042,
+            "cost": 0.8509
+        },
+        {
+            "from": "N15",
+            "to": "N11",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 1.5042,
+            "cost": 0.8509
+        },
+        {
+            "from": "N11",
+            "to": "N16",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.4963,
+            "cost": 1.3383
+        },
+        {
+            "from": "N16",
+            "to": "N11",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.4963,
+            "cost": 1.3383
+        },
+        {
+            "from": "N11",
+            "to": "N17",
+            "base_cost": 0.3041,
+            "congestion_multiplier": 1.7138,
+            "cost": 0.5212
+        },
+        {
+            "from": "N17",
+            "to": "N11",
+            "base_cost": 0.3041,
+            "congestion_multiplier": 1.7138,
+            "cost": 0.5212
+        },
+        {
+            "from": "N11",
+            "to": "N18",
+            "base_cost": 0.9487,
+            "congestion_multiplier": 1.8325,
+            "cost": 1.7385
+        },
+        {
+            "from": "N18",
+            "to": "N11",
+            "base_cost": 0.9487,
+            "congestion_multiplier": 1.8325,
+            "cost": 1.7385
+        },
+        {
+            "from": "N11",
+            "to": "N20",
+            "base_cost": 1.4714,
+            "congestion_multiplier": 1.941,
+            "cost": 2.856
+        },
+        {
+            "from": "N20",
+            "to": "N11",
+            "base_cost": 1.4714,
+            "congestion_multiplier": 1.941,
+            "cost": 2.856
+        },
+        {
+            "from": "N11",
+            "to": "N21",
+            "base_cost": 1.2379,
+            "congestion_multiplier": 2.07,
+            "cost": 2.5626
+        },
+        {
+            "from": "N21",
+            "to": "N11",
+            "base_cost": 1.2379,
+            "congestion_multiplier": 2.07,
+            "cost": 2.5626
+        },
+        {
+            "from": "N11",
+            "to": "N22",
+            "base_cost": 1.6643,
+            "congestion_multiplier": 1.9804,
+            "cost": 3.296
+        },
+        {
+            "from": "N22",
+            "to": "N11",
+            "base_cost": 1.6643,
+            "congestion_multiplier": 1.9804,
+            "cost": 3.296
+        },
+        {
+            "from": "N11",
+            "to": "N23",
+            "base_cost": 0.461,
+            "congestion_multiplier": 2.0092,
+            "cost": 0.9262
+        },
+        {
+            "from": "N23",
+            "to": "N11",
+            "base_cost": 0.461,
+            "congestion_multiplier": 2.0092,
+            "cost": 0.9262
+        },
+        {
+            "from": "N11",
+            "to": "N24",
+            "base_cost": 0.9192,
+            "congestion_multiplier": 1.8866,
+            "cost": 1.7342
+        },
+        {
+            "from": "N24",
+            "to": "N11",
+            "base_cost": 0.9192,
+            "congestion_multiplier": 1.8866,
+            "cost": 1.7342
+        },
+        {
+            "from": "N11",
+            "to": "N25",
+            "base_cost": 0.3606,
+            "congestion_multiplier": 1.5042,
+            "cost": 0.5423
+        },
+        {
+            "from": "N25",
+            "to": "N11",
+            "base_cost": 0.3606,
+            "congestion_multiplier": 1.5042,
+            "cost": 0.5423
+        },
+        {
+            "from": "N11",
+            "to": "N19",
+            "base_cost": 0.5523,
+            "congestion_multiplier": 1.5493,
+            "cost": 0.8556
+        },
+        {
+            "from": "N19",
+            "to": "N11",
+            "base_cost": 0.5523,
+            "congestion_multiplier": 1.5493,
+            "cost": 0.8556
+        },
+        {
+            "from": "N12",
+            "to": "N13",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.6773,
+            "cost": 0.6709
+        },
+        {
+            "from": "N13",
+            "to": "N12",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.6773,
+            "cost": 0.6709
+        },
+        {
+            "from": "N12",
+            "to": "N14",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.4963,
+            "cost": 1.3383
+        },
+        {
+            "from": "N14",
+            "to": "N12",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.4963,
+            "cost": 1.3383
+        },
+        {
+            "from": "N12",
+            "to": "N15",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 1.4963,
+            "cost": 0.8464
+        },
+        {
+            "from": "N15",
+            "to": "N12",
+            "base_cost": 0.5657,
+            "congestion_multiplier": 1.4963,
+            "cost": 0.8464
+        },
+        {
+            "from": "N12",
+            "to": "N16",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.6609,
+            "cost": 0.6643
+        },
+        {
+            "from": "N16",
+            "to": "N12",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.6609,
+            "cost": 0.6643
+        },
+        {
+            "from": "N12",
+            "to": "N17",
+            "base_cost": 0.8078,
+            "congestion_multiplier": 1.8774,
+            "cost": 1.5165
+        },
+        {
+            "from": "N17",
+            "to": "N12",
+            "base_cost": 0.8078,
+            "congestion_multiplier": 1.8774,
+            "cost": 1.5165
+        },
+        {
+            "from": "N12",
+            "to": "N18",
+            "base_cost": 0.3162,
+            "congestion_multiplier": 1.8556,
+            "cost": 0.5868
+        },
+        {
+            "from": "N18",
+            "to": "N12",
+            "base_cost": 0.3162,
+            "congestion_multiplier": 1.8556,
+            "cost": 0.5868
+        },
+        {
+            "from": "N12",
+            "to": "N20",
+            "base_cost": 1.7903,
+            "congestion_multiplier": 2.0252,
+            "cost": 3.6256
+        },
+        {
+            "from": "N20",
+            "to": "N12",
+            "base_cost": 1.7903,
+            "congestion_multiplier": 2.0252,
+            "cost": 3.6256
+        },
+        {
+            "from": "N12",
+            "to": "N21",
+            "base_cost": 0.9014,
+            "congestion_multiplier": 1.976,
+            "cost": 1.7811
+        },
+        {
+            "from": "N21",
+            "to": "N12",
+            "base_cost": 0.9014,
+            "congestion_multiplier": 1.976,
+            "cost": 1.7811
+        },
+        {
+            "from": "N12",
+            "to": "N22",
+            "base_cost": 1.0817,
+            "congestion_multiplier": 1.6848,
+            "cost": 1.8224
+        },
+        {
+            "from": "N22",
+            "to": "N12",
+            "base_cost": 1.0817,
+            "congestion_multiplier": 1.6848,
+            "cost": 1.8224
+        },
+        {
+            "from": "N12",
+            "to": "N23",
+            "base_cost": 0.6103,
+            "congestion_multiplier": 1.9713,
+            "cost": 1.2031
+        },
+        {
+            "from": "N23",
+            "to": "N12",
+            "base_cost": 0.6103,
+            "congestion_multiplier": 1.9713,
+            "cost": 1.2031
+        },
+        {
+            "from": "N12",
+            "to": "N24",
+            "base_cost": 0.3536,
+            "congestion_multiplier": 1.9435,
+            "cost": 0.6871
+        },
+        {
+            "from": "N24",
+            "to": "N12",
+            "base_cost": 0.3536,
+            "congestion_multiplier": 1.9435,
+            "cost": 0.6871
+        },
+        {
+            "from": "N12",
+            "to": "N25",
+            "base_cost": 0.5385,
+            "congestion_multiplier": 1.4872,
+            "cost": 0.8009
+        },
+        {
+            "from": "N25",
+            "to": "N12",
+            "base_cost": 0.5385,
+            "congestion_multiplier": 1.4872,
+            "cost": 0.8009
+        },
+        {
+            "from": "N12",
+            "to": "N19",
+            "base_cost": 0.9301,
+            "congestion_multiplier": 1.4963,
+            "cost": 1.3916
+        },
+        {
+            "from": "N19",
+            "to": "N12",
+            "base_cost": 0.9301,
+            "congestion_multiplier": 1.4963,
+            "cost": 1.3916
+        },
+        {
+            "from": "N13",
+            "to": "N14",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 1.5234,
+            "cost": 1.927
+        },
+        {
+            "from": "N14",
+            "to": "N13",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 1.5234,
+            "cost": 1.927
+        },
+        {
+            "from": "N13",
+            "to": "N15",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.5165,
+            "cost": 1.3564
+        },
+        {
+            "from": "N15",
+            "to": "N13",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.5165,
+            "cost": 1.3564
+        },
+        {
+            "from": "N13",
+            "to": "N17",
+            "base_cost": 1.1885,
+            "congestion_multiplier": 1.9141,
+            "cost": 2.2748
+        },
+        {
+            "from": "N17",
+            "to": "N13",
+            "base_cost": 1.1885,
+            "congestion_multiplier": 1.9141,
+            "cost": 2.2748
+        },
+        {
+            "from": "N13",
+            "to": "N18",
+            "base_cost": 0.4243,
+            "congestion_multiplier": 2.0214,
+            "cost": 0.8576
+        },
+        {
+            "from": "N18",
+            "to": "N13",
+            "base_cost": 0.4243,
+            "congestion_multiplier": 2.0214,
+            "cost": 0.8576
+        },
+        {
+            "from": "N13",
+            "to": "N20",
+            "base_cost": 2.0506,
+            "congestion_multiplier": 2.0325,
+            "cost": 4.1679
+        },
+        {
+            "from": "N20",
+            "to": "N13",
+            "base_cost": 2.0506,
+            "congestion_multiplier": 2.0325,
+            "cost": 4.1679
+        },
+        {
+            "from": "N13",
+            "to": "N21",
+            "base_cost": 0.9657,
+            "congestion_multiplier": 2.0355,
+            "cost": 1.9656
+        },
+        {
+            "from": "N21",
+            "to": "N13",
+            "base_cost": 0.9657,
+            "congestion_multiplier": 2.0355,
+            "cost": 1.9656
+        },
+        {
+            "from": "N13",
+            "to": "N22",
+            "base_cost": 0.922,
+            "congestion_multiplier": 1.9729,
+            "cost": 1.8189
+        },
+        {
+            "from": "N22",
+            "to": "N13",
+            "base_cost": 0.922,
+            "congestion_multiplier": 1.9729,
+            "cost": 1.8189
+        },
+        {
+            "from": "N13",
+            "to": "N23",
+            "base_cost": 0.9657,
+            "congestion_multiplier": 2.0201,
+            "cost": 1.9507
+        },
+        {
+            "from": "N23",
+            "to": "N13",
+            "base_cost": 0.9657,
+            "congestion_multiplier": 2.0201,
+            "cost": 1.9507
+        },
+        {
+            "from": "N13",
+            "to": "N24",
+            "base_cost": 0.495,
+            "congestion_multiplier": 2.0214,
+            "cost": 1.0005
+        },
+        {
+            "from": "N24",
+            "to": "N13",
+            "base_cost": 0.495,
+            "congestion_multiplier": 2.0214,
+            "cost": 1.0005
+        },
+        {
+            "from": "N13",
+            "to": "N25",
+            "base_cost": 0.922,
+            "congestion_multiplier": 1.5127,
+            "cost": 1.3946
+        },
+        {
+            "from": "N25",
+            "to": "N13",
+            "base_cost": 0.922,
+            "congestion_multiplier": 1.5127,
+            "cost": 1.3946
+        },
+        {
+            "from": "N13",
+            "to": "N19",
+            "base_cost": 1.2748,
+            "congestion_multiplier": 1.5074,
+            "cost": 1.9216
+        },
+        {
+            "from": "N19",
+            "to": "N13",
+            "base_cost": 1.2748,
+            "congestion_multiplier": 1.5074,
+            "cost": 1.9216
+        },
+        {
+            "from": "N14",
+            "to": "N15",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.5111,
+            "cost": 0.6044
+        },
+        {
+            "from": "N15",
+            "to": "N14",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.5111,
+            "cost": 0.6044
+        },
+        {
+            "from": "N14",
+            "to": "N16",
+            "base_cost": 0.8,
+            "congestion_multiplier": 1.5111,
+            "cost": 1.2089
+        },
+        {
+            "from": "N16",
+            "to": "N14",
+            "base_cost": 0.8,
+            "congestion_multiplier": 1.5111,
+            "cost": 1.2089
+        },
+        {
+            "from": "N14",
+            "to": "N17",
+            "base_cost": 0.7018,
+            "congestion_multiplier": 1.7138,
+            "cost": 1.2028
+        },
+        {
+            "from": "N17",
+            "to": "N14",
+            "base_cost": 0.7018,
+            "congestion_multiplier": 1.7138,
+            "cost": 1.2028
+        },
+        {
+            "from": "N14",
+            "to": "N18",
+            "base_cost": 1.1402,
+            "congestion_multiplier": 1.6609,
+            "cost": 1.8937
+        },
+        {
+            "from": "N18",
+            "to": "N14",
+            "base_cost": 1.1402,
+            "congestion_multiplier": 1.6609,
+            "cost": 1.8937
+        },
+        {
+            "from": "N14",
+            "to": "N20",
+            "base_cost": 1.8668,
+            "congestion_multiplier": 1.9104,
+            "cost": 3.5664
+        },
+        {
+            "from": "N20",
+            "to": "N14",
+            "base_cost": 1.8668,
+            "congestion_multiplier": 1.9104,
+            "cost": 3.5664
+        },
+        {
+            "from": "N14",
+            "to": "N21",
+            "base_cost": 1.5532,
+            "congestion_multiplier": 1.9901,
+            "cost": 3.091
+        },
+        {
+            "from": "N21",
+            "to": "N14",
+            "base_cost": 1.5532,
+            "congestion_multiplier": 1.9901,
+            "cost": 3.091
+        },
+        {
+            "from": "N14",
+            "to": "N22",
+            "base_cost": 1.9105,
+            "congestion_multiplier": 1.67,
+            "cost": 3.1905
+        },
+        {
+            "from": "N22",
+            "to": "N14",
+            "base_cost": 1.9105,
+            "congestion_multiplier": 1.67,
+            "cost": 3.1905
+        },
+        {
+            "from": "N14",
+            "to": "N23",
+            "base_cost": 0.8078,
+            "congestion_multiplier": 1.9154,
+            "cost": 1.5472
+        },
+        {
+            "from": "N23",
+            "to": "N14",
+            "base_cost": 0.8078,
+            "congestion_multiplier": 1.9154,
+            "cost": 1.5472
+        },
+        {
+            "from": "N14",
+            "to": "N24",
+            "base_cost": 1.1336,
+            "congestion_multiplier": 1.6609,
+            "cost": 1.8827
+        },
+        {
+            "from": "N24",
+            "to": "N14",
+            "base_cost": 1.1336,
+            "congestion_multiplier": 1.6609,
+            "cost": 1.8827
+        },
+        {
+            "from": "N14",
+            "to": "N25",
+            "base_cost": 0.3606,
+            "congestion_multiplier": 1.4963,
+            "cost": 0.5395
+        },
+        {
+            "from": "N25",
+            "to": "N14",
+            "base_cost": 0.3606,
+            "congestion_multiplier": 1.4963,
+            "cost": 0.5395
+        },
+        {
+            "from": "N14",
+            "to": "N19",
+            "base_cost": 0.1581,
+            "congestion_multiplier": 1.4272,
+            "cost": 0.2257
+        },
+        {
+            "from": "N19",
+            "to": "N14",
+            "base_cost": 0.1581,
+            "congestion_multiplier": 1.4272,
+            "cost": 0.2257
+        },
+        {
+            "from": "N15",
+            "to": "N16",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.5111,
+            "cost": 0.6044
+        },
+        {
+            "from": "N16",
+            "to": "N15",
+            "base_cost": 0.4,
+            "congestion_multiplier": 1.5111,
+            "cost": 0.6044
+        },
+        {
+            "from": "N15",
+            "to": "N17",
+            "base_cost": 0.7826,
+            "congestion_multiplier": 1.5389,
+            "cost": 1.2044
+        },
+        {
+            "from": "N17",
+            "to": "N15",
+            "base_cost": 0.7826,
+            "congestion_multiplier": 1.5389,
+            "cost": 1.2044
+        },
+        {
+            "from": "N15",
+            "to": "N18",
+            "base_cost": 0.8602,
+            "congestion_multiplier": 1.6609,
+            "cost": 1.4287
+        },
+        {
+            "from": "N18",
+            "to": "N15",
+            "base_cost": 0.8602,
+            "congestion_multiplier": 1.6609,
+            "cost": 1.4287
+        },
+        {
+            "from": "N15",
+            "to": "N20",
+            "base_cost": 1.9609,
+            "congestion_multiplier": 1.8926,
+            "cost": 3.7112
+        },
+        {
+            "from": "N20",
+            "to": "N15",
+            "base_cost": 1.9609,
+            "congestion_multiplier": 1.8926,
+            "cost": 3.7112
+        },
+        {
+            "from": "N15",
+            "to": "N21",
+            "base_cost": 1.3757,
+            "congestion_multiplier": 1.8885,
+            "cost": 2.5979
+        },
+        {
+            "from": "N21",
+            "to": "N15",
+            "base_cost": 1.3757,
+            "congestion_multiplier": 1.8885,
+            "cost": 2.5979
+        },
+        {
+            "from": "N15",
+            "to": "N22",
+            "base_cost": 1.6401,
+            "congestion_multiplier": 1.6848,
+            "cost": 2.7632
+        },
+        {
+            "from": "N22",
+            "to": "N15",
+            "base_cost": 1.6401,
+            "congestion_multiplier": 1.6848,
+            "cost": 2.7632
+        },
+        {
+            "from": "N15",
+            "to": "N23",
+            "base_cost": 0.7566,
+            "congestion_multiplier": 1.7035,
+            "cost": 1.2889
+        },
+        {
+            "from": "N23",
+            "to": "N15",
+            "base_cost": 0.7566,
+            "congestion_multiplier": 1.7035,
+            "cost": 1.2889
+        },
+        {
+            "from": "N15",
+            "to": "N24",
+            "base_cost": 0.8746,
+            "congestion_multiplier": 1.6609,
+            "cost": 1.4527
+        },
+        {
+            "from": "N24",
+            "to": "N15",
+            "base_cost": 0.8746,
+            "congestion_multiplier": 1.6609,
+            "cost": 1.4527
+        },
+        {
+            "from": "N15",
+            "to": "N25",
+            "base_cost": 0.2236,
+            "congestion_multiplier": 1.4963,
+            "cost": 0.3346
+        },
+        {
+            "from": "N25",
+            "to": "N15",
+            "base_cost": 0.2236,
+            "congestion_multiplier": 1.4963,
+            "cost": 0.3346
+        },
+        {
+            "from": "N15",
+            "to": "N19",
+            "base_cost": 0.3808,
+            "congestion_multiplier": 1.5111,
+            "cost": 0.5754
+        },
+        {
+            "from": "N19",
+            "to": "N15",
+            "base_cost": 0.3808,
+            "congestion_multiplier": 1.5111,
+            "cost": 0.5754
+        },
+        {
+            "from": "N16",
+            "to": "N17",
+            "base_cost": 1.0259,
+            "congestion_multiplier": 1.6688,
+            "cost": 1.712
+        },
+        {
+            "from": "N17",
+            "to": "N16",
+            "base_cost": 1.0259,
+            "congestion_multiplier": 1.6688,
+            "cost": 1.712
+        },
+        {
+            "from": "N16",
+            "to": "N18",
+            "base_cost": 0.7071,
+            "congestion_multiplier": 1.8647,
+            "cost": 1.3186
+        },
+        {
+            "from": "N18",
+            "to": "N16",
+            "base_cost": 0.7071,
+            "congestion_multiplier": 1.8647,
+            "cost": 1.3186
+        },
+        {
+            "from": "N16",
+            "to": "N20",
+            "base_cost": 2.1272,
+            "congestion_multiplier": 1.9737,
+            "cost": 4.1984
+        },
+        {
+            "from": "N20",
+            "to": "N16",
+            "base_cost": 2.1272,
+            "congestion_multiplier": 1.9737,
+            "cost": 4.1984
+        },
+        {
+            "from": "N16",
+            "to": "N21",
+            "base_cost": 1.301,
+            "congestion_multiplier": 1.976,
+            "cost": 2.5707
+        },
+        {
+            "from": "N21",
+            "to": "N16",
+            "base_cost": 1.301,
+            "congestion_multiplier": 1.976,
+            "cost": 2.5707
+        },
+        {
+            "from": "N16",
+            "to": "N22",
+            "base_cost": 1.4318,
+            "congestion_multiplier": 1.6779,
+            "cost": 2.4024
+        },
+        {
+            "from": "N22",
+            "to": "N16",
+            "base_cost": 1.4318,
+            "congestion_multiplier": 1.6779,
+            "cost": 2.4024
+        },
+        {
+            "from": "N16",
+            "to": "N23",
+            "base_cost": 0.9014,
+            "congestion_multiplier": 1.8866,
+            "cost": 1.7005
+        },
+        {
+            "from": "N23",
+            "to": "N16",
+            "base_cost": 0.9014,
+            "congestion_multiplier": 1.8866,
+            "cost": 1.7005
+        },
+        {
+            "from": "N16",
+            "to": "N24",
+            "base_cost": 0.7517,
+            "congestion_multiplier": 1.9527,
+            "cost": 1.4678
+        },
+        {
+            "from": "N24",
+            "to": "N16",
+            "base_cost": 0.7517,
+            "congestion_multiplier": 1.9527,
+            "cost": 1.4678
+        },
+        {
+            "from": "N16",
+            "to": "N25",
+            "base_cost": 0.5385,
+            "congestion_multiplier": 1.4963,
+            "cost": 0.8058
+        },
+        {
+            "from": "N25",
+            "to": "N16",
+            "base_cost": 0.5385,
+            "congestion_multiplier": 1.4963,
+            "cost": 0.8058
+        },
+        {
+            "from": "N16",
+            "to": "N19",
+            "base_cost": 0.7649,
+            "congestion_multiplier": 1.5042,
+            "cost": 1.1505
+        },
+        {
+            "from": "N19",
+            "to": "N16",
+            "base_cost": 0.7649,
+            "congestion_multiplier": 1.5042,
+            "cost": 1.1505
+        },
+        {
+            "from": "N17",
+            "to": "N18",
+            "base_cost": 0.85,
+            "congestion_multiplier": 2.0043,
+            "cost": 1.7036
+        },
+        {
+            "from": "N18",
+            "to": "N17",
+            "base_cost": 0.85,
+            "congestion_multiplier": 2.0043,
+            "cost": 1.7036
+        },
+        {
+            "from": "N17",
+            "to": "N20",
+            "base_cost": 1.1885,
+            "congestion_multiplier": 2.086,
+            "cost": 2.4792
+        },
+        {
+            "from": "N20",
+            "to": "N17",
+            "base_cost": 1.1885,
+            "congestion_multiplier": 2.086,
+            "cost": 2.4792
+        },
+        {
+            "from": "N17",
+            "to": "N21",
+            "base_cost": 1.0,
+            "congestion_multiplier": 2.091,
+            "cost": 2.091
+        },
+        {
+            "from": "N21",
+            "to": "N17",
+            "base_cost": 1.0,
+            "congestion_multiplier": 2.091,
+            "cost": 2.091
+        },
+        {
+            "from": "N17",
+            "to": "N22",
+            "base_cost": 1.4773,
+            "congestion_multiplier": 2.0563,
+            "cost": 3.0379
+        },
+        {
+            "from": "N22",
+            "to": "N17",
+            "base_cost": 1.4773,
+            "congestion_multiplier": 2.0563,
+            "cost": 3.0379
+        },
+        {
+            "from": "N17",
+            "to": "N23",
+            "base_cost": 0.255,
+            "congestion_multiplier": 2.0646,
+            "cost": 0.5264
+        },
+        {
+            "from": "N23",
+            "to": "N17",
+            "base_cost": 0.255,
+            "congestion_multiplier": 2.0646,
+            "cost": 0.5264
+        },
+        {
+            "from": "N17",
+            "to": "N24",
+            "base_cost": 0.8016,
+            "congestion_multiplier": 2.0385,
+            "cost": 1.634
+        },
+        {
+            "from": "N24",
+            "to": "N17",
+            "base_cost": 0.8016,
+            "congestion_multiplier": 2.0385,
+            "cost": 1.634
+        },
+        {
+            "from": "N17",
+            "to": "N25",
+            "base_cost": 0.559,
+            "congestion_multiplier": 1.5298,
+            "cost": 0.8552
+        },
+        {
+            "from": "N25",
+            "to": "N17",
+            "base_cost": 0.559,
+            "congestion_multiplier": 1.5298,
+            "cost": 0.8552
+        },
+        {
+            "from": "N17",
+            "to": "N19",
+            "base_cost": 0.85,
+            "congestion_multiplier": 1.7138,
+            "cost": 1.4568
+        },
+        {
+            "from": "N19",
+            "to": "N17",
+            "base_cost": 0.85,
+            "congestion_multiplier": 1.7138,
+            "cost": 1.4568
+        },
+        {
+            "from": "N18",
+            "to": "N20",
+            "base_cost": 1.6263,
+            "congestion_multiplier": 2.0325,
+            "cost": 3.3056
+        },
+        {
+            "from": "N20",
+            "to": "N18",
+            "base_cost": 1.6263,
+            "congestion_multiplier": 2.0325,
+            "cost": 3.3056
+        },
+        {
+            "from": "N18",
+            "to": "N21",
+            "base_cost": 0.6021,
+            "congestion_multiplier": 2.0223,
+            "cost": 1.2176
+        },
+        {
+            "from": "N21",
+            "to": "N18",
+            "base_cost": 0.6021,
+            "congestion_multiplier": 2.0223,
+            "cost": 1.2176
+        },
+        {
+            "from": "N18",
+            "to": "N22",
+            "base_cost": 0.781,
+            "congestion_multiplier": 1.9851,
+            "cost": 1.5504
+        },
+        {
+            "from": "N22",
+            "to": "N18",
+            "base_cost": 0.781,
+            "congestion_multiplier": 1.9851,
+            "cost": 1.5504
+        },
+        {
+            "from": "N18",
+            "to": "N23",
+            "base_cost": 0.6021,
+            "congestion_multiplier": 2.0379,
+            "cost": 1.227
+        },
+        {
+            "from": "N23",
+            "to": "N18",
+            "base_cost": 0.6021,
+            "congestion_multiplier": 2.0379,
+            "cost": 1.227
+        },
+        {
+            "from": "N18",
+            "to": "N24",
+            "base_cost": 0.0707,
+            "congestion_multiplier": 2.0036,
+            "cost": 0.1417
+        },
+        {
+            "from": "N24",
+            "to": "N18",
+            "base_cost": 0.0707,
+            "congestion_multiplier": 2.0036,
+            "cost": 0.1417
+        },
+        {
+            "from": "N18",
+            "to": "N25",
+            "base_cost": 0.781,
+            "congestion_multiplier": 1.6518,
+            "cost": 1.2901
+        },
+        {
+            "from": "N25",
+            "to": "N18",
+            "base_cost": 0.781,
+            "congestion_multiplier": 1.6518,
+            "cost": 1.2901
+        },
+        {
+            "from": "N18",
+            "to": "N19",
+            "base_cost": 1.2021,
+            "congestion_multiplier": 1.6609,
+            "cost": 1.9965
+        },
+        {
+            "from": "N19",
+            "to": "N18",
+            "base_cost": 1.2021,
+            "congestion_multiplier": 1.6609,
+            "cost": 1.9965
+        },
+        {
+            "from": "N20",
+            "to": "N23",
+            "base_cost": 1.2298,
+            "congestion_multiplier": 2.086,
+            "cost": 2.5655
+        },
+        {
+            "from": "N23",
+            "to": "N20",
+            "base_cost": 1.2298,
+            "congestion_multiplier": 2.086,
+            "cost": 2.5655
+        },
+        {
+            "from": "N20",
+            "to": "N24",
+            "base_cost": 1.5556,
+            "congestion_multiplier": 2.0575,
+            "cost": 3.2007
+        },
+        {
+            "from": "N24",
+            "to": "N20",
+            "base_cost": 1.5556,
+            "congestion_multiplier": 2.0575,
+            "cost": 3.2007
+        },
+        {
+            "from": "N20",
+            "to": "N25",
+            "base_cost": 1.7393,
+            "congestion_multiplier": 1.8815,
+            "cost": 3.2725
+        },
+        {
+            "from": "N25",
+            "to": "N20",
+            "base_cost": 1.7393,
+            "congestion_multiplier": 1.8815,
+            "cost": 3.2725
+        },
+        {
+            "from": "N21",
+            "to": "N22",
+            "base_cost": 0.55,
+            "congestion_multiplier": 2.0173,
+            "cost": 1.1095
+        },
+        {
+            "from": "N22",
+            "to": "N21",
+            "base_cost": 0.55,
+            "congestion_multiplier": 2.0173,
+            "cost": 1.1095
+        },
+        {
+            "from": "N21",
+            "to": "N23",
+            "base_cost": 0.7778,
+            "congestion_multiplier": 2.0947,
+            "cost": 1.6293
+        },
+        {
+            "from": "N23",
+            "to": "N21",
+            "base_cost": 0.7778,
+            "congestion_multiplier": 2.0947,
+            "cost": 1.6293
+        },
+        {
+            "from": "N21",
+            "to": "N24",
+            "base_cost": 0.55,
+            "congestion_multiplier": 2.0302,
+            "cost": 1.1166
+        },
+        {
+            "from": "N24",
+            "to": "N21",
+            "base_cost": 0.55,
+            "congestion_multiplier": 2.0302,
+            "cost": 1.1166
+        },
+        {
+            "from": "N21",
+            "to": "N25",
+            "base_cost": 1.2298,
+            "congestion_multiplier": 1.8885,
+            "cost": 2.3225
+        },
+        {
+            "from": "N25",
+            "to": "N21",
+            "base_cost": 1.2298,
+            "congestion_multiplier": 1.8885,
+            "cost": 2.3225
+        },
+        {
+            "from": "N22",
+            "to": "N23",
+            "base_cost": 1.2298,
+            "congestion_multiplier": 2.0654,
+            "cost": 2.5401
+        },
+        {
+            "from": "N23",
+            "to": "N22",
+            "base_cost": 1.2298,
+            "congestion_multiplier": 2.0654,
+            "cost": 2.5401
+        },
+        {
+            "from": "N22",
+            "to": "N24",
+            "base_cost": 0.7778,
+            "congestion_multiplier": 2.0141,
+            "cost": 1.5666
+        },
+        {
+            "from": "N24",
+            "to": "N22",
+            "base_cost": 0.7778,
+            "congestion_multiplier": 2.0141,
+            "cost": 1.5666
+        },
+        {
+            "from": "N22",
+            "to": "N25",
+            "base_cost": 1.5556,
+            "congestion_multiplier": 1.67,
+            "cost": 2.5978
+        },
+        {
+            "from": "N25",
+            "to": "N22",
+            "base_cost": 1.5556,
+            "congestion_multiplier": 1.67,
+            "cost": 2.5978
+        },
+        {
+            "from": "N23",
+            "to": "N24",
+            "base_cost": 0.55,
+            "congestion_multiplier": 2.0472,
+            "cost": 1.126
+        },
+        {
+            "from": "N24",
+            "to": "N23",
+            "base_cost": 0.55,
+            "congestion_multiplier": 2.0472,
+            "cost": 1.126
+        },
+        {
+            "from": "N23",
+            "to": "N25",
+            "base_cost": 0.55,
+            "congestion_multiplier": 1.6944,
+            "cost": 0.9319
+        },
+        {
+            "from": "N25",
+            "to": "N23",
+            "base_cost": 0.55,
+            "congestion_multiplier": 1.6944,
+            "cost": 0.9319
+        },
+        {
+            "from": "N24",
+            "to": "N25",
+            "base_cost": 0.7778,
+            "congestion_multiplier": 1.6518,
+            "cost": 1.2848
+        },
+        {
+            "from": "N25",
+            "to": "N24",
+            "base_cost": 0.7778,
+            "congestion_multiplier": 1.6518,
+            "cost": 1.2848
+        },
+        {
+            "from": "N10",
+            "to": "N11",
+            "base_cost": 2.0396,
+            "congestion_multiplier": 1.67,
+            "cost": 3.4061
+        },
+        {
+            "from": "N11",
+            "to": "N10",
+            "base_cost": 2.0396,
+            "congestion_multiplier": 1.67,
+            "cost": 3.4061
+        },
+        {
+            "from": "N10",
+            "to": "N12",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 1.6559,
+            "cost": 2.0945
+        },
+        {
+            "from": "N12",
+            "to": "N10",
+            "base_cost": 1.2649,
+            "congestion_multiplier": 1.6559,
+            "cost": 2.0945
+        },
+        {
+            "from": "N10",
+            "to": "N13",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.6563,
+            "cost": 1.4815
+        },
+        {
+            "from": "N13",
+            "to": "N10",
+            "base_cost": 0.8944,
+            "congestion_multiplier": 1.6563,
+            "cost": 1.4815
+        },
+        {
+            "from": "N10",
+            "to": "N14",
+            "base_cost": 2.1541,
+            "congestion_multiplier": 1.4913,
+            "cost": 3.2123
+        },
+        {
+            "from": "N14",
+            "to": "N10",
+            "base_cost": 2.1541,
+            "congestion_multiplier": 1.4913,
+            "cost": 3.2123
+        },
+        {
+            "from": "N10",
+            "to": "N15",
+            "base_cost": 1.7889,
+            "congestion_multiplier": 1.5024,
+            "cost": 2.6876
+        },
+        {
+            "from": "N15",
+            "to": "N10",
+            "base_cost": 1.7889,
+            "congestion_multiplier": 1.5024,
+            "cost": 2.6876
+        },
+        {
+            "from": "N10",
+            "to": "N17",
+            "base_cost": 1.9526,
+            "congestion_multiplier": 1.9992,
+            "cost": 3.9035
+        },
+        {
+            "from": "N17",
+            "to": "N10",
+            "base_cost": 1.9526,
+            "congestion_multiplier": 1.9992,
+            "cost": 3.9035
+        },
+        {
+            "from": "N10",
+            "to": "N18",
+            "base_cost": 1.1045,
+            "congestion_multiplier": 1.9554,
+            "cost": 2.1598
+        },
+        {
+            "from": "N18",
+            "to": "N10",
+            "base_cost": 1.1045,
+            "congestion_multiplier": 1.9554,
+            "cost": 2.1598
+        },
+        {
+            "from": "N10",
+            "to": "N21",
+            "base_cost": 1.254,
+            "congestion_multiplier": 2.0314,
+            "cost": 2.5473
+        },
+        {
+            "from": "N21",
+            "to": "N10",
+            "base_cost": 1.254,
+            "congestion_multiplier": 2.0314,
+            "cost": 2.5473
+        },
+        {
+            "from": "N10",
+            "to": "N22",
+            "base_cost": 0.781,
+            "congestion_multiplier": 2.0163,
+            "cost": 1.5748
+        },
+        {
+            "from": "N22",
+            "to": "N10",
+            "base_cost": 0.781,
+            "congestion_multiplier": 2.0163,
+            "cost": 1.5748
+        },
+        {
+            "from": "N10",
+            "to": "N23",
+            "base_cost": 1.7007,
+            "congestion_multiplier": 2.0084,
+            "cost": 3.4157
+        },
+        {
+            "from": "N23",
+            "to": "N10",
+            "base_cost": 1.7007,
+            "congestion_multiplier": 2.0084,
+            "cost": 3.4157
+        },
+        {
+            "from": "N10",
+            "to": "N24",
+            "base_cost": 1.1511,
+            "congestion_multiplier": 1.9658,
+            "cost": 2.2628
+        },
+        {
+            "from": "N24",
+            "to": "N10",
+            "base_cost": 1.1511,
+            "congestion_multiplier": 1.9658,
+            "cost": 2.2628
+        },
+        {
+            "from": "N10",
+            "to": "N25",
+            "base_cost": 1.8028,
+            "congestion_multiplier": 1.495,
+            "cost": 2.6951
+        },
+        {
+            "from": "N25",
+            "to": "N10",
+            "base_cost": 1.8028,
+            "congestion_multiplier": 1.495,
+            "cost": 2.6951
+        },
+        {
+            "from": "N10",
+            "to": "N19",
+            "base_cost": 2.1691,
+            "congestion_multiplier": 1.4917,
+            "cost": 3.2357
+        },
+        {
+            "from": "N19",
+            "to": "N10",
+            "base_cost": 2.1691,
+            "congestion_multiplier": 1.4917,
+            "cost": 3.2357
+        },
+        {
+            "from": "N19",
+            "to": "N20",
+            "base_cost": 2.0224,
+            "congestion_multiplier": 1.9141,
+            "cost": 3.8711
+        },
+        {
+            "from": "N20",
+            "to": "N19",
+            "base_cost": 2.0224,
+            "congestion_multiplier": 1.9141,
+            "cost": 3.8711
+        },
+        {
+            "from": "N19",
+            "to": "N21",
+            "base_cost": 1.656,
+            "congestion_multiplier": 1.9135,
+            "cost": 3.1688
+        },
+        {
+            "from": "N21",
+            "to": "N19",
+            "base_cost": 1.656,
+            "congestion_multiplier": 1.9135,
+            "cost": 3.1688
+        },
+        {
+            "from": "N19",
+            "to": "N22",
+            "base_cost": 1.9812,
+            "congestion_multiplier": 1.67,
+            "cost": 3.3085
+        },
+        {
+            "from": "N22",
+            "to": "N19",
+            "base_cost": 1.9812,
+            "congestion_multiplier": 1.67,
+            "cost": 3.3085
+        },
+        {
+            "from": "N19",
+            "to": "N23",
+            "base_cost": 0.9341,
+            "congestion_multiplier": 1.9154,
+            "cost": 1.7891
+        },
+        {
+            "from": "N23",
+            "to": "N19",
+            "base_cost": 0.9341,
+            "congestion_multiplier": 1.9154,
+            "cost": 1.7891
+        },
+        {
+            "from": "N19",
+            "to": "N24",
+            "base_cost": 1.2042,
+            "congestion_multiplier": 1.6609,
             "cost": 2.0
         },
         {
-            "from": "N20",
-            "to": "N1",
+            "from": "N24",
+            "to": "N19",
+            "base_cost": 1.2042,
+            "congestion_multiplier": 1.6609,
             "cost": 2.0
         },
         {
-            "from": "N2",
-            "to": "N3",
-            "cost": 0.4
-        },
-        {
-            "from": "N3",
-            "to": "N2",
-            "cost": 0.4
-        },
-        {
-            "from": "N2",
-            "to": "N4",
-            "cost": 0.5657
-        },
-        {
-            "from": "N4",
-            "to": "N2",
-            "cost": 0.5657
-        },
-        {
-            "from": "N2",
-            "to": "N8",
-            "cost": 0.8
-        },
-        {
-            "from": "N8",
-            "to": "N2",
-            "cost": 0.8
-        },
-        {
-            "from": "N2",
-            "to": "N9",
-            "cost": 0.8944
-        },
-        {
-            "from": "N9",
-            "to": "N2",
-            "cost": 0.8944
-        },
-        {
-            "from": "N2",
-            "to": "N10",
-            "cost": 1.1314
-        },
-        {
-            "from": "N10",
-            "to": "N2",
-            "cost": 1.1314
-        },
-        {
-            "from": "N2",
-            "to": "N14",
-            "cost": 1.2
-        },
-        {
-            "from": "N14",
-            "to": "N2",
-            "cost": 1.2
-        },
-        {
-            "from": "N2",
-            "to": "N15",
-            "cost": 1.2649
-        },
-        {
-            "from": "N15",
-            "to": "N2",
-            "cost": 1.2649
-        },
-        {
-            "from": "N2",
-            "to": "N16",
-            "cost": 1.4422
-        },
-        {
-            "from": "N16",
-            "to": "N2",
-            "cost": 1.4422
-        },
-        {
-            "from": "N2",
-            "to": "N17",
-            "cost": 1.6971
-        },
-        {
-            "from": "N17",
-            "to": "N2",
-            "cost": 1.6971
-        },
-        {
-            "from": "N2",
-            "to": "N18",
-            "cost": 1.6
-        },
-        {
-            "from": "N18",
-            "to": "N2",
-            "cost": 1.6
-        },
-        {
-            "from": "N2",
-            "to": "N19",
-            "cost": 1.6492
-        },
-        {
             "from": "N19",
-            "to": "N2",
-            "cost": 1.6492
+            "to": "N25",
+            "base_cost": 0.4301,
+            "congestion_multiplier": 1.4963,
+            "cost": 0.6436
         },
         {
-            "from": "N2",
-            "to": "N20",
-            "cost": 1.7889
-        },
-        {
-            "from": "N20",
-            "to": "N2",
-            "cost": 1.7889
-        },
-        {
-            "from": "N3",
-            "to": "N4",
-            "cost": 0.4
-        },
-        {
-            "from": "N4",
-            "to": "N3",
-            "cost": 0.4
-        },
-        {
-            "from": "N3",
-            "to": "N5",
-            "cost": 0.8
-        },
-        {
-            "from": "N5",
-            "to": "N3",
-            "cost": 0.8
-        },
-        {
-            "from": "N3",
-            "to": "N6",
-            "cost": 1.2
-        },
-        {
-            "from": "N6",
-            "to": "N3",
-            "cost": 1.2
-        },
-        {
-            "from": "N3",
-            "to": "N7",
-            "cost": 1.6
-        },
-        {
-            "from": "N7",
-            "to": "N3",
-            "cost": 1.6
-        },
-        {
-            "from": "N3",
-            "to": "N8",
-            "cost": 0.4
-        },
-        {
-            "from": "N8",
-            "to": "N3",
-            "cost": 0.4
-        },
-        {
-            "from": "N3",
-            "to": "N9",
-            "cost": 0.5657
-        },
-        {
-            "from": "N9",
-            "to": "N3",
-            "cost": 0.5657
-        },
-        {
-            "from": "N3",
-            "to": "N10",
-            "cost": 0.8944
-        },
-        {
-            "from": "N10",
-            "to": "N3",
-            "cost": 0.8944
-        },
-        {
-            "from": "N3",
-            "to": "N11",
-            "cost": 1.2649
-        },
-        {
-            "from": "N11",
-            "to": "N3",
-            "cost": 1.2649
-        },
-        {
-            "from": "N3",
-            "to": "N12",
-            "cost": 1.6492
-        },
-        {
-            "from": "N12",
-            "to": "N3",
-            "cost": 1.6492
-        },
-        {
-            "from": "N3",
-            "to": "N14",
-            "cost": 0.8
-        },
-        {
-            "from": "N14",
-            "to": "N3",
-            "cost": 0.8
-        },
-        {
-            "from": "N3",
-            "to": "N15",
-            "cost": 0.8944
-        },
-        {
-            "from": "N15",
-            "to": "N3",
-            "cost": 0.8944
-        },
-        {
-            "from": "N3",
-            "to": "N16",
-            "cost": 1.1314
-        },
-        {
-            "from": "N16",
-            "to": "N3",
-            "cost": 1.1314
-        },
-        {
-            "from": "N3",
-            "to": "N17",
-            "cost": 1.4422
-        },
-        {
-            "from": "N17",
-            "to": "N3",
-            "cost": 1.4422
-        },
-        {
-            "from": "N3",
-            "to": "N18",
-            "cost": 1.2
-        },
-        {
-            "from": "N18",
-            "to": "N3",
-            "cost": 1.2
-        },
-        {
-            "from": "N3",
+            "from": "N25",
             "to": "N19",
-            "cost": 1.2649
-        },
-        {
-            "from": "N19",
-            "to": "N3",
-            "cost": 1.2649
-        },
-        {
-            "from": "N3",
-            "to": "N20",
-            "cost": 1.4422
-        },
-        {
-            "from": "N20",
-            "to": "N3",
-            "cost": 1.4422
-        },
-        {
-            "from": "N3",
-            "to": "N13",
-            "cost": 2.0396
-        },
-        {
-            "from": "N13",
-            "to": "N3",
-            "cost": 2.0396
-        },
-        {
-            "from": "N4",
-            "to": "N5",
-            "cost": 0.4
-        },
-        {
-            "from": "N5",
-            "to": "N4",
-            "cost": 0.4
-        },
-        {
-            "from": "N4",
-            "to": "N6",
-            "cost": 0.8
-        },
-        {
-            "from": "N6",
-            "to": "N4",
-            "cost": 0.8
-        },
-        {
-            "from": "N4",
-            "to": "N7",
-            "cost": 1.2
-        },
-        {
-            "from": "N7",
-            "to": "N4",
-            "cost": 1.2
-        },
-        {
-            "from": "N4",
-            "to": "N8",
-            "cost": 0.5657
-        },
-        {
-            "from": "N8",
-            "to": "N4",
-            "cost": 0.5657
-        },
-        {
-            "from": "N4",
-            "to": "N9",
-            "cost": 0.4
-        },
-        {
-            "from": "N9",
-            "to": "N4",
-            "cost": 0.4
-        },
-        {
-            "from": "N4",
-            "to": "N10",
-            "cost": 0.5657
-        },
-        {
-            "from": "N10",
-            "to": "N4",
-            "cost": 0.5657
-        },
-        {
-            "from": "N4",
-            "to": "N11",
-            "cost": 0.8944
-        },
-        {
-            "from": "N11",
-            "to": "N4",
-            "cost": 0.8944
-        },
-        {
-            "from": "N4",
-            "to": "N12",
-            "cost": 1.2649
-        },
-        {
-            "from": "N12",
-            "to": "N4",
-            "cost": 1.2649
-        },
-        {
-            "from": "N4",
-            "to": "N14",
-            "cost": 0.8944
-        },
-        {
-            "from": "N14",
-            "to": "N4",
-            "cost": 0.8944
-        },
-        {
-            "from": "N4",
-            "to": "N15",
-            "cost": 0.8
-        },
-        {
-            "from": "N15",
-            "to": "N4",
-            "cost": 0.8
-        },
-        {
-            "from": "N4",
-            "to": "N16",
-            "cost": 0.8944
-        },
-        {
-            "from": "N16",
-            "to": "N4",
-            "cost": 0.8944
-        },
-        {
-            "from": "N4",
-            "to": "N17",
-            "cost": 1.1314
-        },
-        {
-            "from": "N17",
-            "to": "N4",
-            "cost": 1.1314
-        },
-        {
-            "from": "N4",
-            "to": "N18",
-            "cost": 1.2649
-        },
-        {
-            "from": "N18",
-            "to": "N4",
-            "cost": 1.2649
-        },
-        {
-            "from": "N4",
-            "to": "N19",
-            "cost": 1.2
-        },
-        {
-            "from": "N19",
-            "to": "N4",
-            "cost": 1.2
-        },
-        {
-            "from": "N4",
-            "to": "N20",
-            "cost": 1.2649
-        },
-        {
-            "from": "N20",
-            "to": "N4",
-            "cost": 1.2649
-        },
-        {
-            "from": "N4",
-            "to": "N13",
-            "cost": 1.6492
-        },
-        {
-            "from": "N13",
-            "to": "N4",
-            "cost": 1.6492
-        },
-        {
-            "from": "N5",
-            "to": "N6",
-            "cost": 0.4
-        },
-        {
-            "from": "N6",
-            "to": "N5",
-            "cost": 0.4
-        },
-        {
-            "from": "N5",
-            "to": "N7",
-            "cost": 0.8
-        },
-        {
-            "from": "N7",
-            "to": "N5",
-            "cost": 0.8
-        },
-        {
-            "from": "N5",
-            "to": "N8",
-            "cost": 0.8944
-        },
-        {
-            "from": "N8",
-            "to": "N5",
-            "cost": 0.8944
-        },
-        {
-            "from": "N5",
-            "to": "N9",
-            "cost": 0.5657
-        },
-        {
-            "from": "N9",
-            "to": "N5",
-            "cost": 0.5657
-        },
-        {
-            "from": "N5",
-            "to": "N10",
-            "cost": 0.4
-        },
-        {
-            "from": "N10",
-            "to": "N5",
-            "cost": 0.4
-        },
-        {
-            "from": "N5",
-            "to": "N11",
-            "cost": 0.5657
-        },
-        {
-            "from": "N11",
-            "to": "N5",
-            "cost": 0.5657
-        },
-        {
-            "from": "N5",
-            "to": "N12",
-            "cost": 0.8944
-        },
-        {
-            "from": "N12",
-            "to": "N5",
-            "cost": 0.8944
-        },
-        {
-            "from": "N5",
-            "to": "N14",
-            "cost": 1.1314
-        },
-        {
-            "from": "N14",
-            "to": "N5",
-            "cost": 1.1314
-        },
-        {
-            "from": "N5",
-            "to": "N15",
-            "cost": 0.8944
-        },
-        {
-            "from": "N15",
-            "to": "N5",
-            "cost": 0.8944
-        },
-        {
-            "from": "N5",
-            "to": "N16",
-            "cost": 0.8
-        },
-        {
-            "from": "N16",
-            "to": "N5",
-            "cost": 0.8
-        },
-        {
-            "from": "N5",
-            "to": "N17",
-            "cost": 0.8944
-        },
-        {
-            "from": "N17",
-            "to": "N5",
-            "cost": 0.8944
-        },
-        {
-            "from": "N5",
-            "to": "N18",
-            "cost": 1.4422
-        },
-        {
-            "from": "N18",
-            "to": "N5",
-            "cost": 1.4422
-        },
-        {
-            "from": "N5",
-            "to": "N19",
-            "cost": 1.2649
-        },
-        {
-            "from": "N19",
-            "to": "N5",
-            "cost": 1.2649
-        },
-        {
-            "from": "N5",
-            "to": "N20",
-            "cost": 1.2
-        },
-        {
-            "from": "N20",
-            "to": "N5",
-            "cost": 1.2
-        },
-        {
-            "from": "N5",
-            "to": "N13",
-            "cost": 1.2649
-        },
-        {
-            "from": "N13",
-            "to": "N5",
-            "cost": 1.2649
-        },
-        {
-            "from": "N6",
-            "to": "N7",
-            "cost": 0.4
-        },
-        {
-            "from": "N7",
-            "to": "N6",
-            "cost": 0.4
-        },
-        {
-            "from": "N6",
-            "to": "N8",
-            "cost": 1.2649
-        },
-        {
-            "from": "N8",
-            "to": "N6",
-            "cost": 1.2649
-        },
-        {
-            "from": "N6",
-            "to": "N9",
-            "cost": 0.8944
-        },
-        {
-            "from": "N9",
-            "to": "N6",
-            "cost": 0.8944
-        },
-        {
-            "from": "N6",
-            "to": "N10",
-            "cost": 0.5657
-        },
-        {
-            "from": "N10",
-            "to": "N6",
-            "cost": 0.5657
-        },
-        {
-            "from": "N6",
-            "to": "N11",
-            "cost": 0.4
-        },
-        {
-            "from": "N11",
-            "to": "N6",
-            "cost": 0.4
-        },
-        {
-            "from": "N6",
-            "to": "N12",
-            "cost": 0.5657
-        },
-        {
-            "from": "N12",
-            "to": "N6",
-            "cost": 0.5657
-        },
-        {
-            "from": "N6",
-            "to": "N14",
-            "cost": 1.4422
-        },
-        {
-            "from": "N14",
-            "to": "N6",
-            "cost": 1.4422
-        },
-        {
-            "from": "N6",
-            "to": "N15",
-            "cost": 1.1314
-        },
-        {
-            "from": "N15",
-            "to": "N6",
-            "cost": 1.1314
-        },
-        {
-            "from": "N6",
-            "to": "N16",
-            "cost": 0.8944
-        },
-        {
-            "from": "N16",
-            "to": "N6",
-            "cost": 0.8944
-        },
-        {
-            "from": "N6",
-            "to": "N17",
-            "cost": 0.8
-        },
-        {
-            "from": "N17",
-            "to": "N6",
-            "cost": 0.8
-        },
-        {
-            "from": "N6",
-            "to": "N18",
-            "cost": 1.6971
-        },
-        {
-            "from": "N18",
-            "to": "N6",
-            "cost": 1.6971
-        },
-        {
-            "from": "N6",
-            "to": "N19",
-            "cost": 1.4422
-        },
-        {
-            "from": "N19",
-            "to": "N6",
-            "cost": 1.4422
-        },
-        {
-            "from": "N6",
-            "to": "N20",
-            "cost": 1.2649
-        },
-        {
-            "from": "N20",
-            "to": "N6",
-            "cost": 1.2649
-        },
-        {
-            "from": "N6",
-            "to": "N13",
-            "cost": 0.8944
-        },
-        {
-            "from": "N13",
-            "to": "N6",
-            "cost": 0.8944
-        },
-        {
-            "from": "N7",
-            "to": "N8",
-            "cost": 1.6492
-        },
-        {
-            "from": "N8",
-            "to": "N7",
-            "cost": 1.6492
-        },
-        {
-            "from": "N7",
-            "to": "N9",
-            "cost": 1.2649
-        },
-        {
-            "from": "N9",
-            "to": "N7",
-            "cost": 1.2649
-        },
-        {
-            "from": "N7",
-            "to": "N10",
-            "cost": 0.8944
-        },
-        {
-            "from": "N10",
-            "to": "N7",
-            "cost": 0.8944
-        },
-        {
-            "from": "N7",
-            "to": "N11",
-            "cost": 0.5657
-        },
-        {
-            "from": "N11",
-            "to": "N7",
-            "cost": 0.5657
-        },
-        {
-            "from": "N7",
-            "to": "N12",
-            "cost": 0.4
-        },
-        {
-            "from": "N12",
-            "to": "N7",
-            "cost": 0.4
-        },
-        {
-            "from": "N7",
-            "to": "N14",
-            "cost": 1.7889
-        },
-        {
-            "from": "N14",
-            "to": "N7",
-            "cost": 1.7889
-        },
-        {
-            "from": "N7",
-            "to": "N15",
-            "cost": 1.4422
-        },
-        {
-            "from": "N15",
-            "to": "N7",
-            "cost": 1.4422
-        },
-        {
-            "from": "N7",
-            "to": "N16",
-            "cost": 1.1314
-        },
-        {
-            "from": "N16",
-            "to": "N7",
-            "cost": 1.1314
-        },
-        {
-            "from": "N7",
-            "to": "N17",
-            "cost": 0.8944
-        },
-        {
-            "from": "N17",
-            "to": "N7",
-            "cost": 0.8944
-        },
-        {
-            "from": "N7",
-            "to": "N18",
-            "cost": 2.0
-        },
-        {
-            "from": "N18",
-            "to": "N7",
-            "cost": 2.0
-        },
-        {
-            "from": "N7",
-            "to": "N19",
-            "cost": 1.6971
-        },
-        {
-            "from": "N19",
-            "to": "N7",
-            "cost": 1.6971
-        },
-        {
-            "from": "N7",
-            "to": "N20",
-            "cost": 1.4422
-        },
-        {
-            "from": "N20",
-            "to": "N7",
-            "cost": 1.4422
-        },
-        {
-            "from": "N7",
-            "to": "N13",
-            "cost": 0.5657
-        },
-        {
-            "from": "N13",
-            "to": "N7",
-            "cost": 0.5657
-        },
-        {
-            "from": "N8",
-            "to": "N9",
-            "cost": 0.4
-        },
-        {
-            "from": "N9",
-            "to": "N8",
-            "cost": 0.4
-        },
-        {
-            "from": "N8",
-            "to": "N10",
-            "cost": 0.8
-        },
-        {
-            "from": "N10",
-            "to": "N8",
-            "cost": 0.8
-        },
-        {
-            "from": "N8",
-            "to": "N11",
-            "cost": 1.2
-        },
-        {
-            "from": "N11",
-            "to": "N8",
-            "cost": 1.2
-        },
-        {
-            "from": "N8",
-            "to": "N12",
-            "cost": 1.6
-        },
-        {
-            "from": "N12",
-            "to": "N8",
-            "cost": 1.6
-        },
-        {
-            "from": "N8",
-            "to": "N14",
-            "cost": 0.4
-        },
-        {
-            "from": "N14",
-            "to": "N8",
-            "cost": 0.4
-        },
-        {
-            "from": "N8",
-            "to": "N15",
-            "cost": 0.5657
-        },
-        {
-            "from": "N15",
-            "to": "N8",
-            "cost": 0.5657
-        },
-        {
-            "from": "N8",
-            "to": "N16",
-            "cost": 0.8944
-        },
-        {
-            "from": "N16",
-            "to": "N8",
-            "cost": 0.8944
-        },
-        {
-            "from": "N8",
-            "to": "N17",
-            "cost": 1.2649
-        },
-        {
-            "from": "N17",
-            "to": "N8",
-            "cost": 1.2649
-        },
-        {
-            "from": "N8",
-            "to": "N18",
-            "cost": 0.8
-        },
-        {
-            "from": "N18",
-            "to": "N8",
-            "cost": 0.8
-        },
-        {
-            "from": "N8",
-            "to": "N19",
-            "cost": 0.8944
-        },
-        {
-            "from": "N19",
-            "to": "N8",
-            "cost": 0.8944
-        },
-        {
-            "from": "N8",
-            "to": "N20",
-            "cost": 1.1314
-        },
-        {
-            "from": "N20",
-            "to": "N8",
-            "cost": 1.1314
-        },
-        {
-            "from": "N8",
-            "to": "N13",
-            "cost": 2.0
-        },
-        {
-            "from": "N13",
-            "to": "N8",
-            "cost": 2.0
-        },
-        {
-            "from": "N9",
-            "to": "N10",
-            "cost": 0.4
-        },
-        {
-            "from": "N10",
-            "to": "N9",
-            "cost": 0.4
-        },
-        {
-            "from": "N9",
-            "to": "N11",
-            "cost": 0.8
-        },
-        {
-            "from": "N11",
-            "to": "N9",
-            "cost": 0.8
-        },
-        {
-            "from": "N9",
-            "to": "N12",
-            "cost": 1.2
-        },
-        {
-            "from": "N12",
-            "to": "N9",
-            "cost": 1.2
-        },
-        {
-            "from": "N9",
-            "to": "N14",
-            "cost": 0.5657
-        },
-        {
-            "from": "N14",
-            "to": "N9",
-            "cost": 0.5657
-        },
-        {
-            "from": "N9",
-            "to": "N15",
-            "cost": 0.4
-        },
-        {
-            "from": "N15",
-            "to": "N9",
-            "cost": 0.4
-        },
-        {
-            "from": "N9",
-            "to": "N16",
-            "cost": 0.5657
-        },
-        {
-            "from": "N16",
-            "to": "N9",
-            "cost": 0.5657
-        },
-        {
-            "from": "N9",
-            "to": "N17",
-            "cost": 0.8944
-        },
-        {
-            "from": "N17",
-            "to": "N9",
-            "cost": 0.8944
-        },
-        {
-            "from": "N9",
-            "to": "N18",
-            "cost": 0.8944
-        },
-        {
-            "from": "N18",
-            "to": "N9",
-            "cost": 0.8944
-        },
-        {
-            "from": "N9",
-            "to": "N19",
-            "cost": 0.8
-        },
-        {
-            "from": "N19",
-            "to": "N9",
-            "cost": 0.8
-        },
-        {
-            "from": "N9",
-            "to": "N20",
-            "cost": 0.8944
-        },
-        {
-            "from": "N20",
-            "to": "N9",
-            "cost": 0.8944
-        },
-        {
-            "from": "N9",
-            "to": "N13",
-            "cost": 1.6
-        },
-        {
-            "from": "N13",
-            "to": "N9",
-            "cost": 1.6
-        },
-        {
-            "from": "N10",
-            "to": "N11",
-            "cost": 0.4
-        },
-        {
-            "from": "N11",
-            "to": "N10",
-            "cost": 0.4
-        },
-        {
-            "from": "N10",
-            "to": "N12",
-            "cost": 0.8
-        },
-        {
-            "from": "N12",
-            "to": "N10",
-            "cost": 0.8
-        },
-        {
-            "from": "N10",
-            "to": "N14",
-            "cost": 0.8944
-        },
-        {
-            "from": "N14",
-            "to": "N10",
-            "cost": 0.8944
-        },
-        {
-            "from": "N10",
-            "to": "N15",
-            "cost": 0.5657
-        },
-        {
-            "from": "N15",
-            "to": "N10",
-            "cost": 0.5657
-        },
-        {
-            "from": "N10",
-            "to": "N16",
-            "cost": 0.4
-        },
-        {
-            "from": "N16",
-            "to": "N10",
-            "cost": 0.4
-        },
-        {
-            "from": "N10",
-            "to": "N17",
-            "cost": 0.5657
-        },
-        {
-            "from": "N17",
-            "to": "N10",
-            "cost": 0.5657
-        },
-        {
-            "from": "N10",
-            "to": "N18",
-            "cost": 1.1314
-        },
-        {
-            "from": "N18",
-            "to": "N10",
-            "cost": 1.1314
-        },
-        {
-            "from": "N10",
-            "to": "N19",
-            "cost": 0.8944
-        },
-        {
-            "from": "N19",
-            "to": "N10",
-            "cost": 0.8944
-        },
-        {
-            "from": "N10",
-            "to": "N20",
-            "cost": 0.8
-        },
-        {
-            "from": "N20",
-            "to": "N10",
-            "cost": 0.8
-        },
-        {
-            "from": "N10",
-            "to": "N13",
-            "cost": 1.2
-        },
-        {
-            "from": "N13",
-            "to": "N10",
-            "cost": 1.2
-        },
-        {
-            "from": "N11",
-            "to": "N12",
-            "cost": 0.4
-        },
-        {
-            "from": "N12",
-            "to": "N11",
-            "cost": 0.4
-        },
-        {
-            "from": "N11",
-            "to": "N14",
-            "cost": 1.2649
-        },
-        {
-            "from": "N14",
-            "to": "N11",
-            "cost": 1.2649
-        },
-        {
-            "from": "N11",
-            "to": "N15",
-            "cost": 0.8944
-        },
-        {
-            "from": "N15",
-            "to": "N11",
-            "cost": 0.8944
-        },
-        {
-            "from": "N11",
-            "to": "N16",
-            "cost": 0.5657
-        },
-        {
-            "from": "N16",
-            "to": "N11",
-            "cost": 0.5657
-        },
-        {
-            "from": "N11",
-            "to": "N17",
-            "cost": 0.4
-        },
-        {
-            "from": "N17",
-            "to": "N11",
-            "cost": 0.4
-        },
-        {
-            "from": "N11",
-            "to": "N18",
-            "cost": 1.4422
-        },
-        {
-            "from": "N18",
-            "to": "N11",
-            "cost": 1.4422
-        },
-        {
-            "from": "N11",
-            "to": "N19",
-            "cost": 1.1314
-        },
-        {
-            "from": "N19",
-            "to": "N11",
-            "cost": 1.1314
-        },
-        {
-            "from": "N11",
-            "to": "N20",
-            "cost": 0.8944
-        },
-        {
-            "from": "N20",
-            "to": "N11",
-            "cost": 0.8944
-        },
-        {
-            "from": "N11",
-            "to": "N13",
-            "cost": 0.8
-        },
-        {
-            "from": "N13",
-            "to": "N11",
-            "cost": 0.8
-        },
-        {
-            "from": "N12",
-            "to": "N14",
-            "cost": 1.6492
-        },
-        {
-            "from": "N14",
-            "to": "N12",
-            "cost": 1.6492
-        },
-        {
-            "from": "N12",
-            "to": "N15",
-            "cost": 1.2649
-        },
-        {
-            "from": "N15",
-            "to": "N12",
-            "cost": 1.2649
-        },
-        {
-            "from": "N12",
-            "to": "N16",
-            "cost": 0.8944
-        },
-        {
-            "from": "N16",
-            "to": "N12",
-            "cost": 0.8944
-        },
-        {
-            "from": "N12",
-            "to": "N17",
-            "cost": 0.5657
-        },
-        {
-            "from": "N17",
-            "to": "N12",
-            "cost": 0.5657
-        },
-        {
-            "from": "N12",
-            "to": "N18",
-            "cost": 1.7889
-        },
-        {
-            "from": "N18",
-            "to": "N12",
-            "cost": 1.7889
-        },
-        {
-            "from": "N12",
-            "to": "N19",
-            "cost": 1.4422
-        },
-        {
-            "from": "N19",
-            "to": "N12",
-            "cost": 1.4422
-        },
-        {
-            "from": "N12",
-            "to": "N13",
-            "cost": 0.4
-        },
-        {
-            "from": "N13",
-            "to": "N12",
-            "cost": 0.4
-        },
-        {
-            "from": "N14",
-            "to": "N15",
-            "cost": 0.4
-        },
-        {
-            "from": "N15",
-            "to": "N14",
-            "cost": 0.4
-        },
-        {
-            "from": "N14",
-            "to": "N16",
-            "cost": 0.8
-        },
-        {
-            "from": "N16",
-            "to": "N14",
-            "cost": 0.8
-        },
-        {
-            "from": "N14",
-            "to": "N17",
-            "cost": 1.2
-        },
-        {
-            "from": "N17",
-            "to": "N14",
-            "cost": 1.2
-        },
-        {
-            "from": "N14",
-            "to": "N18",
-            "cost": 0.4
-        },
-        {
-            "from": "N18",
-            "to": "N14",
-            "cost": 0.4
-        },
-        {
-            "from": "N14",
-            "to": "N19",
-            "cost": 0.5657
-        },
-        {
-            "from": "N19",
-            "to": "N14",
-            "cost": 0.5657
-        },
-        {
-            "from": "N14",
-            "to": "N20",
-            "cost": 0.8944
-        },
-        {
-            "from": "N20",
-            "to": "N14",
-            "cost": 0.8944
-        },
-        {
-            "from": "N15",
-            "to": "N16",
-            "cost": 0.4
-        },
-        {
-            "from": "N16",
-            "to": "N15",
-            "cost": 0.4
-        },
-        {
-            "from": "N15",
-            "to": "N17",
-            "cost": 0.8
-        },
-        {
-            "from": "N17",
-            "to": "N15",
-            "cost": 0.8
-        },
-        {
-            "from": "N15",
-            "to": "N18",
-            "cost": 0.5657
-        },
-        {
-            "from": "N18",
-            "to": "N15",
-            "cost": 0.5657
-        },
-        {
-            "from": "N15",
-            "to": "N19",
-            "cost": 0.4
-        },
-        {
-            "from": "N19",
-            "to": "N15",
-            "cost": 0.4
-        },
-        {
-            "from": "N15",
-            "to": "N20",
-            "cost": 0.5657
-        },
-        {
-            "from": "N20",
-            "to": "N15",
-            "cost": 0.5657
-        },
-        {
-            "from": "N16",
-            "to": "N17",
-            "cost": 0.4
-        },
-        {
-            "from": "N17",
-            "to": "N16",
-            "cost": 0.4
-        },
-        {
-            "from": "N16",
-            "to": "N18",
-            "cost": 0.8944
-        },
-        {
-            "from": "N18",
-            "to": "N16",
-            "cost": 0.8944
-        },
-        {
-            "from": "N16",
-            "to": "N19",
-            "cost": 0.5657
-        },
-        {
-            "from": "N19",
-            "to": "N16",
-            "cost": 0.5657
-        },
-        {
-            "from": "N16",
-            "to": "N20",
-            "cost": 0.4
-        },
-        {
-            "from": "N20",
-            "to": "N16",
-            "cost": 0.4
-        },
-        {
-            "from": "N17",
-            "to": "N18",
-            "cost": 1.2649
-        },
-        {
-            "from": "N18",
-            "to": "N17",
-            "cost": 1.2649
-        },
-        {
-            "from": "N17",
-            "to": "N19",
-            "cost": 0.8944
-        },
-        {
-            "from": "N19",
-            "to": "N17",
-            "cost": 0.8944
-        },
-        {
-            "from": "N18",
-            "to": "N19",
-            "cost": 0.4
-        },
-        {
-            "from": "N19",
-            "to": "N18",
-            "cost": 0.4
-        },
-        {
-            "from": "N18",
-            "to": "N20",
-            "cost": 0.8
-        },
-        {
-            "from": "N20",
-            "to": "N18",
-            "cost": 0.8
-        },
-        {
-            "from": "N19",
-            "to": "N20",
-            "cost": 0.4
-        },
-        {
-            "from": "N20",
-            "to": "N19",
-            "cost": 0.4
-        },
-        {
-            "from": "N13",
-            "to": "N14",
-            "cost": 2.0396
-        },
-        {
-            "from": "N14",
-            "to": "N13",
-            "cost": 2.0396
-        },
-        {
-            "from": "N13",
-            "to": "N15",
-            "cost": 1.6492
-        },
-        {
-            "from": "N15",
-            "to": "N13",
-            "cost": 1.6492
-        },
-        {
-            "from": "N13",
-            "to": "N16",
-            "cost": 1.2649
-        },
-        {
-            "from": "N16",
-            "to": "N13",
-            "cost": 1.2649
-        },
-        {
-            "from": "N13",
-            "to": "N17",
-            "cost": 0.8944
-        },
-        {
-            "from": "N17",
-            "to": "N13",
-            "cost": 0.8944
-        },
-        {
-            "from": "N13",
-            "to": "N18",
-            "cost": 2.1541
-        },
-        {
-            "from": "N18",
-            "to": "N13",
-            "cost": 2.1541
-        },
-        {
-            "from": "N13",
-            "to": "N19",
-            "cost": 1.7889
-        },
-        {
-            "from": "N19",
-            "to": "N13",
-            "cost": 1.7889
+            "base_cost": 0.4301,
+            "congestion_multiplier": 1.4963,
+            "cost": 0.6436
         }
     ]
 }

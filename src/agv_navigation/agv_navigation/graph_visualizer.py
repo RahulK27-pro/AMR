@@ -3,6 +3,7 @@ from rclpy.node import Node
 from visualization_msgs.msg import Marker, MarkerArray
 from geometry_msgs.msg import Point
 from nav_msgs.msg import Path
+from std_msgs.msg import ColorRGBA
 import json
 import os
 import math
@@ -44,15 +45,20 @@ class GraphVisualizer(Node):
         # Deduplicate undirected edges to halve line vertex count
         seen_edges = set()
         self.unique_edge_pairs = []
+        self.edge_multipliers = {}
 
         for edge in raw_data.get("edges", []):
             from_node = edge["from"]
             to_node = edge["to"]
             if from_node in self.map_data and to_node in self.map_data:
                 pair = tuple(sorted([from_node, to_node]))
+                mult = float(edge.get("congestion_multiplier", 1.0))
                 if pair not in seen_edges:
                     seen_edges.add(pair)
                     self.unique_edge_pairs.append((from_node, to_node))
+                    self.edge_multipliers[pair] = mult
+                else:
+                    self.edge_multipliers[pair] = max(self.edge_multipliers[pair], mult)
 
         # Pre-build static marker messages (high-efficiency SPHERE_LIST and LINE_LIST)
         self._build_static_graph_markers()
@@ -112,8 +118,23 @@ class GraphVisualizer(Node):
             p2.y = float(self.map_data[v]["y"])
             p2.z = 0.02
 
+            pair = tuple(sorted([u, v]))
+            mult = self.edge_multipliers.get(pair, 1.0)
+            c = ColorRGBA()
+            if mult <= 1.15:
+                # Cyan for clear edges
+                c.r, c.g, c.b, c.a = 0.0, 0.75, 0.95, 0.50
+            elif mult <= 1.65:
+                # Amber for medium congestion
+                c.r, c.g, c.b, c.a = 1.0, 0.72, 0.0, 0.75
+            else:
+                # Orange-red for high congestion
+                c.r, c.g, c.b, c.a = 1.0, 0.25, 0.05, 0.85
+
             self.edges_marker.points.append(p1)
             self.edges_marker.points.append(p2)
+            self.edges_marker.colors.append(c)
+            self.edges_marker.colors.append(c)
 
     def path_callback(self, msg):
         """Update and publish the active dense path to display in RViz."""

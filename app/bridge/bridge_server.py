@@ -3351,6 +3351,9 @@ class ExtractGraphRequest(BaseModel):
     step_corridor: float = 0.40
     step_medium: float = 0.50
     step_open: float = 0.80
+    use_ml_segmentation: bool = True
+    use_congestion_costs: bool = True
+    congestion_weight: float = 1.0
 
 class PlanRouteRequest(BaseModel):
     start_node: str
@@ -3825,11 +3828,15 @@ async def post_extract_graph(req: ExtractGraphRequest = ExtractGraphRequest()):
             step_medium=req.step_medium,
             step_open=req.step_open,
             sync_default=False,
+            use_ml_segmentation=req.use_ml_segmentation,
+            use_congestion_costs=req.use_congestion_costs,
+            congestion_weight=req.congestion_weight,
         )
 
         # Update mode-appropriate directories so downstream ROS nodes see the extracted graph without cross-polluting sim/hw
         json_p = Path(report['json_path'])
         vis_p = Path(report['vis_path']) if report.get('vis_path') else None
+        places_p = json_p.parent / f"{report['map_name']}_places.json"
         for sync_dir in _mode_sync_dirs():
             if sync_dir.exists() and json_p.exists():
                 dest_named = _target_in_map_dir(sync_dir, json_p.name)
@@ -3846,6 +3853,14 @@ async def post_extract_graph(req: ExtractGraphRequest = ExtractGraphRequest()):
                         shutil.copy2(json_p, dest_wh)
                     except Exception as e:
                         print(f"[bridge] Note: Could not copy warehouse_graph.json to {sync_dir}: {e}")
+                if places_p.exists():
+                    dest_places = _target_in_map_dir(sync_dir, places_p.name)
+                    dest_places.parent.mkdir(parents=True, exist_ok=True)
+                    if places_p.resolve() != dest_places.resolve():
+                        try:
+                            shutil.copy2(places_p, dest_places)
+                        except Exception as e:
+                            print(f"[bridge] Note: Could not copy {places_p.name} to {sync_dir}: {e}")
 
         if AMR_MODE == 'hardware' and 'pi_remote_mgr' in globals():
             sync_files = [p for p in (json_p, vis_p) if p and p.exists()]
@@ -4455,6 +4470,29 @@ async def delete_named_place(place_id: str, map_name: Optional[str] = None):
 # Phase 6: Navigation Using Place Names REST Endpoints
 # ---------------------------------------------------------------------------
 
+def _resolve_place_node_id(req_node_id: str, x: float, y: float, map_name: Optional[str] = None) -> str:
+    """Verify node_id against the active graph; re-snap to closest node if stale after re-extraction."""
+    if node is None:
+        return req_node_id
+    try:
+        g = node.get_graph_data(map_name)
+        g_nodes = g.get('nodes', []) if isinstance(g, dict) else []
+        if not g_nodes:
+            return req_node_id
+        by_id = {str(n['id']): n for n in g_nodes if 'id' in n}
+        if req_node_id in by_id:
+            cur = by_id[req_node_id]
+            if math.hypot(float(cur['x']) - float(x), float(cur['y']) - float(y)) <= 1.25:
+                return req_node_id
+        best = min(
+            g_nodes,
+            key=lambda n: (float(n['x']) - float(x)) ** 2 + (float(n['y']) - float(y)) ** 2,
+        )
+        return str(best['id'])
+    except Exception:
+        return req_node_id
+
+
 @app.post('/api/mapping/navigation/dispatch_place')
 async def post_dispatch_place(req: DispatchPlaceRequest):
     """Phase 6: Dispatch AMR to a named place using its topological node and world coordinates."""
@@ -4471,16 +4509,18 @@ async def post_dispatch_place(req: DispatchPlaceRequest):
         except Exception as e:
             logger.warning(f"Could not switch active map to {req.map_name}: {e}")
 
+    resolved_node_id = _resolve_place_node_id(req.node_id, req.x, req.y, req.map_name) if req.node_id else ''
+
     # Publish to /goal_sequence (route_runner handles single-stop and multi-stop sequences cleanly)
-    if req.node_id:
-        node.publish_goal_sequence([req.node_id])
+    if resolved_node_id:
+        node.publish_goal_sequence([resolved_node_id])
     else:
         node.publish_goal(req.x, req.y, req.yaw or 0.0)
 
     # 3. Track active place navigation
     node.active_place_nav = {
         'target_place': req.place_name,
-        'target_node': req.node_id,
+        'target_node': resolved_node_id,
         'target_x': float(req.x),
         'target_y': float(req.y),
         'status': 'NAVIGATING',
@@ -4489,11 +4529,11 @@ async def post_dispatch_place(req: DispatchPlaceRequest):
         'total_stops': 1,
         'current_stop': 1,
     }
-    logger.info(f"Dispatched AMR to place '{req.place_name}' (node {req.node_id}) at ({req.x:.2f}, {req.y:.2f})")
+    logger.info(f"Dispatched AMR to place '{req.place_name}' (node {resolved_node_id}) at ({req.x:.2f}, {req.y:.2f})")
     return {
         'ok': True,
         'target_place': req.place_name,
-        'node_id': req.node_id,
+        'node_id': resolved_node_id,
         'x': req.x,
         'y': req.y,
         'status': 'NAVIGATING'
@@ -4519,14 +4559,18 @@ async def post_dispatch_sequence(req: DispatchSequenceRequest):
         except Exception as e:
             logger.warning(f"Could not switch active map to {req.map_name}: {e}")
 
-    node_ids = [p.node_id for p in req.places]
+    node_ids = [
+        _resolve_place_node_id(p.node_id, p.x, p.y, p.map_name or req.map_name)
+        for p in req.places
+    ]
     node.publish_goal_sequence(node_ids)
 
     first = req.places[0]
+    first_node_id = node_ids[0]
 
     node.active_place_nav = {
         'target_place': first.place_name,
-        'target_node': first.node_id,
+        'target_node': first_node_id,
         'target_x': float(first.x),
         'target_y': float(first.y),
         'sequence': [p.dict() for p in req.places],

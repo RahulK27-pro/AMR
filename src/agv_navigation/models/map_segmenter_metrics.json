@@ -1,0 +1,248 @@
+{
+  "dataset": "/home/rahul/AMR/AMR-main/ml_datasets/map_segmentation_dataset.npz",
+  "model_path": "/home/rahul/AMR/AMR-main/src/agv_navigation/models/map_segmenter.npz",
+  "classes": [
+    "NON_TRAVERSABLE",
+    "CORRIDOR",
+    "DOORWAY",
+    "OPEN_ROOM"
+  ],
+  "benchmarks": {
+    "SimpleFlatCNN": {
+      "pixel_accuracy": 0.8434,
+      "macro_f1": 0.5211,
+      "miou": 0.447,
+      "per_class": {
+        "NON_TRAVERSABLE": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "iou": 1.0,
+          "support_px": 3157647
+        },
+        "CORRIDOR": {
+          "precision": 0.3188,
+          "recall": 0.1006,
+          "f1": 0.1529,
+          "iou": 0.0828,
+          "support_px": 648071
+        },
+        "DOORWAY": {
+          "precision": 0.3081,
+          "recall": 0.1214,
+          "f1": 0.1741,
+          "iou": 0.0954,
+          "support_px": 113961
+        },
+        "OPEN_ROOM": {
+          "precision": 0.6588,
+          "recall": 0.8911,
+          "f1": 0.7576,
+          "iou": 0.6098,
+          "support_px": 1454273
+        }
+      },
+      "num_params": 2868,
+      "train_seconds": 348.13
+    },
+    "TinyUNet": {
+      "pixel_accuracy": 0.933,
+      "macro_f1": 0.8822,
+      "miou": 0.8027,
+      "per_class": {
+        "NON_TRAVERSABLE": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "iou": 1.0,
+          "support_px": 3157647
+        },
+        "CORRIDOR": {
+          "precision": 0.7386,
+          "recall": 0.7198,
+          "f1": 0.7291,
+          "iou": 0.5737,
+          "support_px": 648071
+        },
+        "DOORWAY": {
+          "precision": 0.8973,
+          "recall": 0.9463,
+          "f1": 0.9211,
+          "iou": 0.8538,
+          "support_px": 113961
+        },
+        "OPEN_ROOM": {
+          "precision": 0.8753,
+          "recall": 0.8815,
+          "f1": 0.8784,
+          "iou": 0.7832,
+          "support_px": 1454273
+        }
+      },
+      "num_params": 45796,
+      "train_seconds": 1353.08
+    }
+  },
+  "validation_breakdown_numpy": {
+    "synthetic_val": {
+      "pixel_accuracy": 0.9361,
+      "macro_f1": 0.886,
+      "miou": 0.8082,
+      "per_class": {
+        "NON_TRAVERSABLE": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "iou": 1.0,
+          "support_px": 3114885
+        },
+        "CORRIDOR": {
+          "precision": 0.7408,
+          "recall": 0.7343,
+          "f1": 0.7375,
+          "iou": 0.5842,
+          "support_px": 616625
+        },
+        "DOORWAY": {
+          "precision": 0.8986,
+          "recall": 0.9525,
+          "f1": 0.9248,
+          "iou": 0.8601,
+          "support_px": 112869
+        },
+        "OPEN_ROOM": {
+          "precision": 0.8822,
+          "recall": 0.8814,
+          "f1": 0.8818,
+          "iou": 0.7886,
+          "support_px": 1398501
+        }
+      }
+    },
+    "real_calibration_val": {
+      "pixel_accuracy": 0.8095,
+      "macro_f1": 0.6847,
+      "miou": 0.5711,
+      "per_class": {
+        "NON_TRAVERSABLE": {
+          "precision": 0.9995,
+          "recall": 0.9999,
+          "f1": 0.9997,
+          "iou": 0.9994,
+          "support_px": 42762
+        },
+        "CORRIDOR": {
+          "precision": 0.6723,
+          "recall": 0.4357,
+          "f1": 0.5288,
+          "iou": 0.3594,
+          "support_px": 31446
+        },
+        "DOORWAY": {
+          "precision": 0.6047,
+          "recall": 0.3095,
+          "f1": 0.4094,
+          "iou": 0.2574,
+          "support_px": 1092
+        },
+        "OPEN_ROOM": {
+          "precision": 0.7321,
+          "recall": 0.8842,
+          "f1": 0.801,
+          "iou": 0.668,
+          "support_px": 55772
+        }
+      }
+    }
+  },
+  "held_out_real_maps": {
+    "hospital_map.pgm": {
+      "pixel_accuracy": 0.6526,
+      "macro_f1": 0.5342,
+      "miou": 0.4285,
+      "per_class": {
+        "NON_TRAVERSABLE": {
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "iou": 1.0,
+          "support_px": 34018
+        },
+        "CORRIDOR": {
+          "precision": 0.7141,
+          "recall": 0.2622,
+          "f1": 0.3836,
+          "iou": 0.2373,
+          "support_px": 33655
+        },
+        "DOORWAY": {
+          "precision": 0.3277,
+          "recall": 0.2158,
+          "f1": 0.2602,
+          "iou": 0.1496,
+          "support_px": 3225
+        },
+        "OPEN_ROOM": {
+          "precision": 0.3547,
+          "recall": 0.8086,
+          "f1": 0.4931,
+          "iou": 0.3272,
+          "support_px": 17502
+        }
+      },
+      "shape": [
+        260,
+        340
+      ],
+      "infer_ms": 302.68,
+      "torch_numpy_max_abs_diff": 2.503e-06
+    },
+    "hardware_map.pgm": {
+      "pixel_accuracy": 0.8861,
+      "macro_f1": 0.7688,
+      "miou": 0.6633,
+      "per_class": {
+        "NON_TRAVERSABLE": {
+          "precision": 0.9995,
+          "recall": 1.0,
+          "f1": 0.9998,
+          "iou": 0.9995,
+          "support_px": 4273
+        },
+        "CORRIDOR": {
+          "precision": 0.7443,
+          "recall": 0.7833,
+          "f1": 0.7633,
+          "iou": 0.6172,
+          "support_px": 1509
+        },
+        "DOORWAY": {
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "iou": 0.0,
+          "support_px": 0
+        },
+        "OPEN_ROOM": {
+          "precision": 0.6149,
+          "recall": 0.4867,
+          "f1": 0.5434,
+          "iou": 0.373,
+          "support_px": 830
+        }
+      },
+      "shape": [
+        76,
+        87
+      ],
+      "infer_ms": 40.76,
+      "torch_numpy_max_abs_diff": 1.311e-06
+    }
+  },
+  "runtime_parity": {
+    "max_abs_diff_val_patches": 2.593e-06,
+    "max_abs_diff_held_out": 2.503e-06,
+    "parity_passed_lt_1e_4": true,
+    "mean_patch_128x128_ms": 57.63
+  }
+}

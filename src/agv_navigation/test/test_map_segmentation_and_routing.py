@@ -1,0 +1,399 @@
+"""End-to-end tests for ML Map Segmentation, Edge Congestion Costing,
+Graph Extraction, and RouteRunner Congestion-Aware Dijkstra Routing.
+"""
+
+from collections import deque
+import json
+import math
+import os
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+from PIL import Image
+import pytest
+from scipy.spatial import KDTree
+
+PKG_SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+WS_ROOT = os.path.abspath(os.path.join(PKG_SRC, "..", ".."))
+MAPS_PKG_DIR = os.path.join(WS_ROOT, "src", "agv_description", "maps")
+for _p in (PKG_SRC, MAPS_PKG_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import rclpy
+from rclpy.parameter import Parameter
+from std_msgs.msg import String
+
+from agv_navigation.ml_perception.map_segmenter_runtime import (
+    CLASS_CORRIDOR,
+    CLASS_DOORWAY,
+    CLASS_NAMES,
+    CLASS_NON_TRAVERSABLE,
+    CLASS_OPEN_ROOM,
+    MapSegmenterRuntime,
+)
+from agv_navigation.ml_perception.edge_cost_runtime import (
+    EDGE_FEATURE_NAMES,
+    MAX_MULTIPLIER,
+    MIN_MULTIPLIER,
+    EdgeCostRuntime,
+)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _ros_context():
+    inited_here = False
+    if not rclpy.ok():
+        rclpy.init()
+        inited_here = True
+    yield
+    if inited_here and rclpy.ok():
+        rclpy.shutdown()
+
+
+def _synthetic_facility_grid() -> np.ndarray:
+    """Create a synthetic occupancy grid with walls, open room, doorway, and corridor."""
+    img = np.full((96, 112), 205, dtype=np.uint8)
+    img[6:90, 6:106] = 0
+    # Open room on the left (3.9m x 2.5m at 0.05m/px)
+    img[10:86, 10:60] = 254
+    # Corridor on the right (1.2m wide)
+    img[36:60, 63:102] = 254
+    # Narrow doorway pinch-point (0.80m wide) connecting room and corridor
+    img[40:56, 60:63] = 254
+    return img
+
+
+# ── Test 1: Pure-NumPy MapSegmenterRuntime ───────────────────────────────────
+
+
+def test_map_segmenter_pure_numpy_synthetic_and_real_maps(monkeypatch):
+    """Verify MapSegmenterRuntime predicts all 4 classes on synthetic and real maps without torch."""
+    monkeypatch.setitem(sys.modules, "torch", None)
+
+    model_path = os.path.join(PKG_SRC, "models", "map_segmenter.npz")
+    assert os.path.exists(model_path), f"Missing trained segmenter weights: {model_path}"
+
+    rt = MapSegmenterRuntime(model_path)
+    assert rt.loaded is True
+    assert rt.model_type == "tiny_unet"
+    assert tuple(rt.class_names) == (
+        "NON_TRAVERSABLE",
+        "CORRIDOR",
+        "DOORWAY",
+        "OPEN_ROOM",
+    )
+    assert tuple(CLASS_NAMES) == tuple(rt.class_names)
+
+    # Synthetic doorway / corridor / open room grid
+    synth = _synthetic_facility_grid()
+    mask, probs = rt.predict(synth, resolution=0.05)
+    assert mask.shape == synth.shape and mask.dtype == np.uint8
+    assert probs.shape == (4, *synth.shape) and probs.dtype == np.float32
+    assert np.all(np.isfinite(probs))
+    assert np.allclose(probs.sum(axis=0), 1.0, atol=1e-4)
+    assert mask[0, 0] == CLASS_NON_TRAVERSABLE
+    assert mask[48, 35] == CLASS_OPEN_ROOM
+    assert np.any(mask == CLASS_CORRIDOR)
+    assert np.any(mask == CLASS_DOORWAY)
+
+    # Real maps: hospital_map.pgm and hardware_map.pgm
+    real_maps = [
+        (os.path.join(MAPS_PKG_DIR, "pgm", "hospital_map.pgm"), True),
+        (os.path.join(WS_ROOT, "maps", "pgm", "hardware_map.pgm"), False),
+    ]
+    for pgm_path, require_doorway in real_maps:
+        assert os.path.exists(pgm_path), f"Missing real map image: {pgm_path}"
+        arr = np.array(Image.open(pgm_path).convert("L"))
+        rmask, rprobs = rt.predict(arr, resolution=0.05)
+        assert rmask.shape == arr.shape and rmask.dtype == np.uint8
+        assert rprobs.shape == (4, *arr.shape)
+        assert np.all(np.isfinite(rprobs))
+        assert np.allclose(rprobs.sum(axis=0), 1.0, atol=1e-4)
+        assert np.all((rmask >= 0) & (rmask <= 3))
+        assert np.any(rmask == CLASS_NON_TRAVERSABLE)
+        assert np.any(rmask == CLASS_CORRIDOR)
+        assert np.any(rmask == CLASS_OPEN_ROOM)
+        if require_doorway:
+            assert np.any(rmask == CLASS_DOORWAY)
+
+
+# ── Test 2: Pure-NumPy EdgeCostRuntime ───────────────────────────────────────
+
+
+def test_edge_cost_runtime_model_priors_and_fallback():
+    """Verify EdgeCostRuntime loads model/priors, scores congested edges higher, and falls back cleanly."""
+    model_path = os.path.join(PKG_SRC, "models", "edge_cost_model.npz")
+    priors_path = os.path.join(PKG_SRC, "models", "congestion_priors.json")
+    assert os.path.exists(model_path) and os.path.exists(priors_path)
+
+    rt = EdgeCostRuntime(model_path, priors_path)
+    assert rt.loaded is True
+    assert rt.model_type in ("gbdt_ensemble", "tree_ensemble", "mlp", "ridge")
+    assert len(rt.priors) >= 1
+    assert "warehouse_map" in rt.priors or "prakash_room" in rt.priors
+
+    # Feature order:
+    # [edge_length_m, min_clearance_m, mean_clearance_m, frac_doorway, frac_corridor,
+    #  frac_open_room, endpoint_degree_max, hist_visit_weight, hist_slowdown_ratio,
+    #  hist_yield_rate, hist_person_density, hist_drift_rate]
+    assert len(EDGE_FEATURE_NAMES) == 12
+    open_clear = np.array(
+        [0.85, 1.35, 1.45, 0.0, 0.05, 0.95, 6.0, 0.25, 1.02, 0.0, 0.0, 0.0],
+        dtype=np.float32,
+    )
+    narrow_door_unvisited = np.array(
+        [0.45, 0.22, 0.30, 0.85, 0.15, 0.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        dtype=np.float32,
+    )
+    congested_edge = np.array(
+        [0.45, 0.24, 0.32, 0.65, 0.35, 0.0, 4.0, 0.90, 1.85, 1.20, 0.95, 0.60],
+        dtype=np.float32,
+    )
+    preds = rt.predict_edge_multipliers(np.vstack([open_clear, narrow_door_unvisited, congested_edge]))
+    assert preds.shape == (3,)
+    assert np.all((preds >= MIN_MULTIPLIER) & (preds <= MAX_MULTIPLIER))
+    assert preds[1] > preds[0]
+    assert preds[2] > preds[1]
+
+    # Spatial priors lookup on a populated map & neutral fallback on an unpopulated map
+    prior_map = next(iter(rt.priors.keys()))
+    xy0 = rt.priors[prior_map]["xy"][0]
+    hist = rt.lookup_spatial_history(prior_map, float(xy0[0]), float(xy0[1]), float(xy0[0]) + 0.4, float(xy0[1]))
+    assert len(hist) == 5
+    assert all(math.isfinite(float(v)) for v in hist)
+    assert hist[0] > 0.0  # hist_visit_weight > 0 near observed cell
+
+    neutral_hist = rt.lookup_spatial_history("unknown_map_name", 0.0, 0.0, 1.0, 0.0)
+    assert neutral_hist == pytest.approx((0.0, 1.0, 0.0, 0.0, 0.0))
+
+    # Graceful heuristic fallback when files are absent
+    fb = EdgeCostRuntime(model_path="/nonexistent/edge_cost_model.npz", priors_path="/nonexistent/priors.json")
+    assert fb.loaded is False
+    assert fb.model_type == "heuristic"
+    assert fb.priors == {}
+    fb_preds = fb.predict_edge_multipliers(np.vstack([open_clear, congested_edge]))
+    assert fb_preds.shape == (2,)
+    assert np.all((fb_preds >= MIN_MULTIPLIER) & (fb_preds <= MAX_MULTIPLIER))
+    assert fb_preds[1] > fb_preds[0]
+
+
+# ── Test 3: End-to-End Graph Extraction with ML Segmentation & Congestion ────
+
+
+def test_graph_extractor_ml_segmentation_and_place_reachability(tmp_path):
+    """Verify extract_graph builds 1-component congestion-annotated graphs reaching all hospital places."""
+    import graph_extractor
+
+    hospital_yaml = os.path.join(MAPS_PKG_DIR, "yaml", "hospital_map.yaml")
+    prakash_yaml = os.path.join(WS_ROOT, "maps", "yaml", "prakash_room.yaml")
+    places_path = os.path.join(MAPS_PKG_DIR, "json", "hospital_map_places.json")
+    assert os.path.exists(hospital_yaml)
+    assert os.path.exists(prakash_yaml)
+    assert os.path.exists(places_path)
+
+    for map_label, yaml_path in [("hospital_map", hospital_yaml), ("prakash_room", prakash_yaml)]:
+        out_json = str(tmp_path / f"{map_label}_graph.json")
+        out_vis = str(tmp_path / f"{map_label}_vis.png")
+        res = graph_extractor.extract_graph(
+            yaml_path,
+            output_json=out_json,
+            output_vis=out_vis,
+            sync_default=False,
+            use_ml_segmentation=True,
+            use_congestion_costs=True,
+        )
+        assert res["ok"] is True
+        assert os.path.exists(out_json)
+        assert os.path.exists(out_vis)
+        assert res["metrics"]["connected_components"] == 1
+        assert res["metrics"]["ml_segmentation_used"] is True
+        assert res["metrics"]["congestion_model_used"] is True
+
+        nodes = res["nodes"]
+        edges = res["edges"]
+        assert len(nodes) > 10
+        assert len(edges) > 10
+
+        # Verify exported graph forms 1 single connected component
+        adj = {n["id"]: [] for n in nodes}
+        for e in edges:
+            adj[e["from"]].append(e["to"])
+        start_id = nodes[0]["id"]
+        visited = {start_id}
+        q = deque([start_id])
+        while q:
+            cur = q.popleft()
+            for nxt in adj[cur]:
+                if nxt not in visited:
+                    visited.add(nxt)
+                    q.append(nxt)
+        assert len(visited) == len(nodes), f"{map_label} exported graph is not 1 connected component"
+
+        zones = {n.get("zone_type") for n in nodes}
+        assert zones.issubset({"corridor", "doorway", "open_room"})
+        assert "corridor" in zones
+        if map_label == "hospital_map":
+            assert "doorway" in zones
+
+        mults = [float(e["congestion_multiplier"]) for e in edges]
+        assert all(m >= 1.0 for m in mults)
+        assert all("base_cost" in e and "cost" in e for e in edges)
+
+        if map_label == "hospital_map":
+            with open(places_path, "r", encoding="utf-8") as f:
+                places = json.load(f)
+            assert len(places) > 0
+
+            for place in places:
+                px, py = float(place["x"]), float(place["y"])
+                nearest = min(nodes, key=lambda n: (n["x"] - px) ** 2 + (n["y"] - py) ** 2)
+                snap_dist = math.hypot(nearest["x"] - px, nearest["y"] - py)
+                assert snap_dist <= 0.75, f"Place {place['id']} too far from graph ({snap_dist:.2f}m)"
+                assert nearest["id"] in visited
+
+
+# ── Test 4: RouteRunner Congestion-Aware Dijkstra Ablation & Online Decay ────
+
+
+def _install_diamond_graph(node, corridor_mult: float = 2.5, bypass_base: float = 3.0):
+    """Install a diamond graph A -> B -> D (4.0m) vs A -> C -> D (2 * bypass_base)."""
+    node.map_data = {
+        "A": {
+            "x": 0.0,
+            "y": 0.0,
+            "clearance": 0.60,
+            "edges": [
+                {"to_node": "B", "base_cost": 2.0, "distance_m": 2.0, "congestion_multiplier": corridor_mult},
+                {"to_node": "C", "base_cost": bypass_base, "distance_m": bypass_base, "congestion_multiplier": 1.0},
+            ],
+        },
+        "B": {
+            "x": 2.0,
+            "y": 0.0,
+            "clearance": 0.25,
+            "edges": [
+                {"to_node": "A", "base_cost": 2.0, "distance_m": 2.0, "congestion_multiplier": corridor_mult},
+                {"to_node": "D", "base_cost": 2.0, "distance_m": 2.0, "congestion_multiplier": corridor_mult},
+            ],
+        },
+        "C": {
+            "x": 2.0,
+            "y": 2.24,
+            "clearance": 1.20,
+            "edges": [
+                {"to_node": "A", "base_cost": bypass_base, "distance_m": bypass_base, "congestion_multiplier": 1.0},
+                {"to_node": "D", "base_cost": bypass_base, "distance_m": bypass_base, "congestion_multiplier": 1.0},
+            ],
+        },
+        "D": {
+            "x": 4.0,
+            "y": 0.0,
+            "clearance": 0.60,
+            "edges": [
+                {"to_node": "B", "base_cost": 2.0, "distance_m": 2.0, "congestion_multiplier": corridor_mult},
+                {"to_node": "C", "base_cost": bypass_base, "distance_m": bypass_base, "congestion_multiplier": 1.0},
+            ],
+        },
+    }
+    node.node_ids = list(node.map_data.keys())
+    node.node_coords = np.array([[node.map_data[nid]["x"], node.map_data[nid]["y"]] for nid in node.node_ids])
+    node.node_kdtree = KDTree(node.node_coords)
+    node._online_edge_penalties.clear()
+    node.blocked_edges.clear()
+
+
+def test_route_runner_congestion_dijkstra_ablation_online_decay_and_reload(monkeypatch, tmp_path):
+    """Verify RouteRunner static ablation, online yield penalty + tau decay, and model hot-reload."""
+    from agv_navigation import route_runner as rr_mod
+
+    monkeypatch.setenv("AMR_WS", WS_ROOT)
+    node = rr_mod.RouteRunner()
+    try:
+        node.cmd_pub = SimpleNamespace(publish=lambda m: None)
+        node.path_pub = SimpleNamespace(publish=lambda m: None)
+        node.agv_state_pub = SimpleNamespace(publish=lambda m: None)
+        node.mission_pub = SimpleNamespace(publish=lambda m: None)
+
+        now_holder = [100.0]
+        monkeypatch.setattr(node, "_now_sec", lambda: now_holder[0])
+
+        # 1. Static congestion ablation on diamond graph
+        _install_diamond_graph(node, corridor_mult=2.5, bypass_base=3.0)
+        node.congestion_weight = 1.0
+
+        node.enable_congestion_aware_routing = False
+        assert node.calculate_dijkstra("A", "D") == ["A", "B", "D"]
+        assert node.calculate_dijkstra_avoiding("A", "D", set(), set()) == ["A", "B", "D"]
+        assert node._get_edge_cost("A", "B") == pytest.approx(2.0)
+
+        node.enable_congestion_aware_routing = True
+        assert node.calculate_dijkstra("A", "D") == ["A", "C", "D"]
+        assert node.calculate_dijkstra_avoiding("A", "D", set(), set()) == ["A", "C", "D"]
+        assert node._get_edge_cost("A", "B") == pytest.approx(2.0 * 2.5)
+
+        # 2. Online yield congestion penalty switches route and decays with tau
+        _install_diamond_graph(node, corridor_mult=1.0, bypass_base=2.5)  # 4.0m vs 5.0m
+        node.online_yield_penalty = 0.75
+        node.online_penalty_tau_sec = 20.0
+        node.enable_congestion_aware_routing = True
+        assert node.calculate_dijkstra("A", "D") == ["A", "B", "D"]
+
+        node.current_x = 1.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.node_path = ["A", "B", "D"]
+        pen_key = node._record_online_edge_congestion()
+        assert pen_key == ("A", "B")
+        assert ("A", "B") in node._online_edge_penalties
+        # Now A->B costs 2.0 * (1 + 0.75) = 3.5m -> total A-B-D = 5.5m > A-C-D (5.0m)
+        assert node.calculate_dijkstra("A", "D") == ["A", "C", "D"]
+
+        # Goal callback must NOT clear online congestion memory across consecutive mission goals
+        node.odom_ready = True
+        monkeypatch.setattr(node, "update_robot_pose", lambda: True)
+        goal_msg = SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(x=4.0, y=0.0)))
+        node.goal_callback(goal_msg)
+        assert ("A", "B") in node._online_edge_penalties
+        assert node.node_path == ["A", "C", "D"]
+
+        # Advance time far past tau -> penalty decays below 1e-3, gets pruned, route reverts to A-B-D
+        now_holder[0] = 300.0  # +200s = 10 * tau -> exp(-10) < 1e-4
+        assert node.calculate_dijkstra("A", "D") == ["A", "B", "D"]
+        assert ("A", "B") not in node._online_edge_penalties
+
+        # Empty goal_sequence '[]' cancels mission and clears online penalties
+        node.node_path = ["A", "B", "D"]
+        node._record_online_edge_congestion()
+        assert ("A", "B") in node._online_edge_penalties
+        node.sequence_callback(String(data="[]"))
+        assert node._online_edge_penalties == {}
+
+        # Legacy graph scoring: missing congestion_multiplier gets populated by EdgeCostRuntime
+        for edge in node.map_data["A"]["edges"]:
+            edge["congestion_multiplier"] = None
+        node._score_edge_multipliers(only_missing=True)
+        for edge in node.map_data["A"]["edges"]:
+            assert edge["congestion_multiplier"] is not None
+            assert edge["congestion_multiplier"] >= 1.0
+
+        # 3. Hot-reload of edge_cost_model.npz & congestion_priors.json via _reload_ml_models_cb
+        # Create a small Ridge model in tmp_path that outputs a distinct high multiplier (~2.2)
+        custom_edge_npz = str(tmp_path / "custom_edge_cost_model.npz")
+        np.savez(
+            custom_edge_npz,
+            model_type=np.array("ridge"),
+            mean=np.zeros(len(EDGE_FEATURE_NAMES), dtype=np.float32),
+            std=np.ones(len(EDGE_FEATURE_NAMES), dtype=np.float32),
+            coef=np.zeros(len(EDGE_FEATURE_NAMES), dtype=np.float32),
+            intercept=np.array(2.2, dtype=np.float32),
+        )
+        node.set_parameters([Parameter("edge_cost_model_path", Parameter.Type.STRING, custom_edge_npz)])
+        node._reload_ml_models_cb(String(data="unit_test_edge_reload"))
+        assert node.edge_cost_runtime.loaded is True
+        assert node.edge_cost_runtime.model_type == "ridge"
+        for edge in node.map_data["A"]["edges"]:
+            assert edge["congestion_multiplier"] == pytest.approx(2.2, abs=1e-4)
+    finally:
+        node.destroy_node()

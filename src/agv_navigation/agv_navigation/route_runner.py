@@ -14,11 +14,12 @@ import json
 import os
 import time
 import heapq
+from typing import Optional
 import yaml
 
 import numpy as np
 from scipy.spatial import KDTree
-from scipy.ndimage import binary_dilation
+from scipy.ndimage import binary_dilation, distance_transform_edt
 from PIL import Image
 
 from agv_navigation.map_paths import (
@@ -38,6 +39,7 @@ from agv_navigation.ml_perception import (
     DriftDetectorRuntime,
     PerceptionPipeline,
 )
+from agv_navigation.ml_perception.edge_cost_runtime import EdgeCostRuntime
 
 
 class RouteRunner(Node):
@@ -112,38 +114,50 @@ class RouteRunner(Node):
         if not self.map_path:
             raise FileNotFoundError(f"Could not find valid graph file for '{map_name_param}'")
 
+        self._loaded_map_name = map_name_param or os.path.splitext(os.path.basename(self.map_path))[0].replace('_graph', '')
+
         with open(self.map_path, 'r') as f:
             raw_data = json.load(f)
 
         self.map_data = {}
         for node in raw_data.get("nodes", []):
-            self.map_data[node["id"]] = {
+            node_entry = {
                 "x": node["x"],
                 "y": node["y"],
                 "edges": []
             }
+            if "clearance" in node:
+                node_entry["clearance"] = float(node["clearance"])
+            self.map_data[node["id"]] = node_entry
 
         for edge in raw_data.get("edges", []):
             from_node = edge["from"]
             to_node = edge["to"]
-            cost = edge.get("cost", 1.0)
+            base_cost = float(edge.get("base_cost", edge.get("cost", 1.0)))
+            raw_mult = edge.get("congestion_multiplier", None)
+            cong_mult = float(raw_mult) if raw_mult is not None else None
             if from_node in self.map_data:
                 self.map_data[from_node]["edges"].append({
                     "to_node": to_node,
-                    "distance_m": cost
+                    "base_cost": base_cost,
+                    "distance_m": base_cost,
+                    "congestion_multiplier": cong_mult,
                 })
 
         # Fix Graph Connectivity: Ensure all edges are bidirectional!
         for node_id, data in list(self.map_data.items()):
             for edge in list(data["edges"]):
                 target_id = edge["to_node"]
-                weight = edge["distance_m"]
+                base_cost = edge["base_cost"]
+                cong_mult = edge.get("congestion_multiplier", None)
                 if target_id in self.map_data:
                     target_edges = self.map_data[target_id]["edges"]
                     if not any(e["to_node"] == node_id for e in target_edges):
                         target_edges.append({
                             "to_node": node_id,
-                            "distance_m": weight
+                            "base_cost": base_cost,
+                            "distance_m": base_cost,
+                            "congestion_multiplier": cong_mult,
                         })
 
         # Build KD-Tree for O(log N) fast node snapping
@@ -291,6 +305,12 @@ class RouteRunner(Node):
         self.declare_parameter('enable_ml_perception', True)
         self.declare_parameter('enable_ml_drift', True)
         self.declare_parameter('enable_rl_mppi_tuner', True)
+        self.declare_parameter('enable_congestion_aware_routing', True)
+        self.declare_parameter('congestion_weight', 1.0)
+        self.declare_parameter('edge_cost_model_path', '')
+        self.declare_parameter('congestion_priors_path', '')
+        self.declare_parameter('online_yield_penalty', 0.75)
+        self.declare_parameter('online_penalty_tau_sec', 120.0)
         self.declare_parameter('prediction_horizon_steps', default_horizon)
         self.declare_parameter('classifier_model_path', '')
         self.declare_parameter('predictor_model_path', '')
@@ -301,6 +321,10 @@ class RouteRunner(Node):
         self.enable_ml_perception = bool(self.get_parameter('enable_ml_perception').value)
         self.enable_ml_drift = bool(self.get_parameter('enable_ml_drift').value)
         self.enable_rl_mppi_tuner = bool(self.get_parameter('enable_rl_mppi_tuner').value)
+        self.enable_congestion_aware_routing = bool(self.get_parameter('enable_congestion_aware_routing').value)
+        self.congestion_weight = float(self.get_parameter('congestion_weight').value)
+        self.online_yield_penalty = float(self.get_parameter('online_yield_penalty').value)
+        self.online_penalty_tau_sec = float(self.get_parameter('online_penalty_tau_sec').value)
         self.horizon = max(10, int(self.get_parameter('prediction_horizon_steps').value))
         self.person_social_margin = float(self.get_parameter('person_social_margin').value)
         self.num_samples = 80
@@ -313,6 +337,16 @@ class RouteRunner(Node):
             else None
         )
         tuner_path = self._resolve_ml_model_path('mppi_tuner_model_path', 'mppi_tuner_policy.npz')
+        edge_model_path = (
+            self._resolve_ml_model_path('edge_cost_model_path', 'edge_cost_model.npz')
+            if self.enable_congestion_aware_routing
+            else None
+        )
+        priors_path = (
+            self._resolve_ml_model_path('congestion_priors_path', 'congestion_priors.json')
+            if self.enable_congestion_aware_routing
+            else None
+        )
         self.perception = PerceptionPipeline(
             classifier_path=clf_path,
             predictor_path=pred_path,
@@ -322,6 +356,12 @@ class RouteRunner(Node):
         )
         self.drift_detector = DriftDetectorRuntime(drift_path)
         self.mppi_tuner = MPPITunerRuntime(tuner_path)
+        self.edge_cost_runtime = (
+            EdgeCostRuntime(edge_model_path, priors_path)
+            if self.enable_congestion_aware_routing
+            else None
+        )
+        self._online_edge_penalties = {}  # {(min(u, v), max(u, v)): (penalty_accum, last_ts)}
         if self._static_occ_grid is not None:
             self.perception.update_map(
                 self._static_occ_grid,
@@ -329,6 +369,8 @@ class RouteRunner(Node):
                 self.static_map_origin_x,
                 self.static_map_origin_y,
             )
+        if self.edge_cost_runtime is not None:
+            self._score_edge_multipliers(only_missing=True)
         self.get_logger().info(
             f"[ML_PERCEPTION] Enabled={self.enable_ml_perception} | Horizon={self.horizon * self.dt:.1f}s ({self.horizon} steps) | "
             f"Classifier={'LOADED' if self.perception.classifier.loaded else 'FALLBACK'} | "
@@ -338,6 +380,12 @@ class RouteRunner(Node):
         self.get_logger().info(
             f"[ML_CONTROL] Enabled={self.enable_rl_mppi_tuner} | "
             f"Tuner={'LOADED' if self.mppi_tuner.loaded else 'NOMINAL_FALLBACK'}"
+        )
+        self.get_logger().info(
+            f"[ML_ROUTING] CongestionAware={self.enable_congestion_aware_routing} | "
+            f"Weight={self.congestion_weight:.2f} | "
+            f"EdgeCost={'LOADED:' + self.edge_cost_runtime.model_type if (self.edge_cost_runtime and self.edge_cost_runtime.loaded) else ('HEURISTIC' if self.edge_cost_runtime else 'DISABLED')} | "
+            f"PriorsMaps={len(self.edge_cost_runtime.priors) if self.edge_cost_runtime else 0}"
         )
 
         # MPPI Noise covariance
@@ -457,13 +505,68 @@ class RouteRunner(Node):
             self.cruise_linear_speed = self._base_cruise_v
             self.lookahead_dist = self._base_lookahead_dist
 
+    def _score_edge_multipliers(self, only_missing: bool = True):
+        """Score graph edges via EdgeCostRuntime (using static EDT if available, else node clearances)."""
+        if getattr(self, 'edge_cost_runtime', None) is None or not getattr(self, 'map_data', None):
+            return
+        edges_to_score = []
+        for u, data in self.map_data.items():
+            for edge in data.get("edges", []):
+                if only_missing and edge.get("congestion_multiplier") is not None:
+                    continue
+                edges_to_score.append((u, edge["to_node"]))
+        if not edges_to_score:
+            return
+
+        dist_transform_m = None
+        if getattr(self, 'perception', None) is not None and self.perception.map_ctx.edt_grid is not None:
+            # MapContext stores bottom-up ROS rows; EdgeCostRuntime indexes top-down image rows.
+            dist_transform_m = np.flipud(self.perception.map_ctx.edt_grid)
+        elif getattr(self, '_static_occ_grid', None) is not None:
+            dist_transform_m = np.flipud(
+                distance_transform_edt(~self._static_occ_grid).astype(np.float32)
+                * np.float32(self.static_map_resolution)
+            )
+
+        res = float(getattr(self, 'static_map_resolution', 0.05))
+        origin = (
+            float(getattr(self, 'static_map_origin_x', 0.0)),
+            float(getattr(self, 'static_map_origin_y', 0.0)),
+        )
+        width = int(getattr(self, 'static_map_width', 0))
+        height = int(getattr(self, 'static_map_height', 0))
+        map_name = getattr(self, '_loaded_map_name', '')
+
+        mults = self.edge_cost_runtime.score_graph_edges(
+            nodes=self.map_data,
+            edges=edges_to_score,
+            dist_transform_m=dist_transform_m,
+            resolution=res,
+            origin=origin,
+            width=width,
+            height=height,
+            seg_probs=None,
+            map_name=map_name,
+        )
+        for u, data in self.map_data.items():
+            for edge in data.get("edges", []):
+                if only_missing and edge.get("congestion_multiplier") is not None:
+                    continue
+                v = edge["to_node"]
+                if (u, v) in mults:
+                    edge["congestion_multiplier"] = float(mults[(u, v)])
+                elif (v, u) in mults:
+                    edge["congestion_multiplier"] = float(mults[(v, u)])
+
     def _reload_ml_models_cb(self, msg: String):
-        """Hot-reload newly trained ML classifier, trajectory predictor, drift & MPPI tuner weights."""
+        """Hot-reload newly trained ML classifier, trajectory predictor, drift, MPPI tuner & edge cost weights."""
         try:
             clf_path = self._resolve_ml_model_path('classifier_model_path', 'obstacle_classifier.npz')
             pred_path = self._resolve_ml_model_path('predictor_model_path', 'trajectory_predictor.npz')
             drift_path = self._resolve_ml_model_path('drift_model_path', 'drift_detector.npz')
             tuner_path = self._resolve_ml_model_path('mppi_tuner_model_path', 'mppi_tuner_policy.npz')
+            edge_model_path = self._resolve_ml_model_path('edge_cost_model_path', 'edge_cost_model.npz')
+            priors_path = self._resolve_ml_model_path('congestion_priors_path', 'congestion_priors.json')
             if clf_path and self.enable_ml_perception:
                 self.perception.classifier.load(clf_path)
             if pred_path and self.enable_ml_perception:
@@ -471,12 +574,28 @@ class RouteRunner(Node):
             if drift_path and self.enable_ml_drift:
                 self.drift_detector.load(drift_path)
             self.mppi_tuner.reload(tuner_path)
+            if getattr(self, 'enable_congestion_aware_routing', False):
+                if getattr(self, 'edge_cost_runtime', None) is None:
+                    self.edge_cost_runtime = EdgeCostRuntime(edge_model_path, priors_path)
+                else:
+                    if edge_model_path:
+                        self.edge_cost_runtime.load(edge_model_path)
+                    if priors_path:
+                        self.edge_cost_runtime.load_priors(priors_path)
+                if edge_model_path or priors_path:
+                    self._score_edge_multipliers(only_missing=False)
+            edge_status = (
+                f"LOADED:{self.edge_cost_runtime.model_type}"
+                if getattr(self, 'edge_cost_runtime', None) is not None and self.edge_cost_runtime.loaded
+                else ('HEURISTIC' if getattr(self, 'edge_cost_runtime', None) is not None else 'DISABLED')
+            )
             self.get_logger().info(
                 f"[ML_PERCEPTION] Hot-reloaded models ({msg.data}) | "
                 f"Classifier={self.perception.classifier.model_type if self.perception.classifier.loaded else 'FALLBACK'} | "
                 f"Predictor={'LOADED' if self.perception.predictor.loaded else 'KF_FALLBACK'} | "
                 f"Drift={'LOADED:' + self.drift_detector.model_type if self.drift_detector.loaded else 'HEURISTIC'} | "
-                f"Tuner={'LOADED' if self.mppi_tuner.loaded else 'NOMINAL_FALLBACK'}"
+                f"Tuner={'LOADED' if self.mppi_tuner.loaded else 'NOMINAL_FALLBACK'} | "
+                f"EdgeCost={edge_status}"
             )
         except Exception as e:
             self.get_logger().warn(f"[ML_PERCEPTION] Hot-reload failed: {e}")
@@ -575,6 +694,8 @@ class RouteRunner(Node):
                     self.static_map_origin_x,
                     self.static_map_origin_y,
                 )
+            if getattr(self, 'edge_cost_runtime', None) is not None:
+                self._score_edge_multipliers(only_missing=True)
             self.get_logger().info(f"[MAP_MASK] Updated static wall mask from /map topic ({w}x{h}).")
         except Exception as e:
             self.get_logger().warn(f"[MAP_MASK] Error parsing /map: {e}")
@@ -701,7 +822,103 @@ class RouteRunner(Node):
         _, idx = self.node_kdtree.query([x, y])
         return self.node_ids[idx]
 
+    def _effective_edge_weight(self, u: str, edge: dict, now: Optional[float] = None) -> float:
+        """Compute congestion-aware effective traversal cost for directed edge u -> edge['to_node']."""
+        if float(edge.get("distance_m", 0.0)) >= 999.0:
+            return float(edge["distance_m"])
+        base = float(edge.get("base_cost", edge.get("distance_m", 1.0)))
+        if not getattr(self, "enable_congestion_aware_routing", False):
+            return base
+        if now is None:
+            now = self._now_sec()
+        mult = float(edge.get("congestion_multiplier") or 1.0)
+        pen_decayed = 0.0
+        penalties = getattr(self, "_online_edge_penalties", None)
+        if penalties:
+            v = str(edge.get("to_node", ""))
+            key = (min(u, v), max(u, v))
+            entry = penalties.get(key)
+            if entry is not None:
+                pen, ts = entry
+                tau = max(1.0, float(getattr(self, "online_penalty_tau_sec", 120.0)))
+                decayed = float(pen) * math.exp(-max(0.0, float(now) - float(ts)) / tau)
+                if decayed < 1e-3:
+                    penalties.pop(key, None)
+                else:
+                    pen_decayed = decayed
+        c_weight = max(0.0, float(getattr(self, "congestion_weight", 1.0)))
+        return base * (1.0 + c_weight * max(0.0, mult - 1.0) + pen_decayed)
+
+    def _record_online_edge_congestion(self, penalty: Optional[float] = None):
+        """Record an online yield/reroute congestion penalty on the active edge nearest the robot."""
+        if not getattr(self, "map_data", None):
+            return None
+        if not hasattr(self, "_online_edge_penalties") or self._online_edge_penalties is None:
+            self._online_edge_penalties = {}
+
+        rx = float(getattr(self, "current_x", 0.0))
+        ry = float(getattr(self, "current_y", 0.0))
+        ryaw = float(getattr(self, "current_yaw", 0.0))
+        cyaw = math.cos(ryaw)
+        syaw = math.sin(ryaw)
+
+        best_pair = None
+        best_score = (float("inf"), float("inf"))
+
+        node_path = getattr(self, "node_path", None) or []
+        if len(node_path) >= 2:
+            for u, v in zip(node_path[:-1], node_path[1:]):
+                if u not in self.map_data or v not in self.map_data:
+                    continue
+                ux, uy = self.map_data[u]["x"], self.map_data[u]["y"]
+                vx, vy = self.map_data[v]["x"], self.map_data[v]["y"]
+                d = self._dist_point_to_segment(rx, ry, ux, uy, vx, vy)
+                fwd = (vx - ux) * cyaw + (vy - uy) * syaw
+                score = (round(d, 4), -fwd)
+                if score < best_score:
+                    best_score = score
+                    best_pair = (u, v)
+
+        if best_pair is None:
+            closest = self.find_closest_node(rx, ry)
+            if closest is not None and closest in self.map_data:
+                ux, uy = self.map_data[closest]["x"], self.map_data[closest]["y"]
+                for edge in self.map_data[closest].get("edges", []):
+                    v = edge["to_node"]
+                    if v not in self.map_data:
+                        continue
+                    vx, vy = self.map_data[v]["x"], self.map_data[v]["y"]
+                    d = self._dist_point_to_segment(rx, ry, ux, uy, vx, vy)
+                    fwd = (vx - ux) * cyaw + (vy - uy) * syaw
+                    score = (round(d, 4), -fwd)
+                    if score < best_score:
+                        best_score = score
+                        best_pair = (closest, v)
+
+        if best_pair is None:
+            return None
+
+        add_pen = float(getattr(self, "online_yield_penalty", 0.75) if penalty is None else penalty)
+        if add_pen <= 0.0:
+            return None
+
+        now = self._now_sec()
+        key = (min(best_pair[0], best_pair[1]), max(best_pair[0], best_pair[1]))
+        tau = max(1.0, float(getattr(self, "online_penalty_tau_sec", 120.0)))
+        prev_decayed = 0.0
+        prev_entry = self._online_edge_penalties.get(key)
+        if prev_entry is not None:
+            prev_pen, prev_ts = prev_entry
+            prev_decayed = float(prev_pen) * math.exp(-max(0.0, float(now) - float(prev_ts)) / tau)
+        new_pen = min(3.0, prev_decayed + add_pen)
+        self._online_edge_penalties[key] = (new_pen, now)
+        return key
+
     def calculate_dijkstra(self, start_node, target_node):
+        if start_node not in self.map_data or target_node not in self.map_data:
+            self.get_logger().error(f"NO VALID PATH FOUND FROM {start_node} TO {target_node}!")
+            return []
+        now = self._now_sec()
         distances = {node: float('infinity') for node in self.map_data}
         distances[start_node] = 0
         previous_nodes = {node: None for node in self.map_data}
@@ -716,7 +933,7 @@ class RouteRunner(Node):
                 continue
             for edge in self.map_data[current_node]["edges"]:
                 neighbor = edge["to_node"]
-                weight = edge["distance_m"]
+                weight = self._effective_edge_weight(current_node, edge, now)
                 distance = current_distance + weight
                 if distance < distances[neighbor]:
                     distances[neighbor] = distance
@@ -1094,6 +1311,8 @@ class RouteRunner(Node):
                 self.path_plan = []
                 self.node_path = []
                 self.active_detour = None
+                if hasattr(self, '_online_edge_penalties') and self._online_edge_penalties is not None:
+                    self._online_edge_penalties.clear()
                 self.state = "IDLE"
                 self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
                 self._restore_nominal_mppi_params()
@@ -1264,6 +1483,11 @@ class RouteRunner(Node):
         self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
         self._restore_nominal_mppi_params()
         self.mppi_tuner.reset()
+        for (bu, bv), (orig_cost, _) in list(self.blocked_edges.items()):
+            if bu in self.map_data:
+                for edge in self.map_data[bu]["edges"]:
+                    if edge["to_node"] == bv and float(edge.get("distance_m", 0.0)) >= 999.0:
+                        edge["distance_m"] = float(edge.get("base_cost", orig_cost))
         self.blocked_edges.clear()
         self.hazard_zones.clear()
 
@@ -1608,11 +1832,12 @@ class RouteRunner(Node):
         return math.hypot(px - proj_x, py - proj_y)
 
     def _get_edge_cost(self, u, v):
-        """Gets original edge distance between u and v."""
+        """Gets effective congestion-aware edge cost between u and v."""
         if u in self.map_data:
+            now = self._now_sec()
             for edge in self.map_data[u]["edges"]:
                 if edge["to_node"] == v:
-                    return edge.get("distance_m", 1.0)
+                    return self._effective_edge_weight(u, edge, now)
         return 1.0
 
     def find_best_reroute_start_node(self, rx, ry, ryaw, blocked_nodes):
@@ -1652,7 +1877,10 @@ class RouteRunner(Node):
         """Calculates shortest topological node path avoiding blocked nodes and edges."""
         if start_node == target_node:
             return [start_node]
+        if start_node not in self.map_data or target_node not in self.map_data:
+            return []
 
+        now = self._now_sec()
         distances = {node: float('infinity') for node in self.map_data}
         distances[start_node] = 0.0
         previous_nodes = {node: None for node in self.map_data}
@@ -1671,7 +1899,7 @@ class RouteRunner(Node):
                 e_pair = (min(current_node, neighbor), max(current_node, neighbor))
                 if e_pair in blocked_edges:
                     continue
-                weight = edge["distance_m"]
+                weight = self._effective_edge_weight(current_node, edge, now)
                 distance = current_distance + weight
                 if distance < distances[neighbor]:
                     distances[neighbor] = distance
@@ -1788,6 +2016,7 @@ class RouteRunner(Node):
         """Dynamically penalizes the blockage and computes an alternate connected node path."""
         now = self._now_sec()
         self.active_detour = None
+        self._record_online_edge_congestion()
 
         # Clean expired hazard memory
         self.hazard_zones = [h for h in self.hazard_zones if now < h.get('expire_time', 0.0)]
@@ -1848,15 +2077,15 @@ class RouteRunner(Node):
             v = self.node_path[best_idx]
 
         if u and v:
-            orig_cost = self._get_edge_cost(u, v)
             for edge in self.map_data[u]["edges"]:
                 if edge["to_node"] == v:
+                    orig_cost = float(edge.get("base_cost", edge.get("distance_m", 1.0)))
                     edge["distance_m"] = 999.0
                     self.blocked_edges[(u, v)] = (orig_cost, now + 25.0)
 
             for edge in self.map_data[v]["edges"]:
                 if edge["to_node"] == u:
-                    orig_cost = edge["distance_m"]
+                    orig_cost = float(edge.get("base_cost", edge.get("distance_m", 1.0)))
                     edge["distance_m"] = 999.0
                     self.blocked_edges[(v, u)] = (orig_cost, now + 25.0)
 
@@ -1906,7 +2135,7 @@ class RouteRunner(Node):
                 if u in self.map_data:
                     for edge in self.map_data[u]["edges"]:
                         if edge["to_node"] == v:
-                            edge["distance_m"] = orig_cost
+                            edge["distance_m"] = float(edge.get("base_cost", orig_cost))
                 restored.append((u, v))
                 del self.blocked_edges[(u, v)]
 
@@ -2801,6 +3030,7 @@ class RouteRunner(Node):
             elif self.state == "NAVIGATING":
                 self.state = "YIELDING"
                 self.yield_start_time = now
+                self._record_online_edge_congestion()
                 ox, oy, dp, dr = _blocking_diag if _blocking_diag else (0.0, 0.0, 0.0, 0.0)
                 obs_type_str = "Dynamic obstacle" if is_dynamic_block else "Stationary unmapped obstacle"
                 self.get_logger().warn(

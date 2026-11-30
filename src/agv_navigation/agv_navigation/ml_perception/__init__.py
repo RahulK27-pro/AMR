@@ -20,6 +20,8 @@ from .drift_detector_runtime import (
     DriftDetectorRuntime,
     extract_drift_window_features,
 )
+from .map_segmenter_runtime import MapSegmenterRuntime
+from .edge_cost_runtime import EdgeCostRuntime
 
 __all__ = [
     "CLASS_NAMES",
@@ -39,4 +41,6 @@ __all__ = [
     "DRIFT_WINDOW_SIZE",
     "DriftDetectorRuntime",
     "extract_drift_window_features",
+    "MapSegmenterRuntime",
+    "EdgeCostRuntime",
 ]
