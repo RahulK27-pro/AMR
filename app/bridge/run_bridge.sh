@@ -9,8 +9,8 @@
 
 set -e
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WS_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+BRIDGE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WS_ROOT="$(cd "$BRIDGE_DIR/../.." && pwd)"
 
 AMR_MODE="${AMR_MODE:-sim}"
 AMR_PI_IP="${AMR_PI_IP:-10.244.248.208}"
@@ -80,8 +80,8 @@ fi
 # Install Python deps if missing (includes websockets for uvicorn WebSocket support)
 echo "[bridge] Checking Python dependencies..."
 if ! python3 -c "import fastapi, uvicorn, pydantic, PIL, numpy, websockets" 2>/dev/null; then
-    pip install --break-system-packages -q -r "$SCRIPT_DIR/requirements.txt" 2>/dev/null || \
-    pip install -q -r "$SCRIPT_DIR/requirements.txt"
+    pip install --break-system-packages -q -r "$BRIDGE_DIR/requirements.txt" 2>/dev/null || \
+    pip install -q -r "$BRIDGE_DIR/requirements.txt"
 fi
 
 # Terminate any existing bridge server instances on port 8000
@@ -104,4 +104,4 @@ export RCUTILS_LOGGING_SEVERITY_THRESHOLD=ERROR
 export LIBGL_ALWAYS_SOFTWARE=1
 export MESA_GL_VERSION_OVERRIDE=3.3
 
-exec python3 "$SCRIPT_DIR/bridge_server.py" --mode "$AMR_MODE" --pi-ip "$AMR_PI_IP"
+exec python3 "$BRIDGE_DIR/bridge_server.py" --mode "$AMR_MODE" --pi-ip "$AMR_PI_IP"

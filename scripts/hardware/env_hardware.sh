@@ -12,10 +12,10 @@ if [ -f /opt/ros/jazzy/setup.bash ]; then
     source /opt/ros/jazzy/setup.bash
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WS_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-if [ -f "$WS_DIR/install/setup.bash" ]; then
-    source "$WS_DIR/install/setup.bash"
+_ENV_HW_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_ENV_HW_WS_DIR="$(cd "$_ENV_HW_SCRIPT_DIR/../.." && pwd)"
+if [ -f "$_ENV_HW_WS_DIR/install/setup.bash" ]; then
+    source "$_ENV_HW_WS_DIR/install/setup.bash"
 fi
 
 DEFAULT_PI_IP="10.244.248.208"
@@ -38,8 +38,8 @@ else
 fi
 
 # Dynamically ensure config/cyclonedds.xml binds to the active routed NIC and targets the active Pi IP
-mkdir -p "$WS_DIR/config"
-cat <<EOF > "$WS_DIR/config/cyclonedds.xml"
+mkdir -p "$_ENV_HW_WS_DIR/config"
+cat <<EOF > "$_ENV_HW_WS_DIR/config/cyclonedds.xml"
 <?xml version="1.0" encoding="UTF-8" ?>
 <CycloneDDS xmlns="https://cdds.io/config">
   <Domain Id="7">
@@ -60,7 +60,7 @@ EOF
 
 export ROS_DOMAIN_ID=7
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-export CYCLONEDDS_URI="file://$WS_DIR/config/cyclonedds.xml"
+export CYCLONEDDS_URI="file://$_ENV_HW_WS_DIR/config/cyclonedds.xml"
 
 # Smart wrapper to bypass WSL2 loopback daemon socket timeouts
 ros2() {

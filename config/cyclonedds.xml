@@ -3,7 +3,7 @@
   <Domain Id="7">
     <General>
       <Interfaces>
-        <NetworkInterface address="10.12.116.20"/>
+        <NetworkInterface address="10.26.108.140"/>
       </Interfaces>
     </General>
     <Discovery>
