@@ -16,7 +16,9 @@ import time
 import struct
 import threading
 import rclpy
+from rclpy.duration import Duration
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSHistoryPolicy, QoSReliabilityPolicy
 from sensor_msgs.msg import LaserScan
 
 
@@ -32,6 +34,7 @@ class AMRLidarNode(Node):
         self.declare_parameter('num_bins', 360)
         self.declare_parameter('inverted', True)
         self.declare_parameter('angle_offset', 180.0)
+        self.declare_parameter('allow_mock', False)
 
         self.port = self.get_parameter('port').value
         self.baudrate = self.get_parameter('baudrate').value
@@ -41,8 +44,15 @@ class AMRLidarNode(Node):
         self.num_bins = self.get_parameter('num_bins').value
         self.inverted = self.get_parameter('inverted').value
         self.angle_offset = float(self.get_parameter('angle_offset').value)
+        self.allow_mock = bool(self.get_parameter('allow_mock').value)
 
-        self.scan_pub = self.create_publisher(LaserScan, '/scan', 5)
+        scan_qos = QoSProfile(
+            history=QoSHistoryPolicy.KEEP_LAST,
+            depth=10,
+            reliability=QoSReliabilityPolicy.RELIABLE,
+            durability=QoSDurabilityPolicy.VOLATILE,
+        )
+        self.scan_pub = self.create_publisher(LaserScan, '/scan', scan_qos)
 
         self.running = True
         self.mock_mode = False
@@ -80,8 +90,13 @@ class AMRLidarNode(Node):
             self.ser.reset_input_buffer()
             self.get_logger().info(f"Connected to LiDAR serial port: {self.port}")
         except Exception as e:
-            self.get_logger().warn(f"Failed to open LiDAR serial port {self.port}: {e}. Running in MOCK mode.")
-            self.mock_mode = True
+            if self.allow_mock:
+                self.get_logger().warn(f"Failed to open LiDAR serial port {self.port}: {e}. Running in MOCK mode (allow_mock=True).")
+                self.mock_mode = True
+            else:
+                self.get_logger().error(f"Failed to open LiDAR serial port {self.port}: {e}. Retrying real hardware connection (allow_mock=False)...")
+                if not self._reopen_serial():
+                    return
 
         if self.mock_mode:
             self._mock_loop()
@@ -161,8 +176,18 @@ class AMRLidarNode(Node):
         return False
 
     def _serial_parse_loop(self):
+        last_pkt_time = time.monotonic()
         while self.running and rclpy.ok():
             try:
+                if (time.monotonic() - last_pkt_time) > 2.5:
+                    self.get_logger().warn(
+                        f"LiDAR stream stalled >2.5s on {self.port}; reopening serial connection..."
+                    )
+                    if not self._reopen_serial():
+                        return
+                    last_pkt_time = time.monotonic()
+                    continue
+
                 # Sync header: 0xAA 0x55 (preserve back-to-back 0xAA bytes during resync)
                 b1 = self.ser.read(1)
                 if not b1 or b1[0] != 0xAA:
@@ -187,7 +212,7 @@ class AMRLidarNode(Node):
                 start_angle = (raw_fsa >> 1) / 64.0
                 end_angle = (raw_lsa >> 1) / 64.0
 
-                if sample_count == 0 or start_angle >= 360.0 or end_angle >= 360.0:
+                if sample_count == 0 or sample_count > 80 or start_angle >= 360.0 or end_angle >= 360.0:
                     continue
 
                 # Read distance samples (2 bytes each)
@@ -199,6 +224,7 @@ class AMRLidarNode(Node):
                     continue
 
                 now_mono = time.monotonic()
+                last_pkt_time = now_mono
                 if self._should_flush_scan(pkt_type, start_angle, now_mono):
                     dt_scan = now_mono - self._last_scan_pub_time
                     if 0.04 <= dt_scan <= 0.30:
@@ -241,7 +267,9 @@ class AMRLidarNode(Node):
 
     def _create_scan_msg(self, ranges, scan_duration=0.1) -> LaserScan:
         scan = LaserScan()
-        scan.header.stamp = self.get_clock().now().to_msg()
+        clamped_dur = max(0.04, min(0.25, float(scan_duration)))
+        mid_offset = Duration(nanoseconds=int(0.5 * clamped_dur * 1e9))
+        scan.header.stamp = (self.get_clock().now() - mid_offset).to_msg()
         scan.header.frame_id = self.frame_id
 
         scan.angle_min = -math.pi
@@ -252,9 +280,25 @@ class AMRLidarNode(Node):
         scan.range_min = float(self.range_min)
         scan.range_max = float(self.range_max)
 
+        # Sparsity-safe 4-neighbor close-range phantom speckle filter
+        n = len(ranges)
+        filtered = list(ranges)
+        for i in range(n):
+            r = ranges[i]
+            if not math.isfinite(r) or r >= 1.5:
+                continue
+            isolated = True
+            for off in (-2, -1, 1, 2):
+                rn = ranges[(i + off) % n]
+                if math.isfinite(rn) and abs(rn - r) <= 0.45:
+                    isolated = False
+                    break
+            if isolated:
+                filtered[i] = float('inf')
+
         # Shift [0, 360) degrees to [-pi, +pi) for ROS standard laser scan
         half = self.num_bins // 2
-        shifted_ranges = ranges[half:] + ranges[:half]
+        shifted_ranges = filtered[half:] + filtered[:half]
         scan.ranges = [float(r) for r in shifted_ranges]
         return scan
 
@@ -277,7 +321,8 @@ def main(args=None):
         node.get_logger().info("Shutting down AMR Lidar Node...")
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':

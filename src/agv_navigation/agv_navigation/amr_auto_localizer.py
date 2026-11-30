@@ -27,8 +27,10 @@ from PIL import Image
 from scipy.ndimage import distance_transform_edt
 
 import rclpy
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy, QoSHistoryPolicy
+from rclpy.time import Time
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from sensor_msgs.msg import LaserScan
 from nav_msgs.msg import OccupancyGrid
@@ -596,9 +598,22 @@ class AMRAutoLocalizer(Node):
                 self.get_logger().error("=" * 72)
             return False, err_msg
 
-        # Construct PoseWithCovarianceStamped
+        # Construct PoseWithCovarianceStamped aligned with Pi sensor clock (avoids Laptop->Pi future TF extrapolation)
         msg = PoseWithCovarianceStamped()
-        msg.header.stamp = self.get_clock().now().to_msg()
+        pose_stamp = None
+        try:
+            odom_tf = self.tf_buffer.lookup_transform(
+                'odom', 'base_link', Time(), timeout=Duration(seconds=0.05)
+            )
+            pose_stamp = odom_tf.header.stamp
+        except Exception:
+            if self.latest_scan is not None and (
+                self.latest_scan.header.stamp.sec != 0 or self.latest_scan.header.stamp.nanosec != 0
+            ):
+                pose_stamp = self.latest_scan.header.stamp
+            else:
+                pose_stamp = Time().to_msg()
+        msg.header.stamp = pose_stamp
         msg.header.frame_id = 'map'
 
         msg.pose.pose.position.x = float(final_x)
@@ -619,10 +634,11 @@ class AMRAutoLocalizer(Node):
         msg.pose.covariance = cov
 
         self.last_solved_msg = msg
-        self.initial_pose_pub.publish(msg)
-
-        # Also send via service if available
-        self._send_set_initial_pose_srv(msg)
+        # Dispatch via /set_initial_pose service OR /initialpose topic (never duplicate both)
+        if self.set_initial_pose_client.service_is_ready():
+            self._send_set_initial_pose_srv(msg)
+        else:
+            self.initial_pose_pub.publish(msg)
 
         # Trigger AMCL no-motion update so particle filter updates weights immediately
         self._trigger_amcl_nomotion_update()

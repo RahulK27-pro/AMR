@@ -78,6 +78,8 @@ class PerceptionPipeline:
             range_max=range_max,
             map_ctx=self.map_ctx if self.map_ctx.edt_grid is not None else None,
         )
+        if not self.enable_ml:
+            return [], ext_local, ext_map
 
         active = self.tracker.update(clusters, dt=dt, robot_ang_vel=robot_ang_vel)
         if not active:

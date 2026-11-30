@@ -18,6 +18,7 @@ Dedicated Real-Time Navigation & Localization Telemetry Logger for AMR:
 """
 
 import os
+import signal
 import sys
 import time
 import math
@@ -322,6 +323,10 @@ class AMRRunLogger(Node):
             f"{self.integ_l:.5f}", f"{self.integ_r:.5f}",
             f"{self.drift_score:.4f}", self.drift_level
         ])
+        self._flush_count = getattr(self, '_flush_count', 0) + 1
+        if self._flush_count % 10 == 0:
+            self.csv_file.flush()
+            self.text_file.flush()
 
     def destroy_node(self):
         try:
@@ -334,6 +339,7 @@ class AMRRunLogger(Node):
 
 
 def main(args=None):
+    signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(0))
     rclpy.init(args=args)
     node = AMRRunLogger()
     try:

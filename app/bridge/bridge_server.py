@@ -609,8 +609,24 @@ class MappingManager:
                     return True
         return False
 
-    def _cleanup_processes(self):
-        for proc in (self.explore_proc, self.proc):
+    def _cleanup_processes(self, hold_lock: bool = True):
+        if hold_lock:
+            with self.lock:
+                procs = (self.explore_proc, self.proc)
+                logs = (self.explore_log, self.mapping_log)
+                self.explore_proc = None
+                self.proc = None
+                self.explore_log = None
+                self.mapping_log = None
+        else:
+            procs = (self.explore_proc, self.proc)
+            logs = (self.explore_log, self.mapping_log)
+            self.explore_proc = None
+            self.proc = None
+            self.explore_log = None
+            self.mapping_log = None
+
+        for proc in procs:
             if proc and proc.poll() is None:
                 try:
                     os.killpg(os.getpgid(proc.pid), signal.SIGINT)
@@ -624,17 +640,13 @@ class MappingManager:
                             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                 except Exception:
                     pass
-        self.explore_proc = None
-        self.proc = None
 
-        for log_f in (self.explore_log, self.mapping_log):
+        for log_f in logs:
             if log_f:
                 try:
                     log_f.close()
                 except Exception:
                     pass
-        self.explore_log = None
-        self.mapping_log = None
 
         patterns = [
             'hardware_mapping', 'mapping_session', 'async_slam_toolbox_node', 'slam_toolbox',
@@ -676,7 +688,7 @@ class MappingManager:
                     'error': 'An external hardware mapping session is already running. Use Save Map or stop the terminal session first.'
                 }
 
-            self._cleanup_processes()
+            self._cleanup_processes(hold_lock=False)
 
             if 'node' in globals() and globals()['node'] is not None:
                 try:
@@ -968,35 +980,39 @@ class MappingManager:
             self.state = 'STOPPED'
             self.stop_time = time.time()
             self.run_explore = False
-            self._cleanup_processes()
-            if 'node' in globals() and globals()['node'] is not None:
-                try:
-                    globals()['node'].publish_cmd_vel(0.0, 0.0)
-                except Exception:
-                    pass
             should_stop_pi = (
                 AMR_MODE == 'hardware'
                 and (stop_pi if stop_pi is not None else self._stop_pi_on_stop)
             )
             self._stop_pi_on_stop = False
-            pi_stopped = False
-            if should_stop_pi and 'pi_remote_mgr' in globals():
-                pi_res = pi_remote_mgr.stop_hardware(AMR_PI_IP)
-                pi_stopped = bool(pi_res and pi_res.get('ok'))
-            logger.info("[MappingManager] Mapping session stopped cleanly.")
-            return {'ok': True, 'pi_stopped': pi_stopped}
+
+        self._cleanup_processes()
+        if 'node' in globals() and globals()['node'] is not None:
+            try:
+                globals()['node'].publish_cmd_vel(0.0, 0.0)
+            except Exception:
+                pass
+        pi_stopped = False
+        if should_stop_pi and 'pi_remote_mgr' in globals():
+            pi_res = pi_remote_mgr.stop_hardware(AMR_PI_IP)
+            pi_stopped = bool(pi_res and pi_res.get('ok'))
+        logger.info("[MappingManager] Mapping session stopped cleanly.")
+        return {'ok': True, 'pi_stopped': pi_stopped}
 
     def redo(self, stop_pi: Optional[bool] = None) -> dict:
         with self.lock:
             self.run_explore = False
-            self._cleanup_processes()
             should_stop_pi = (
                 AMR_MODE == 'hardware'
                 and (stop_pi if stop_pi is not None else self._stop_pi_on_stop)
             )
             self._stop_pi_on_stop = False
-            if should_stop_pi and 'pi_remote_mgr' in globals():
-                pi_remote_mgr.stop_hardware(AMR_PI_IP)
+
+        self._cleanup_processes()
+        if should_stop_pi and 'pi_remote_mgr' in globals():
+            pi_remote_mgr.stop_hardware(AMR_PI_IP)
+
+        with self.lock:
             self.state = 'READY'
             self.start_time = None
             self.stop_time = None
@@ -1007,13 +1023,13 @@ class MappingManager:
             self.last_extracted_graph = None
             self.error_msg = None
             self.stage_text = None
-            if 'node' in globals() and globals()['node'] is not None:
-                try:
-                    globals()['node'].reset_simulation_state()
-                except Exception:
-                    pass
-            logger.info("[MappingManager] Mapping session reset (redo).")
-            return {'ok': True}
+        if 'node' in globals() and globals()['node'] is not None:
+            try:
+                globals()['node'].reset_simulation_state()
+            except Exception:
+                pass
+        logger.info("[MappingManager] Mapping session reset (redo).")
+        return {'ok': True}
 
     def save_map(self, map_name: str, ros_node=None) -> dict:
         """Save active SLAM map to the active mode's map dir with unknown-safe speckle filtering."""
@@ -1770,6 +1786,11 @@ class SystemLaunchManager:
         use_rviz: bool = False,
         auto_start_pi: bool = False,
         stop_pi_on_stop: bool = False,
+        use_bt: bool = False,
+        enable_ml_perception: bool = False,
+        enable_ml_drift: bool = False,
+        enable_rl_mppi_tuner: bool = False,
+        enable_congestion_aware_routing: bool = False,
     ) -> dict:
         with self.lock:
             if self.state in ('STARTING', 'RUNNING'):
@@ -1803,9 +1824,16 @@ class SystemLaunchManager:
             self.start_time = time.time()
             self.error_msg = None
             self.active_log_path = None
+            ml_flags = {
+                'use_bt': bool(use_bt),
+                'enable_ml_perception': bool(enable_ml_perception),
+                'enable_ml_drift': bool(enable_ml_drift),
+                'enable_rl_mppi_tuner': bool(enable_rl_mppi_tuner),
+                'enable_congestion_aware_routing': bool(enable_congestion_aware_routing),
+            }
 
             # Clean any old stray processes first
-            self._cleanup_processes()
+            self._cleanup_processes(hold_lock=False)
 
             # Reset bridge node telemetry state & TF buffer for fresh run
             if 'node' in globals() and globals()['node'] is not None:
@@ -1817,13 +1845,13 @@ class SystemLaunchManager:
             if AMR_MODE == 'hardware':
                 self._worker_thread = threading.Thread(
                     target=self._start_hardware_sequence,
-                    args=(cancel_evt, target_map, world, headless, use_rviz, bool(auto_start_pi)),
+                    args=(cancel_evt, target_map, world, headless, use_rviz, bool(auto_start_pi), ml_flags),
                     daemon=True
                 )
             else:
                 self._worker_thread = threading.Thread(
                     target=self._start_sequence,
-                    args=(cancel_evt, target_map, world, headless, use_rviz),
+                    args=(cancel_evt, target_map, world, headless, use_rviz, ml_flags),
                     daemon=True
                 )
             self._worker_thread.start()
@@ -1835,7 +1863,7 @@ class SystemLaunchManager:
         if src_graph and src_graph.exists():
             for d in _mode_sync_dirs():
                 if d.exists():
-                    dest_graph = _target_in_map_dir(d, "warehouse_graph.json")
+                    dest_graph = _target_in_map_dir(d, src_graph.name)
                     dest_graph.parent.mkdir(parents=True, exist_ok=True)
                     if src_graph.resolve() == dest_graph.resolve():
                         continue
@@ -1852,6 +1880,7 @@ class SystemLaunchManager:
         headless: bool = True,
         use_rviz: bool = False,
         auto_start_pi: bool = False,
+        ml_flags: Optional[dict] = None,
     ):
         try:
             if cancel_evt.is_set():
@@ -1941,7 +1970,14 @@ class SystemLaunchManager:
                 f"export MESA_GL_VERSION_OVERRIDE=4.5 && "
             ) if use_rviz else ""
 
-            # Keep exact hardware navigation speeds & use_bt:=false
+            flags = ml_flags or {}
+            bt_flag = 'true' if flags.get('use_bt', False) else 'false'
+            ml_perc_flag = 'true' if flags.get('enable_ml_perception', False) else 'false'
+            ml_drift_flag = 'true' if flags.get('enable_ml_drift', False) else 'false'
+            ml_tuner_flag = 'true' if flags.get('enable_rl_mppi_tuner', False) else 'false'
+            ml_cong_flag = 'true' if flags.get('enable_congestion_aware_routing', False) else 'false'
+
+            # Keep exact hardware navigation speeds & conservative non-ML defaults unless overridden
             hw_cmd = (
                 rviz_env_prefix
                 + f"unset ROS_LOCALHOST_ONLY && "
@@ -1956,7 +1992,11 @@ class SystemLaunchManager:
                 f"cruise_linear_speed:={HW_NAV_LIMITS['cruise_linear_speed']} "
                 f"max_angular_speed:={HW_NAV_LIMITS['max_angular_speed']} "
                 f"lookahead_dist:={HW_NAV_LIMITS['lookahead_dist']} "
-                f"use_bt:=false "
+                f"use_bt:={bt_flag} "
+                f"enable_ml_perception:={ml_perc_flag} "
+                f"enable_ml_drift:={ml_drift_flag} "
+                f"enable_rl_mppi_tuner:={ml_tuner_flag} "
+                f"enable_congestion_aware_routing:={ml_cong_flag} "
                 f"use_rviz:={rviz_flag}"
             )
             if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
@@ -2002,15 +2042,23 @@ class SystemLaunchManager:
         except Exception as e:
             with self.lock:
                 if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
-                    self._cleanup_processes()
+                    self._cleanup_processes(hold_lock=False)
                     return
                 self.state = 'ERROR'
                 self.error_msg = str(e)
                 self.stage_text = f'Error: {e}'
                 logger.error(f"[SystemLaunchManager] Hardware startup failed: {e}")
-                self._cleanup_processes()
+                self._cleanup_processes(hold_lock=False)
 
-    def _start_sequence(self, cancel_evt: threading.Event, map_name: str, world: Optional[str], headless: bool = True, use_rviz: bool = False):
+    def _start_sequence(
+        self,
+        cancel_evt: threading.Event,
+        map_name: str,
+        world: Optional[str],
+        headless: bool = True,
+        use_rviz: bool = False,
+        ml_flags: Optional[dict] = None,
+    ):
         try:
             if cancel_evt.is_set():
                 return
@@ -2070,11 +2118,22 @@ class SystemLaunchManager:
                 self.stage = 2
                 self.stage_text = '2/3 Starting MPPI Route Runner...'
 
+            flags = ml_flags or {}
+            use_bt = bool(flags.get('use_bt', False))
+            ml_perc_flag = 'true' if flags.get('enable_ml_perception', False) else 'false'
+            ml_drift_flag = 'true' if flags.get('enable_ml_drift', False) else 'false'
+            ml_tuner_flag = 'true' if flags.get('enable_rl_mppi_tuner', False) else 'false'
+            ml_cong_flag = 'true' if flags.get('enable_congestion_aware_routing', False) else 'false'
+
             runner_cmd = (
                 f"export ROS_LOCALHOST_ONLY=1 && "
                 f"source /opt/ros/jazzy/setup.bash && "
                 f"source {self.ws_root}/install/setup.bash && "
-                f"ros2 run agv_navigation route_runner --ros-args -p map_name:={map_name} -p use_sim_time:=true"
+                f"ros2 run agv_navigation route_runner --ros-args -p map_name:={map_name} -p use_sim_time:=true "
+                f"-p enable_ml_perception:={ml_perc_flag} "
+                f"-p enable_ml_drift:={ml_drift_flag} "
+                f"-p enable_rl_mppi_tuner:={ml_tuner_flag} "
+                f"-p enable_congestion_aware_routing:={ml_cong_flag}"
             )
             logger.info("[SystemLaunchManager] Starting route_runner...")
             with self.lock:
@@ -2097,33 +2156,40 @@ class SystemLaunchManager:
                 tail = self._tail_log('/tmp/amr_route_runner.log')
                 raise RuntimeError(f"route_runner terminated unexpectedly: {tail}")
 
-            # 3. Launch bt_manager
-            with self.lock:
-                if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
-                    return
-                self.stage = 3
-                self.stage_text = '3/3 Starting Behavior Tree Manager...'
+            # 3. Launch bt_manager only when explicitly requested (default False matches hardware)
+            if use_bt:
+                with self.lock:
+                    if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
+                        return
+                    self.stage = 3
+                    self.stage_text = '3/3 Starting Behavior Tree Manager...'
 
-            bt_cmd = (
-                f"export ROS_LOCALHOST_ONLY=1 && "
-                f"source /opt/ros/jazzy/setup.bash && "
-                f"source {self.ws_root}/install/setup.bash && "
-                f"ros2 run agv_navigation bt_manager --ros-args -p map_name:={map_name} -p use_sim_time:=true"
-            )
-            logger.info("[SystemLaunchManager] Starting bt_manager...")
-            with self.lock:
-                if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
-                    return
-                self.bt_log = open('/tmp/amr_bt_manager.log', 'w')
-                self.bt_proc = subprocess.Popen(
-                    bt_cmd,
-                    shell=True,
-                    executable='/bin/bash',
-                    cwd=str(self.ws_root),
-                    preexec_fn=os.setsid,
-                    stdout=self.bt_log,
-                    stderr=subprocess.STDOUT
+                bt_cmd = (
+                    f"export ROS_LOCALHOST_ONLY=1 && "
+                    f"source /opt/ros/jazzy/setup.bash && "
+                    f"source {self.ws_root}/install/setup.bash && "
+                    f"ros2 run agv_navigation bt_manager --ros-args -p map_name:={map_name} -p use_sim_time:=true"
                 )
+                logger.info("[SystemLaunchManager] Starting bt_manager...")
+                with self.lock:
+                    if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
+                        return
+                    self.bt_log = open('/tmp/amr_bt_manager.log', 'w')
+                    self.bt_proc = subprocess.Popen(
+                        bt_cmd,
+                        shell=True,
+                        executable='/bin/bash',
+                        cwd=str(self.ws_root),
+                        preexec_fn=os.setsid,
+                        stdout=self.bt_log,
+                        stderr=subprocess.STDOUT
+                    )
+            else:
+                with self.lock:
+                    if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
+                        return
+                    self.stage = 3
+                    self.stage_text = '3/3 Starting Graph Visualizer...'
 
             # 4. Launch graph_visualizer
             graph_cmd = (
@@ -2168,73 +2234,120 @@ class SystemLaunchManager:
         except Exception as e:
             with self.lock:
                 if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
-                    self._cleanup_processes()
+                    self._cleanup_processes(hold_lock=False)
                     return
                 self.state = 'ERROR'
                 self.error_msg = str(e)
                 self.stage_text = f'Error: {e}'
                 logger.error(f"[SystemLaunchManager] Startup failed: {e}")
-                self._cleanup_processes()
+                self._cleanup_processes(hold_lock=False)
 
     def stop(self, stop_pi: Optional[bool] = None) -> dict:
         self._cancel_event.set()
         with self.lock:
             self.state = 'STOPPING'
             self.stage_text = 'Stopping navigation stack...'
-            self._cleanup_processes()
             should_stop_pi = (
                 AMR_MODE == 'hardware'
                 and (stop_pi if stop_pi is not None else self._stop_pi_on_stop)
             )
             self._stop_pi_on_stop = False
-            pi_stop_res = None
-            if should_stop_pi:
+
+        self._cleanup_processes()
+
+        pi_stop_res = None
+        if should_stop_pi:
+            with self.lock:
                 self.stage_text = 'Stopping Raspberry Pi hardware stack via SSH...'
-                pi_stop_res = pi_remote_mgr.stop_hardware(AMR_PI_IP)
+            pi_stop_res = pi_remote_mgr.stop_hardware(AMR_PI_IP)
+
+        with self.lock:
             self.state = 'STOPPED'
             self.stage = 0
             self.stage_text = 'Stopped'
             self.start_time = None
-            if 'node' in globals() and globals()['node'] is not None:
-                try:
-                    globals()['node'].reset_simulation_state()
-                except Exception as e:
-                    logger.warning(f"[SystemLaunchManager] Node reset warning: {e}")
-            logger.info("[SystemLaunchManager] System stopped successfully.")
-            return {'ok': True, 'state': self.state, 'pi_stopped': bool(pi_stop_res and pi_stop_res.get('ok'))}
+        if 'node' in globals() and globals()['node'] is not None:
+            try:
+                globals()['node'].reset_simulation_state()
+            except Exception as e:
+                logger.warning(f"[SystemLaunchManager] Node reset warning: {e}")
+        logger.info("[SystemLaunchManager] System stopped successfully.")
+        return {'ok': True, 'state': 'STOPPED', 'pi_stopped': bool(pi_stop_res and pi_stop_res.get('ok'))}
 
-    def _cleanup_processes(self):
-        for proc, name in [
-            (self.graph_proc, 'graph_visualizer'),
-            (self.bt_proc, 'bt_manager'),
-            (self.runner_proc, 'route_runner'),
-            (self.nav_proc, 'navigation_launch')
-        ]:
+    def _cleanup_processes(self, hold_lock: bool = True):
+        if hold_lock:
+            with self.lock:
+                proc_list = [
+                    (self.graph_proc, 'graph_visualizer'),
+                    (self.bt_proc, 'bt_manager'),
+                    (self.runner_proc, 'route_runner'),
+                    (self.nav_proc, 'navigation_launch'),
+                ]
+                log_list = [self.nav_log, self.runner_log, self.bt_log, self.graph_log]
+                self.nav_log = None
+                self.runner_log = None
+                self.bt_log = None
+                self.graph_log = None
+                self.graph_proc = None
+                self.bt_proc = None
+                self.runner_proc = None
+                self.nav_proc = None
+        else:
+            proc_list = [
+                (self.graph_proc, 'graph_visualizer'),
+                (self.bt_proc, 'bt_manager'),
+                (self.runner_proc, 'route_runner'),
+                (self.nav_proc, 'navigation_launch'),
+            ]
+            log_list = [self.nav_log, self.runner_log, self.bt_log, self.graph_log]
+            self.nav_log = None
+            self.runner_log = None
+            self.bt_log = None
+            self.graph_log = None
+            self.graph_proc = None
+            self.bt_proc = None
+            self.runner_proc = None
+            self.nav_proc = None
+
+        for proc, name in proc_list:
             if proc and proc.poll() is None:
                 try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+                    pgid = os.getpgid(proc.pid)
+                    os.killpg(pgid, signal.SIGINT)
                     try:
-                        proc.wait(timeout=2.0)
+                        proc.wait(timeout=3.0)
                     except subprocess.TimeoutExpired:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        os.killpg(pgid, signal.SIGTERM)
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(pgid, signal.SIGKILL)
                 except Exception as e:
                     logger.warning(f"[SystemLaunchManager] Error terminating {name}: {e}")
 
-        for log_f in [self.nav_log, self.runner_log, self.bt_log, self.graph_log]:
+        for log_f in log_list:
             if log_f:
                 try:
                     log_f.close()
                 except Exception:
                     pass
-        self.nav_log = None
-        self.runner_log = None
-        self.bt_log = None
-        self.graph_log = None
 
-        self.graph_proc = None
-        self.bt_proc = None
-        self.runner_proc = None
-        self.nav_proc = None
+        # Allow run_logger to flush CSV & SESSION_END gracefully via SIGINT/SIGTERM before fallback SIGKILL
+        try:
+            subprocess.run(['pkill', '-INT', '-f', 'run_logger'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(15):
+                chk = subprocess.run(['pgrep', '-f', 'run_logger'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if chk.returncode != 0:
+                    break
+                time.sleep(0.1)
+            subprocess.run(['pkill', '-TERM', '-f', 'run_logger'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(5):
+                chk = subprocess.run(['pgrep', '-f', 'run_logger'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if chk.returncode != 0:
+                    break
+                time.sleep(0.1)
+        except Exception:
+            pass
 
         patterns = [
             'graph_visualizer', 'bt_manager', 'route_runner',
@@ -2243,7 +2356,7 @@ class SystemLaunchManager:
             'map_server', 'amcl', 'lifecycle_manager',
         ]
         if AMR_MODE == 'sim':
-            patterns.extend(['gz sim', 'parameter_bridge', 'ros_gz_bridge', 'ekf_node', 'robot_state_publisher'])
+            patterns.extend(['rviz2', 'gz sim', 'parameter_bridge', 'ros_gz_bridge', 'ekf_node', 'robot_state_publisher'])
         for pattern in patterns:
             try:
                 subprocess.run(['pkill', '-9', '-f', pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2608,13 +2721,24 @@ class AmrBridgeNode(Node):
             self.path_waypoints = []
         if self.active_place_nav:
             self.active_place_nav['nav_state'] = msg.data
-            if msg.data == 'IDLE' and self.active_place_nav.get('status') == 'NAVIGATING':
+            if msg.data in ('WHEEL_SLIP', 'MAP_MISMATCH', 'ESTOP'):
+                self.active_place_nav['status'] = msg.data
+            elif msg.data == 'IDLE' and self.active_place_nav.get('status') in (
+                'NAVIGATING', 'PLANNING', 'YIELDING', 'RECOVERY', 'DETOURING', 'RE_ROUTING'
+            ):
                 tx = self.active_place_nav.get('target_x')
                 ty = self.active_place_nav.get('target_y')
+                cur_stop = int(self.active_place_nav.get('current_stop') or 1)
+                tot_stops = int(self.active_place_nav.get('total_stops') or 1)
+                is_seq = bool(self.active_place_nav.get('sequence'))
                 if tx is not None and ty is not None:
                     d = math.hypot(self.pose['x'] - tx, self.pose['y'] - ty)
-                    if d < 0.6:
+                    if d < 0.6 and (not is_seq or cur_stop >= tot_stops):
                         self.active_place_nav['status'] = 'ARRIVED'
+                    elif d >= 0.6:
+                        self.active_place_nav['status'] = 'FAILED'
+                else:
+                    self.active_place_nav['status'] = 'FAILED'
 
     def _loc_status_cb(self, msg):
         try:
@@ -2627,6 +2751,8 @@ class AmrBridgeNode(Node):
     def get_dispatch_block_error(self) -> Optional[str]:
         if self._estop_latched or self.nav_state == 'ESTOP':
             return 'E-STOP active. Clear E-STOP before dispatching navigation.'
+        if self.nav_state in ('WHEEL_SLIP', 'MAP_MISMATCH'):
+            return f'Navigation halted by safety fault ({self.nav_state}). Re-localize or clear fault before dispatching.'
         loc = self.localization_status
         if loc and not loc.get('verified', True):
             st = loc.get('status', '')
@@ -2664,7 +2790,20 @@ class AmrBridgeNode(Node):
                 elif st:
                     self.active_place_nav['status'] = st
                 if 'current' in self.mission:
-                    self.active_place_nav['current_stop'] = self.mission['current']
+                    cur = int(self.mission['current'] or 0)
+                    self.active_place_nav['current_stop'] = cur
+                    seq = self.active_place_nav.get('sequence')
+                    if isinstance(seq, list) and 1 <= cur <= len(seq):
+                        stop = seq[cur - 1]
+                        if isinstance(stop, dict):
+                            self.active_place_nav['target_place'] = stop.get(
+                                'place_name', self.active_place_nav.get('target_place')
+                            )
+                            self.active_place_nav['target_node'] = stop.get(
+                                'node_id', self.active_place_nav.get('target_node')
+                            )
+                            self.active_place_nav['target_x'] = stop.get('x', self.active_place_nav.get('target_x'))
+                            self.active_place_nav['target_y'] = stop.get('y', self.active_place_nav.get('target_y'))
                 if 'total' in self.mission:
                     self.active_place_nav['total_stops'] = self.mission['total']
         except Exception:
@@ -2837,7 +2976,7 @@ class AmrBridgeNode(Node):
                         self._nav_cancel_client.call_async(CancelGoal.Request())
                 except Exception:
                     pass
-        elif self.nav_state == 'ESTOP':
+        elif self.nav_state in ('ESTOP', 'WHEEL_SLIP', 'MAP_MISMATCH'):
             self.nav_state = 'IDLE'
 
     def publish_initial_pose(self, x: float, y: float, theta: float):
@@ -2997,12 +3136,12 @@ class AmrBridgeNode(Node):
         # Pre-cache graph for active map
         self.get_graph_data(target_name)
 
-        # Synchronize active graph to mode-appropriate directory for ROS2 route_runner fallback
+        # Synchronize active graph by its own name to mode-appropriate directories without overwriting warehouse_graph.json
         src_graph = _find_map_file(target_name, ('_graph.json', '.json'))
         if src_graph and src_graph.exists():
             for d in _mode_sync_dirs():
                 if d.exists():
-                    dest_graph = _target_in_map_dir(d, "warehouse_graph.json")
+                    dest_graph = _target_in_map_dir(d, src_graph.name)
                     dest_graph.parent.mkdir(parents=True, exist_ok=True)
                     if src_graph.resolve() == dest_graph.resolve():
                         continue
@@ -3318,6 +3457,11 @@ class SystemStartRequest(BaseModel):
     use_rviz: bool = False
     auto_start_pi: bool = False
     stop_pi_on_stop: bool = False
+    use_bt: bool = False
+    enable_ml_perception: bool = False
+    enable_ml_drift: bool = False
+    enable_rl_mppi_tuner: bool = False
+    enable_congestion_aware_routing: bool = False
 
 
 class SystemStopRequest(BaseModel):
@@ -3351,8 +3495,8 @@ class ExtractGraphRequest(BaseModel):
     step_corridor: float = 0.40
     step_medium: float = 0.50
     step_open: float = 0.80
-    use_ml_segmentation: bool = True
-    use_congestion_costs: bool = True
+    use_ml_segmentation: bool = False
+    use_congestion_costs: bool = False
     congestion_weight: float = 1.0
 
 class PlanRouteRequest(BaseModel):
@@ -3477,7 +3621,7 @@ async def post_active_map(req: SetActiveMapRequest):
     if not node:
         return JSONResponse({'ok': False, 'error': 'ROS node not ready'}, status_code=503)
     try:
-        node.set_active_map(req.map_name)
+        await asyncio.to_thread(node.set_active_map, req.map_name)
         return {'ok': True, 'active_map': node.active_map_name}
     except Exception as e:
         return JSONResponse({'ok': False, 'error': str(e)}, status_code=400)
@@ -3508,7 +3652,9 @@ async def post_auto_localize():
     """Trigger zero-prior global scan-matching relocalization on hardware auto_localizer."""
     if node is None:
         return JSONResponse({'ok': False, 'error': 'ROS node not ready'}, status_code=503)
-    res = await asyncio.get_event_loop().run_in_executor(None, node.trigger_auto_relocalization)
+    res = await asyncio.to_thread(node.trigger_auto_relocalization)
+    if res.get('ok') and node.nav_state == 'MAP_MISMATCH':
+        node.nav_state = 'IDLE'
     if not res.get('ok'):
         return JSONResponse(res, status_code=400)
     return res
@@ -3539,6 +3685,8 @@ async def post_estop_clear():
 async def post_initial_pose(req: InitialPoseRequest):
     if node:
         node.publish_initial_pose(req.x, req.y, req.theta)
+        if node.nav_state == 'MAP_MISMATCH':
+            node.nav_state = 'IDLE'
     return {'ok': True}
 
 @app.post('/api/goal_sequence')
@@ -3615,7 +3763,8 @@ async def get_mapping_status():
 @app.post('/api/mapping/start')
 async def post_mapping_start(req: StartMappingRequest = StartMappingRequest()):
     target_name = (req.map_name or mapping_mgr.map_name or _default_mapping_name_for_mode(AMR_MODE)).strip()
-    res = mapping_mgr.start(
+    res = await asyncio.to_thread(
+        mapping_mgr.start,
         map_name=target_name,
         world=req.world,
         run_explore=req.run_explore,
@@ -3639,7 +3788,7 @@ async def post_mapping_start(req: StartMappingRequest = StartMappingRequest()):
 @app.post('/api/mapping/stop')
 async def post_mapping_stop(req: Optional[MappingStopRequest] = Body(default=None)):
     stop_pi = req.stop_pi if req is not None else None
-    stop_res = mapping_mgr.stop(stop_pi=stop_pi)
+    stop_res = await asyncio.to_thread(mapping_mgr.stop, stop_pi=stop_pi)
     has_map = node._has_live_map if node else False
     map_info = node.get_live_map_info() if node else {}
     return {'ok': True, 'pi_stopped': bool(stop_res.get('pi_stopped')), 'mapping': mapping_mgr.get_status(has_map, map_info, ros_node=node)}
@@ -3647,7 +3796,7 @@ async def post_mapping_stop(req: Optional[MappingStopRequest] = Body(default=Non
 @app.post('/api/mapping/redo')
 async def post_mapping_redo(req: Optional[MappingStopRequest] = Body(default=None)):
     stop_pi = req.stop_pi if req is not None else None
-    mapping_mgr.redo(stop_pi=stop_pi)
+    await asyncio.to_thread(mapping_mgr.redo, stop_pi=stop_pi)
     has_map = node._has_live_map if node else False
     map_info = node.get_live_map_info() if node else {}
     return {'ok': True, 'mapping': mapping_mgr.get_status(has_map, map_info, ros_node=node)}
@@ -3819,7 +3968,8 @@ async def post_extract_graph(req: ExtractGraphRequest = ExtractGraphRequest()):
         return JSONResponse({'error': f'Map YAML file not found for "{target_name}"'}, status_code=404)
 
     try:
-        report = graph_extractor.extract_graph(
+        report = await asyncio.to_thread(
+            graph_extractor.extract_graph,
             str(yaml_path),
             robot_radius=req.robot_radius,
             safety_margin=req.safety_margin,
@@ -3846,13 +3996,6 @@ async def post_extract_graph(req: ExtractGraphRequest = ExtractGraphRequest()):
                         shutil.copy2(json_p, dest_named)
                     except Exception as e:
                         print(f"[bridge] Note: Could not copy {json_p.name} to {sync_dir}: {e}")
-                dest_wh = _target_in_map_dir(sync_dir, "warehouse_graph.json")
-                dest_wh.parent.mkdir(parents=True, exist_ok=True)
-                if json_p.resolve() != dest_wh.resolve():
-                    try:
-                        shutil.copy2(json_p, dest_wh)
-                    except Exception as e:
-                        print(f"[bridge] Note: Could not copy warehouse_graph.json to {sync_dir}: {e}")
                 if places_p.exists():
                     dest_places = _target_in_map_dir(sync_dir, places_p.name)
                     dest_places.parent.mkdir(parents=True, exist_ok=True)
@@ -3864,7 +4007,7 @@ async def post_extract_graph(req: ExtractGraphRequest = ExtractGraphRequest()):
 
         if AMR_MODE == 'hardware' and 'pi_remote_mgr' in globals():
             sync_files = [p for p in (json_p, vis_p) if p and p.exists()]
-            sync_res = pi_remote_mgr.sync_maps_to_pi(sync_files, AMR_PI_IP)
+            sync_res = await asyncio.to_thread(pi_remote_mgr.sync_maps_to_pi, sync_files, AMR_PI_IP)
             report['pi_synced'] = bool(sync_res.get('ok'))
             if not sync_res.get('ok'):
                 report['pi_sync_error'] = sync_res.get('error')
@@ -4297,7 +4440,7 @@ async def post_save_named_places(req: SavePlacesRequest):
 
     pi_synced = None
     if AMR_MODE == 'hardware' and 'pi_remote_mgr' in globals():
-        pi_res = pi_remote_mgr.sync_maps_to_pi(sync_paths, AMR_PI_IP)
+        pi_res = await asyncio.to_thread(pi_remote_mgr.sync_maps_to_pi, sync_paths, AMR_PI_IP)
         pi_synced = bool(pi_res.get('ok'))
 
     if node and hasattr(node, '_cached_graphs') and target_name in node._cached_graphs:
@@ -4633,17 +4776,23 @@ async def post_system_start(req: SystemStartRequest = SystemStartRequest()):
     curr_map = (req.map_name or (node.active_map_name if node else None) or _default_map_for_mode(AMR_MODE)).strip()
     if node and not _find_map_file(curr_map, ('.yaml', '_graph.json', '.png', '.pgm')):
         return JSONResponse({'ok': False, 'error': f"Map '{curr_map}' not found on disk."}, status_code=404)
-    res = system_mgr.start(
+    res = await asyncio.to_thread(
+        system_mgr.start,
         map_name=curr_map,
         world=req.world,
         headless=req.headless,
         use_rviz=req.use_rviz,
         auto_start_pi=req.auto_start_pi,
         stop_pi_on_stop=req.stop_pi_on_stop,
+        use_bt=req.use_bt,
+        enable_ml_perception=req.enable_ml_perception,
+        enable_ml_drift=req.enable_ml_drift,
+        enable_rl_mppi_tuner=req.enable_rl_mppi_tuner,
+        enable_congestion_aware_routing=req.enable_congestion_aware_routing,
     )
     if res.get('ok') and node:
         try:
-            node.set_active_map(curr_map)
+            await asyncio.to_thread(node.set_active_map, curr_map)
         except Exception as e:
             logger.warning(f"[post_system_start] set_active_map warning for {curr_map}: {e}")
     return res
@@ -4653,7 +4802,7 @@ async def post_system_start(req: SystemStartRequest = SystemStartRequest()):
 async def post_system_stop(req: Optional[SystemStopRequest] = Body(default=None)):
     """Stop the full AMR navigation stack cleanly (optionally stops Pi hardware stack via SSH)."""
     stop_pi = req.stop_pi if req is not None else None
-    return system_mgr.stop(stop_pi=stop_pi)
+    return await asyncio.to_thread(system_mgr.stop, stop_pi=stop_pi)
 
 
 @app.get('/api/system/status')
@@ -4665,7 +4814,7 @@ async def get_system_status():
 @app.get('/api/hardware/pi/status')
 async def get_pi_hardware_status(force: bool = True):
     """Check Raspberry Pi SSH reachability and ./start_hardware.sh process state."""
-    return pi_remote_mgr.check_status(AMR_PI_IP, force=force)
+    return await asyncio.to_thread(pi_remote_mgr.check_status, AMR_PI_IP, force=force)
 
 
 @app.post('/api/hardware/pi/start')
@@ -4673,7 +4822,7 @@ async def post_pi_hardware_start():
     """Optionally start ./start_hardware.sh on the Raspberry Pi via passwordless SSH."""
     if AMR_MODE != 'hardware':
         return JSONResponse({'ok': False, 'error': 'Switch to HARDWARE mode before starting Pi hardware.'}, status_code=400)
-    res = pi_remote_mgr.start_hardware(AMR_PI_IP)
+    res = await asyncio.to_thread(pi_remote_mgr.start_hardware, AMR_PI_IP)
     status_code = 200 if res.get('ok') else 500
     return JSONResponse(res, status_code=status_code)
 
@@ -4683,7 +4832,7 @@ async def post_pi_hardware_stop():
     """Stop ./start_hardware.sh and its hardware ROS 2 nodes cleanly on the Raspberry Pi via SSH."""
     if AMR_MODE != 'hardware':
         return JSONResponse({'ok': False, 'error': 'Switch to HARDWARE mode before stopping Pi hardware.'}, status_code=400)
-    res = pi_remote_mgr.stop_hardware(AMR_PI_IP)
+    res = await asyncio.to_thread(pi_remote_mgr.stop_hardware, AMR_PI_IP)
     status_code = 200 if res.get('ok') else 500
     return JSONResponse(res, status_code=status_code)
 
@@ -4691,7 +4840,7 @@ async def post_pi_hardware_stop():
 @app.get('/api/hardware/pi/logs')
 async def get_pi_hardware_logs(lines: int = 60):
     """Fetch recent lines of ~/AMR/logs/pi_hardware_latest.log from the Raspberry Pi."""
-    return pi_remote_mgr.get_logs(AMR_PI_IP, lines=lines)
+    return await asyncio.to_thread(pi_remote_mgr.get_logs, AMR_PI_IP, lines=lines)
 
 
 @app.post('/api/gui/launch')

@@ -60,7 +60,7 @@ class AMRIMUNode(Node):
         self.declare_parameter('rate', 50.0)
         self.declare_parameter('calibrate_gyro', True)
         self.declare_parameter('invert_gyro_z', True)
-        self.declare_parameter('gyro_deadband', 0.05)
+        self.declare_parameter('gyro_deadband', 0.005)
 
         self.bus_num = self.get_parameter('i2c_bus').value
         self.addr = self.get_parameter('i2c_address').value
@@ -106,8 +106,12 @@ class AMRIMUNode(Node):
             self.bus.write_byte_data(self.addr, REG_PWR_MGMT_1, 0x00)
             time.sleep(0.05)
 
-            # Check WHO_AM_I (0x70 for MPU6500, 0x71 for MPU9250)
+            # Check WHO_AM_I (0x68/0x70 for MPU6500, 0x71/0x73/0x74/0x75 for MPU9250/9255)
             wai = self.bus.read_byte_data(self.addr, REG_WHO_AM_I)
+            if wai in (0x00, 0xFF):
+                raise RuntimeError(f"Invalid IMU WHO_AM_I=0x{wai:02X} at 0x{self.addr:02X}")
+            if wai not in (0x68, 0x70, 0x71, 0x73, 0x74, 0x75):
+                self.get_logger().warn(f"Unexpected IMU WHO_AM_I=0x{wai:02X} at 0x{self.addr:02X}")
             self.get_logger().info(f"IMU detected at 0x{self.addr:02X} (WHO_AM_I = 0x{wai:02X})")
 
             # Configure ±2g and ±250°/s
@@ -246,7 +250,7 @@ class AMRIMUNode(Node):
         msg.angular_velocity_covariance = [
             0.01, 0.0,  0.0,
             0.0,  0.01, 0.0,
-            0.0,  0.0,  0.02
+            0.0,  0.0,  0.003
         ]
 
         msg.linear_acceleration.x = ax
@@ -294,7 +298,8 @@ def main(args=None):
         node.get_logger().info("Shutting down AMR IMU Node...")
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':

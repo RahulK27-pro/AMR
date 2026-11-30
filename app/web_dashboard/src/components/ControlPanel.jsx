@@ -205,9 +205,22 @@ export default function ControlPanel({
 
   const navState = telemetry?.nav_state;
   const isEstopActive = navState === 'ESTOP' || Boolean(telemetry?.estop_active);
+  const locStatus = telemetry?.localization_status?.status;
+  const isSafetyFaulted =
+    navState === 'WHEEL_SLIP' ||
+    navState === 'MAP_MISMATCH' ||
+    locStatus === 'MAP_MISMATCH' ||
+    locStatus === 'MAP_MISSING' ||
+    locStatus === 'SCAN_MISSING';
+  const isDispatchBlocked = isEstopActive || isSafetyFaulted;
+  const dispatchLockLabel = isEstopActive
+    ? 'E-STOP LOCKED'
+    : navState === 'WHEEL_SLIP'
+    ? 'WHEEL SLIP HALT'
+    : 'MAP MISMATCH';
 
   const handleDispatchSelectedPlace = async () => {
-    if (isEstopActive) return;
+    if (isDispatchBlocked) return;
     const target = namedPlaces.find((p) => p.id === selectedPlaceId);
     if (!target) return;
     setIsDispatchingPlace(true);
@@ -248,7 +261,7 @@ export default function ControlPanel({
   };
 
   const handleDispatchMission = async () => {
-    if (isEstopActive || selectedNodes.length === 0) return;
+    if (isDispatchBlocked || selectedNodes.length === 0) return;
     if (setControlMode) setControlMode('auto');
     await bridge.sendGoalSequence(selectedNodes);
   };
@@ -577,7 +590,7 @@ export default function ControlPanel({
                 <span style={{ color: '#10b981', fontSize: 11, fontWeight: 600 }}>
                   {mode === 'hardware'
                     ? 'Active (AMCL, Auto-Loc, MPPI)'
-                    : 'Active (Gazebo, Route Runner, BT)'}
+                    : 'Active (Gazebo, Route Runner)'}
                 </span>
               </div>
             )}
@@ -609,6 +622,24 @@ export default function ControlPanel({
                       'MAP_MISMATCH: Live LiDAR scan does not match this floorplan. Switch to the matching map before navigating.')
                   : (telemetry?.obstacle_alert ||
                       'MAP_MISMATCH: Runtime AMCL drift/odometry mismatch detected during navigation. Re-localize or verify wheels before re-dispatching.')}
+                <div className="flex-row mt-xs" style={{ gap: 6, marginTop: 6 }}>
+                  <button
+                    className="btn btn--secondary btn--sm"
+                    onClick={() => bridge.clearEstop()}
+                    style={{ fontSize: 10, padding: '3px 8px' }}
+                  >
+                    Clear Fault
+                  </button>
+                  {mode === 'hardware' && (
+                    <button
+                      className="btn btn--primary btn--sm"
+                      onClick={() => bridge.triggerAutoRelocalization()}
+                      style={{ fontSize: 10, padding: '3px 8px' }}
+                    >
+                      Re-Localize
+                    </button>
+                  )}
+                </div>
               </div>
             )}
             {navState === 'WHEEL_SLIP' && (
@@ -625,6 +656,15 @@ export default function ControlPanel({
                 }}
               >
                 WHEEL_SLIP HALT: Encoders moved while LiDAR scan stayed stationary. Place wheels firmly on the floor before dispatching.
+                <div className="flex-row mt-xs" style={{ gap: 6, marginTop: 6 }}>
+                  <button
+                    className="btn btn--secondary btn--sm"
+                    onClick={() => bridge.clearEstop()}
+                    style={{ fontSize: 10, padding: '3px 8px' }}
+                  >
+                    Clear Fault
+                  </button>
+                </div>
               </div>
             )}
             {!externalRunning && systemState === 'STOPPED' && (
@@ -982,12 +1022,12 @@ export default function ControlPanel({
           <div className="flex-row mt-sm" style={{ gap: 8 }}>
             <button
               className="btn btn--primary btn--full btn--sm"
-              disabled={!selectedPlaceId || isDispatchingPlace || isEstopActive}
+              disabled={!selectedPlaceId || isDispatchingPlace || isDispatchBlocked}
               onClick={handleDispatchSelectedPlace}
-              title={isEstopActive ? 'E-STOP active — clear E-STOP before dispatching' : undefined}
+              title={isDispatchBlocked ? `${dispatchLockLabel} — clear fault or re-localize before dispatching` : undefined}
               style={{ fontWeight: 700, padding: '7px 12px' }}
             >
-              {isEstopActive ? 'E-STOP LOCKED' : isDispatchingPlace ? 'Dispatching...' : 'Dispatch to Station'}
+              {isDispatchBlocked ? dispatchLockLabel : isDispatchingPlace ? 'Dispatching...' : 'Dispatch to Station'}
             </button>
             <button
               className="btn btn--ghost btn--sm"
@@ -1039,12 +1079,12 @@ export default function ControlPanel({
 
         <button
           className="btn btn--success btn--full mt-sm"
-          disabled={selectedNodes.length === 0 || isEstopActive}
+          disabled={selectedNodes.length === 0 || isDispatchBlocked}
           onClick={handleDispatchMission}
-          title={isEstopActive ? 'E-STOP active — clear E-STOP before dispatching' : undefined}
+          title={isDispatchBlocked ? `${dispatchLockLabel} — clear fault or re-localize before dispatching` : undefined}
           style={{ letterSpacing: '0.04em', fontWeight: 700 }}
         >
-          {isEstopActive ? 'E-STOP LOCKED' : `Dispatch Mission Sequence (${selectedNodes.length})`}
+          {isDispatchBlocked ? dispatchLockLabel : `Dispatch Mission Sequence (${selectedNodes.length})`}
         </button>
       </div>
 

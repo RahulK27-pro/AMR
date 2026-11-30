@@ -848,12 +848,12 @@ export default function MappingScreen({
       if (densityPreset === 'hw_room') {
         payload = {
           ...payload,
-          robot_radius: 0.13,
-          safety_margin: 0.07,
-          search_radius: 2.5,
-          step_corridor: 0.28,
-          step_medium: 0.38,
-          step_open: 0.55,
+          robot_radius: 0.135,
+          safety_margin: 0.065,
+          search_radius: 0.85,
+          step_corridor: 0.25,
+          step_medium: 0.35,
+          step_open: 0.45,
         };
       } else if (densityPreset === 'balanced') {
         payload = {

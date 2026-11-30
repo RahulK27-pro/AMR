@@ -65,7 +65,7 @@ def generate_launch_description():
         description='Whether to launch SLAM Toolbox onboard the robot'
     )
     declare_use_ml_ff = DeclareLaunchArgument(
-        'use_ml_feedforward', default_value='true',
+        'use_ml_feedforward', default_value='false',
         description='Whether to enable pure-Python ML residual feedforward in motor drive node'
     )
     declare_ff_model = DeclareLaunchArgument(
@@ -102,11 +102,11 @@ def generate_launch_description():
             'max_pwm_cap': 35.0,
             'min_pivot_pwm': 16.0,
             'max_pivot_pwm': 22.0,
-            'ff_offset': 10.5,
-            'ff_slope': 55.0,
-            'breakaway_pwm': 17.5,
-            'pid_kp': 75.0,
-            'pid_ki': 150.0,
+            'ff_offset': 1.5,
+            'ff_slope': 110.0,
+            'breakaway_pwm': 14.5,
+            'pid_kp': 85.0,
+            'pid_ki': 160.0,
             'odom_rate': 50.0,
             'cmd_vel_timeout': 1.5,
             'publish_tf': False,  # EKF publishes odom -> base_link
@@ -135,7 +135,7 @@ def generate_launch_description():
             'rate': 50.0,
             'calibrate_gyro': True,
             'invert_gyro_z': True,
-            'gyro_deadband': 0.015,
+            'gyro_deadband': 0.005,
             'use_sim_time': False
         }]
     )

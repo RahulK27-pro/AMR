@@ -79,7 +79,8 @@ def extract_drift_features_batch(windows: np.ndarray) -> np.ndarray:
     ds_map_1s = np.hypot(map_x[:, -1] - map_x[:, 0], map_y[:, -1] - map_y[:, 0])
     ds_ekf_1s = np.hypot(ekf_x[:, -1] - ekf_x[:, 0], ekf_y[:, -1] - ekf_y[:, 0])
     disp_diff_1s = np.abs(ds_map_1s - ds_ekf_1s)
-    disp_ratio_1s = np.clip((ds_map_1s + 0.015) / (ds_ekf_1s + 0.015) - 1.0, -1.5, 1.5)
+    raw_disp_ratio_1s = np.clip((ds_map_1s + 0.015) / (ds_ekf_1s + 0.015) - 1.0, -1.5, 1.5)
+    disp_ratio_1s = np.where((ds_ekf_1s < 0.04) & (ds_map_1s < 0.04), 0.0, raw_disp_ratio_1s)
 
     dyaw_map = _wrap_angle(map_yaw[:, -1] - map_yaw[:, 0])
     if win_len >= 2:

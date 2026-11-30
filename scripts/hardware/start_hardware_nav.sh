@@ -60,7 +60,11 @@ fi
 if [ ! -f "$WS_DIR/install/agv_navigation/lib/agv_navigation/route_runner" ]; then
     NEEDS_BUILD=1
 else
-    for pyf in "$WS_DIR"/src/agv_navigation/agv_navigation/*.py "$WS_DIR"/src/agv_navigation/agv_navigation/ml_perception/*.py; do
+    for pyf in "$WS_DIR"/src/agv_navigation/agv_navigation/*.py \
+               "$WS_DIR"/src/agv_navigation/agv_navigation/ml_perception/*.py \
+               "$WS_DIR"/src/agv_navigation/agv_navigation/ml_control/*.py \
+               "$WS_DIR"/src/agv_navigation/agv_navigation/ml_agents/*.py \
+               "$WS_DIR"/src/agv_description/urdf/*; do
         [ -f "$pyf" ] || continue
         if [ "$pyf" -nt "$WS_DIR/install/agv_navigation/lib/agv_navigation/route_runner" ]; then
             NEEDS_BUILD=1
@@ -123,7 +127,7 @@ trap "rm -f $CFG_FILE 2>/dev/null || true" EXIT
 
 # 0. Inter-machine system clock synchronization
 echo "[INFO] Synchronizing system clock with Raspberry Pi ($PI_IP)..."
-if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "sudo date -s '@$(date +%s.%N)'" 2>/dev/null; then
+if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "sudo -n date -s '@$(date +%s.%N)'" 2>/dev/null; then
     echo "  ✅ Clock synchronized successfully with Raspberry Pi!"
 else
     echo "  ⚠️  Could not auto-sync clock over SSH without password."

@@ -9,6 +9,7 @@ ground-truth scenario poses on /ml_pipeline/active_scenario for live dataset lab
 import json
 import math
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -385,6 +386,14 @@ class ObstacleDirectorAgent(Node):
         try:
             if self.pose_bridge_proc and self.pose_bridge_proc.poll() is None:
                 self.pose_bridge_proc.terminate()
+                try:
+                    self.pose_bridge_proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    self.pose_bridge_proc.kill()
+        except Exception:
+            pass
+        try:
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
         except Exception:
             pass
         super().destroy_node()

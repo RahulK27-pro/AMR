@@ -425,7 +425,7 @@ class AmrBridgeService {
 
   // ---- Graph Extraction Pipeline (Phase 3) ----
   async extractGraph(options = {}) {
-    const mapName = options.map_name || 'warehouse_map';
+    const mapName = options.map_name || this._latestTelemetry?.active_map || 'warehouse_map';
     this.emitEvent('info', `Running Graph Roadmap Extraction on "${mapName}"...`);
     try {
       const res = await fetch(`${this.baseUrl}/api/mapping/graph/extract`, {

@@ -12,6 +12,7 @@ import math
 import os
 import subprocess
 import sys
+import threading
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -428,7 +429,7 @@ class DatasetTrainerAgent(Node):
             self.training_started = True
             self._export_live_dataset()
             if self.auto_train:
-                self._run_training_pipeline()
+                threading.Thread(target=self._run_training_pipeline, daemon=True).start()
 
 
 def main(args=None):

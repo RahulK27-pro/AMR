@@ -91,11 +91,11 @@ class AMRHardwareDriveNode(Node):
         self.declare_parameter('max_pwm_cap', 35.0)           # % duty safety ceiling for closed-loop PI
         self.declare_parameter('min_pivot_pwm', 16.0)         # retained for launch compatibility
         self.declare_parameter('max_pivot_pwm', 22.0)         # retained for launch compatibility
-        self.declare_parameter('ff_offset', 10.5)             # % duty kinetic friction offset
-        self.declare_parameter('ff_slope', 55.0)              # % duty per (m/s) feedforward slope
-        self.declare_parameter('breakaway_pwm', 17.5)         # % duty static stiction assist while stationary
-        self.declare_parameter('pid_kp', 75.0)                # % duty per (m/s) error
-        self.declare_parameter('pid_ki', 150.0)               # % duty per m integral error
+        self.declare_parameter('ff_offset', 1.5)              # % duty kinetic friction offset
+        self.declare_parameter('ff_slope', 110.0)             # % duty per (m/s) feedforward slope
+        self.declare_parameter('breakaway_pwm', 14.5)         # % duty static stiction assist while stationary
+        self.declare_parameter('pid_kp', 85.0)                # % duty per (m/s) error
+        self.declare_parameter('pid_ki', 160.0)               # % duty per m integral error
         self.declare_parameter('odom_rate', 50.0)             # Hz
         self.declare_parameter('cmd_vel_timeout', 1.5)        # seconds safety watchdog
         self.declare_parameter('publish_tf', False)           # Set True only if EKF is disabled
@@ -155,6 +155,8 @@ class AMRHardwareDriveNode(Node):
         self.x = 0.0
         self.y = 0.0
         self.theta = 0.0
+        self._wheel_pos_l = 0.0
+        self._wheel_pos_r = 0.0
         self.last_odom_time = self.get_clock().now()
 
         # Watchdog
@@ -164,6 +166,8 @@ class AMRHardwareDriveNode(Node):
         # Closed-loop per-wheel PI + ML residual feedforward state
         self.target_vx = 0.0
         self.target_wz = 0.0
+        self._ramped_vx = 0.0
+        self._ramped_wz = 0.0
         self.target_v_l = 0.0
         self.target_v_r = 0.0
         self.active_duty_l = 0.0
@@ -545,14 +549,32 @@ class AMRHardwareDriveNode(Node):
 
         return duty
 
+    @staticmethod
+    def _ramp_cmd(cur: float, tgt: float, max_step_up: float) -> float:
+        """Rate-limit magnitude increases away from zero; drop/reverse immediately for crisp stops."""
+        if abs(tgt) < 0.005:
+            return 0.0
+        if cur != 0.0 and cur * tgt < 0.0:
+            cur = 0.0
+        if abs(tgt) <= abs(cur):
+            return tgt
+        step = tgt - cur
+        if abs(step) > max_step_up:
+            return cur + math.copysign(max_step_up, step)
+        return tgt
+
     def _apply_closed_loop_motors(self, dt: float, now_sec: float):
         """Run independent L/R wheel PI loops and write GPIO PWM outputs."""
         if abs(self.target_vx) < 0.005 and abs(self.target_wz) < 0.005:
             self.stop_motors()
             return
 
-        v_left = self.target_vx - (self.target_wz * self.L / 2.0)
-        v_right = self.target_vx + (self.target_wz * self.L / 2.0)
+        dt_ctrl = max(0.005, min(0.10, dt))
+        self._ramped_vx = self._ramp_cmd(self._ramped_vx, self.target_vx, 0.8 * dt_ctrl)
+        self._ramped_wz = self._ramp_cmd(self._ramped_wz, self.target_wz, 2.0 * dt_ctrl)
+
+        v_left = self._ramped_vx - (self._ramped_wz * self.L / 2.0)
+        v_right = self._ramped_vx + (self._ramped_wz * self.L / 2.0)
         self.target_v_l = v_left
         self.target_v_r = v_right
 
@@ -560,7 +582,6 @@ class AMRHardwareDriveNode(Node):
         dir_left = 0 if v_left >= 0.0 else 1
         dir_right = 1 if v_right >= 0.0 else 0
 
-        dt_ctrl = max(0.005, min(0.10, dt))
         duty_left = self._compute_wheel_duty('left', v_left, dt_ctrl)
         duty_right = self._compute_wheel_duty('right', v_right, dt_ctrl)
 
@@ -586,6 +607,8 @@ class AMRHardwareDriveNode(Node):
     def stop_motors(self):
         self.target_vx = 0.0
         self.target_wz = 0.0
+        self._ramped_vx = 0.0
+        self._ramped_wz = 0.0
         self.target_v_l = 0.0
         self.target_v_r = 0.0
         self.active_duty_l = 0.0
@@ -594,6 +617,7 @@ class AMRHardwareDriveNode(Node):
             st['integ'] = 0.0
             st['prev_sign'] = 0
             st['prev_target_v'] = 0.0
+            st['slow_integ_bias'] = 0.0
             st['last_ff'] = 0.0
         if self.mock_mode or self.chip is None:
             return
@@ -628,13 +652,8 @@ class AMRHardwareDriveNode(Node):
             return
 
         self._watchdog_stopped = False
-        was_idle = (self.active_duty_l == 0.0 and self.active_duty_r == 0.0)
         self.target_vx = vx
         self.target_wz = wz
-
-        # Apply immediately when waking from idle; ongoing ticks are regulated at 50 Hz in update_odometry
-        if was_idle:
-            self._apply_closed_loop_motors(0.02, now.nanoseconds / 1e9)
 
     # ── 50 Hz Odometry & Watchdog Loop ─────────────────────────────────────
     def update_odometry(self):
@@ -742,23 +761,25 @@ class AMRHardwareDriveNode(Node):
             0.0,   0.0,   1e6, 0.0, 0.0, 0.0,
             0.0,   0.0,   0.0, 1e6, 0.0, 0.0,
             0.0,   0.0,   0.0, 0.0, 1e6, 0.0,
-            0.0,   0.0,   0.0, 0.0, 0.0, 0.01
+            0.0,   0.0,   0.0, 0.0, 0.0, 0.06
         ]
 
         self.odom_pub.publish(odom)
 
         # Broadcast JointState so robot_state_publisher articulates wheel transforms in RViz
+        self._wheel_pos_l += (d_center - delta_theta * self.L * 0.5) / self.r
+        self._wheel_pos_r += (d_center + delta_theta * self.L * 0.5) / self.r
         js = JointState()
         js.header.stamp = current_time.to_msg()
         js.header.frame_id = self.base_frame
         js.name = ['left_wheel_joint', 'right_wheel_joint']
         js.position = [
-            (cur_l / self.ticks_per_rev) * 2.0 * math.pi,
-            (cur_r / self.ticks_per_rev) * 2.0 * math.pi
+            self._wheel_pos_l,
+            self._wheel_pos_r,
         ]
         js.velocity = [
-            (d_left / dt_ctrl) / self.r,
-            (d_right / dt_ctrl) / self.r
+            v_l_meas / self.r,
+            v_r_meas / self.r,
         ]
         self.joint_pub.publish(js)
 

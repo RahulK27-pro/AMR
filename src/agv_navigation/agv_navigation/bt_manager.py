@@ -63,6 +63,9 @@ class PlanTopologicalPath(py_trees.behaviour.Behaviour):
             msg.header.stamp = self.node.get_clock().now().to_msg()
             msg.pose.position.x = next_goal[0]
             msg.pose.position.y = next_goal[1]
+            msg.pose.orientation.w = 1.0
+            now_sec = self.node.get_clock().now().nanoseconds / 1e9
+            self.blackboard.set("awaiting_start_until", now_sec + 1.5)
             self.blackboard.get("goal_pub").publish(msg)
 
         if self.blackboard.get("current_goal") is not None:
@@ -82,12 +85,13 @@ class ExecuteMPPINavigation(py_trees.behaviour.Behaviour):
 
         if status in ["NAVIGATING", "YIELDING", "PLANNING", "DETOURING", "RE_ROUTING", "RECOVERY", "ESTOP"]:
             return py_trees.common.Status.RUNNING
-        elif status in ["WHEEL_SLIP", "MAP_MISMATCH"]:
+        elif status in ["WHEEL_SLIP", "MAP_MISMATCH", "OBSTACLE_BLOCKED"]:
             self.node.get_logger().error(
                 f"BT Orchestrator: Safety fault '{status}' reported — aborting mission and halting safely (skipping blind recovery)."
             )
             self.blackboard.set("current_goal", None)
             self.blackboard.set("goal_queue", [])
+            self.blackboard.set("awaiting_start_until", 0.0)
             cmd_pub = self.blackboard.get("cmd_pub")
             if cmd_pub is not None:
                 cmd_pub.publish(Twist())
@@ -97,11 +101,21 @@ class ExecuteMPPINavigation(py_trees.behaviour.Behaviour):
                 self.node.get_logger().info("BT Orchestrator: Mission cancelled — clearing active goals.")
                 self.blackboard.set("current_goal", None)
                 self.blackboard.set("goal_queue", [])
+                self.blackboard.set("awaiting_start_until", 0.0)
+            return py_trees.common.Status.SUCCESS
+        elif status == "IDLE" and self.blackboard.get("current_goal") is not None:
+            now_sec = self.node.get_clock().now().nanoseconds / 1e9
+            if now_sec < self.blackboard.get("awaiting_start_until", 0.0):
+                return py_trees.common.Status.RUNNING
+            self.node.get_logger().info("BT Orchestrator: Waypoint navigation complete.")
+            self.blackboard.set("current_goal", None)
+            self.blackboard.set("awaiting_start_until", 0.0)
             return py_trees.common.Status.SUCCESS
         elif status in ["MISSION_COMPLETE", "IDLE", "ARRIVED"]:
             if self.blackboard.get("current_goal") is not None:
                 self.node.get_logger().info("BT Orchestrator: Waypoint navigation complete.")
                 self.blackboard.set("current_goal", None)
+                self.blackboard.set("awaiting_start_until", 0.0)
             return py_trees.common.Status.SUCCESS
         else:
             self.node.get_logger().warn(f"BT Orchestrator: Unexpected navigation status '{status}'.")
@@ -225,6 +239,14 @@ class BTManagerNode(Node):
             if not isinstance(node_ids, list):
                 self.get_logger().error("BT Manager: /goal_sequence payload must be a JSON array of node IDs.")
                 return
+            if len(node_ids) == 0:
+                self.get_logger().info("BT Manager: Empty /goal_sequence received — cancelling mission.")
+                self.blackboard.set("goal_queue", [])
+                self.blackboard.set("current_goal", None)
+                self.blackboard.set("awaiting_start_until", 0.0)
+                self.blackboard.set("mission_status", "CANCELLED")
+                self.cmd_pub.publish(Twist())
+                return
 
             coords = []
             unknown = []
@@ -255,7 +277,10 @@ class BTManagerNode(Node):
     def progress_cb(self, msg):
         try:
             data = json.loads(msg.data)
-            self.blackboard.set("mission_status", data.get("state", "IDLE"))
+            state = data.get("state", "IDLE")
+            self.blackboard.set("mission_status", state)
+            if state != "IDLE":
+                self.blackboard.set("awaiting_start_until", 0.0)
         except Exception:
             pass
 

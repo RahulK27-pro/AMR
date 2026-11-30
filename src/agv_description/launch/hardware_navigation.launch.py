@@ -55,6 +55,11 @@ def launch_setup(context, *args, **kwargs):
     map_input = LaunchConfiguration('map').perform(context).strip()
     use_rviz_val = LaunchConfiguration('use_rviz').perform(context).strip().lower() in ('true', '1')
     use_bt_val = LaunchConfiguration('use_bt').perform(context).strip().lower() in ('true', '1')
+    auto_localize_val = LaunchConfiguration('auto_localize').perform(context).strip().lower() in ('true', '1')
+    enable_ml_perception_val = LaunchConfiguration('enable_ml_perception').perform(context).strip().lower() in ('true', '1')
+    enable_ml_drift_val = LaunchConfiguration('enable_ml_drift').perform(context).strip().lower() in ('true', '1')
+    enable_rl_mppi_tuner_val = LaunchConfiguration('enable_rl_mppi_tuner').perform(context).strip().lower() in ('true', '1')
+    enable_congestion_val = LaunchConfiguration('enable_congestion_aware_routing').perform(context).strip().lower() in ('true', '1')
     init_x = float(LaunchConfiguration('initial_pose_x').perform(context).strip() or 0.0)
     init_y = float(LaunchConfiguration('initial_pose_y').perform(context).strip() or 0.0)
     init_yaw = float(LaunchConfiguration('initial_pose_yaw').perform(context).strip() or 0.0)
@@ -236,7 +241,7 @@ def launch_setup(context, *args, **kwargs):
                 parameters=[{
                     'map_name': map_stem,
                     'use_sim_time': False,
-                    'auto_on_startup': True,
+                    'auto_on_startup': (not has_manual_init) and auto_localize_val,
                 }],
                 output='screen',
             )
@@ -264,8 +269,12 @@ def launch_setup(context, *args, **kwargs):
                     'accel_lim_w': 1.20,
                     'kp_heading': 1.20,
                     'safe_standoff': 0.30,
-                    'critical_proximity': 0.10,
+                    'critical_proximity': 0.18,
                     'goal_arrival_tolerance': 0.08,
+                    'enable_ml_perception': enable_ml_perception_val,
+                    'enable_ml_drift': enable_ml_drift_val,
+                    'enable_rl_mppi_tuner': enable_rl_mppi_tuner_val,
+                    'enable_congestion_aware_routing': enable_congestion_val,
                 }],
                 output='screen',
             )
@@ -354,6 +363,31 @@ def generate_launch_description():
             'use_bt',
             default_value='false',
             description='Whether to launch Behavior Tree orchestrator (bt_manager)'
+        ),
+        DeclareLaunchArgument(
+            'auto_localize',
+            default_value='true',
+            description='Whether auto_localizer runs on startup when no manual initial pose is set'
+        ),
+        DeclareLaunchArgument(
+            'enable_ml_perception',
+            default_value='false',
+            description='Enable ML dynamic obstacle classifier and predictor'
+        ),
+        DeclareLaunchArgument(
+            'enable_ml_drift',
+            default_value='false',
+            description='Enable runtime ML drift/slip speed derating'
+        ),
+        DeclareLaunchArgument(
+            'enable_rl_mppi_tuner',
+            default_value='false',
+            description='Enable RL MPPI adaptive weight tuner'
+        ),
+        DeclareLaunchArgument(
+            'enable_congestion_aware_routing',
+            default_value='false',
+            description='Enable ML/historical congestion edge cost multipliers'
         ),
         DeclareLaunchArgument(
             'initial_pose_x',
