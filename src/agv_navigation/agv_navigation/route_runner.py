@@ -713,13 +713,13 @@ class RouteRunner(Node):
         except Exception as e:
             self.get_logger().warn(f"[MAP_MASK] Error parsing /map: {e}")
 
-    def is_near_static_wall(self, x, y):
-        """Returns True if world coordinate (x, y) lies on or within <= 0.14m of static environment geometry."""
+    def is_near_static_wall(self, x, y, margin_m=0.18):
+        """Returns True if world coordinate (x, y) lies on or within margin_m of static environment geometry."""
         if self._static_wall_edt is not None:
             gx = int((x - self.static_map_origin_x) / self.static_map_resolution)
             gy = int((y - self.static_map_origin_y) / self.static_map_resolution)
             if 0 <= gx < self.static_map_width and 0 <= gy < self.static_map_height:
-                return bool(self._static_wall_edt[gy, gx] <= 0.14)
+                return bool(self._static_wall_edt[gy, gx] <= float(margin_m))
             return True  # Outside map bounds is treated as non-traversable
         if self.static_wall_mask is None:
             return False
@@ -1481,22 +1481,217 @@ class RouteRunner(Node):
                 lead_out.append((lx, ly, lead_out_th))
         return lead_out
 
-    def _set_node_path_plan(self, node_path, start_node, goal_x, goal_y):
-        """Assemble densified trajectory with lead-in/lead-out and reset tracking indices."""
-        self.node_path = node_path
-        base_plan = self.densify_path(self.node_path, step_m=0.15)
-        next_node = node_path[1] if len(node_path) >= 2 else None
-        lead_in = self._build_lead_in(start_node, next_node=next_node)
-        end_node = node_path[-1] if node_path else self.target_node
-        lead_out = self._build_lead_out(end_node, goal_x, goal_y) if goal_x is not None else []
-        self.path_plan = lead_in + base_plan + lead_out
+    def _collect_avoid_zones(self, extra_avoid=None):
+        """Collect active avoidance discs [(x, y, radius), ...] for static path pruning."""
+        zones = [(float(h['pos'][0]), float(h['pos'][1]), float(h['radius'])) for h in self.hazard_zones]
+        if extra_avoid:
+            for item in extra_avoid:
+                zones.append((float(item[0]), float(item[1]), float(item[2])))
+        if len(self.obstacles) > 0:
+            step = max(1, len(self.obstacles) // 180)
+            for p in self.obstacles[::step]:
+                if self.static_wall_mask is not None and self.is_near_static_wall(p[0], p[1]):
+                    continue
+                if math.hypot(p[0] - self.current_x, p[1] - self.current_y) < 3.0:
+                    zones.append((float(p[0]), float(p[1]), 0.24))
+        return zones
 
-        if len(lead_in) == 0 and len(self.path_plan) > 1:
-            search_end = min(len(self.path_plan), 10)
-            dists = [math.hypot(self.path_plan[k][0] - self.current_x, self.path_plan[k][1] - self.current_y) for k in range(search_end)]
-            self.current_target_index = int(np.argmin(dists))
-        else:
-            self.current_target_index = 0
+    def _is_segment_clear_static(self, x1, y1, x2, y2, min_clearance_m=0.19, avoid_zones=None):
+        """Check whether segment (x1, y1)->(x2, y2) stays >= min_clearance_m from mapped walls and avoids obstacles."""
+        if self._static_wall_edt is not None:
+            dist = math.hypot(x2 - x1, y2 - y1)
+            n_steps = max(2, int(math.ceil(dist / 0.03)))
+            ts = np.linspace(0.0, 1.0, n_steps + 1)
+            xs = x1 + ts * (x2 - x1)
+            ys = y1 + ts * (y2 - y1)
+            gxs = ((xs - self.static_map_origin_x) / self.static_map_resolution).astype(int)
+            gys = ((ys - self.static_map_origin_y) / self.static_map_resolution).astype(int)
+            in_bounds = (
+                (gxs >= 0) & (gxs < self.static_map_width)
+                & (gys >= 0) & (gys < self.static_map_height)
+            )
+            if not np.all(in_bounds):
+                return False
+            if np.any(self._static_wall_edt[gys, gxs] < float(min_clearance_m)):
+                return False
+
+        if avoid_zones:
+            for cx, cy, cr in avoid_zones:
+                if self._dist_point_to_segment(cx, cy, x1, y1, x2, y2) < cr:
+                    return False
+        return True
+
+    def _path_total_cost(self, node_path):
+        """Sum effective edge weights along a topological node path."""
+        if not node_path or len(node_path) <= 1:
+            return 0.0
+        now = self._now_sec()
+        total = 0.0
+        for u, v in zip(node_path[:-1], node_path[1:]):
+            w_best = None
+            if u in self.map_data:
+                for edge in self.map_data[u]["edges"]:
+                    if edge["to_node"] == v:
+                        w = self._effective_edge_weight(u, edge, now)
+                        if w_best is None or w < w_best:
+                            w_best = w
+            total += w_best if w_best is not None else math.hypot(
+                self.map_data[v]["x"] - self.map_data[u]["x"],
+                self.map_data[v]["y"] - self.map_data[u]["y"],
+            )
+        return total
+
+    def _plan_best_node_path(
+        self,
+        target_node,
+        blocked_nodes=None,
+        blocked_edges=None,
+        ox=None,
+        oy=None,
+        safe_radius=0.32,
+        exclude_same_node=False,
+    ):
+        """Select optimal start node + Dijkstra path minimizing (approach + heading turn + graph cost)."""
+        blocked_nodes = blocked_nodes or set()
+        blocked_edges = blocked_edges or set()
+        if not target_node or target_node not in self.map_data:
+            return [], None
+
+        cands = []
+        for max_r in (1.0, 1.6):
+            for nid, data in self.map_data.items():
+                if nid in blocked_nodes:
+                    continue
+                if exclude_same_node and nid == target_node:
+                    continue
+                dist = math.hypot(data["x"] - self.current_x, data["y"] - self.current_y)
+                if dist > max_r:
+                    continue
+                if ox is not None and oy is not None:
+                    if self._dist_point_to_segment(ox, oy, self.current_x, self.current_y, data["x"], data["y"]) < safe_radius:
+                        continue
+                if any(
+                    self._dist_point_to_segment(h['pos'][0], h['pos'][1], self.current_x, self.current_y, data["x"], data["y"]) < h['radius']
+                    for h in self.hazard_zones
+                ):
+                    continue
+                cands.append((dist, nid))
+            if cands:
+                break
+
+        if not cands:
+            fb = self.find_best_reroute_start_node(self.current_x, self.current_y, self.current_yaw, blocked_nodes)
+            if not fb:
+                fb = self.find_closest_node(self.current_x, self.current_y)
+            if fb and (not exclude_same_node or fb != target_node):
+                d_fb = math.hypot(self.map_data[fb]["x"] - self.current_x, self.map_data[fb]["y"] - self.current_y)
+                cands = [(d_fb, fb)]
+
+        if self._static_wall_edt is not None and len(cands) > 1:
+            wall_clear = [
+                (d, nid) for (d, nid) in cands
+                if self._is_segment_clear_static(
+                    self.current_x, self.current_y,
+                    self.map_data[nid]["x"], self.map_data[nid]["y"],
+                    min_clearance_m=0.16,
+                )
+            ]
+            if wall_clear:
+                cands = wall_clear
+
+        best_score = float('inf')
+        best_path = []
+        best_start = None
+        for d_to_s, s_node in cands:
+            path = self.calculate_dijkstra_avoiding(s_node, target_node, blocked_nodes, blocked_edges)
+            if not path or (exclude_same_node and len(path) <= 1):
+                continue
+            ref_nid = s_node if (d_to_s > 0.10 or len(path) < 2) else path[1]
+            ang = math.atan2(
+                self.map_data[ref_nid]["y"] - self.current_y,
+                self.map_data[ref_nid]["x"] - self.current_x,
+            )
+            turn_rad = abs(math.atan2(math.sin(ang - self.current_yaw), math.cos(ang - self.current_yaw)))
+            score = d_to_s + 0.15 * turn_rad + self._path_total_cost(path)
+            if score < best_score:
+                best_score = score
+                best_path = path
+                best_start = s_node
+        return best_path, best_start
+
+    def _set_node_path_plan(self, node_path, start_node, goal_x, goal_y, extra_avoid=None):
+        """Assemble densified trajectory with LoS string-pulling when static wall EDT is available."""
+        if (
+            self._static_wall_edt is None
+            or len(node_path) == 0
+            or getattr(self, "enable_congestion_aware_routing", False)
+        ):
+            self.node_path = node_path
+            base_plan = self.densify_path(self.node_path, step_m=0.15)
+            next_node = node_path[1] if len(node_path) >= 2 else None
+            lead_in = self._build_lead_in(start_node, next_node=next_node)
+            end_node = node_path[-1] if node_path else self.target_node
+            lead_out = self._build_lead_out(end_node, goal_x, goal_y) if goal_x is not None else []
+            self.path_plan = lead_in + base_plan + lead_out
+
+            if len(lead_in) == 0 and len(self.path_plan) > 1:
+                search_end = min(len(self.path_plan), 10)
+                dists = [math.hypot(self.path_plan[k][0] - self.current_x, self.path_plan[k][1] - self.current_y) for k in range(search_end)]
+                self.current_target_index = int(np.argmin(dists))
+            else:
+                self.current_target_index = 0
+            self._visited_plan_nodes = set()
+            self._is_pivoting = False
+            return
+
+        anchors = [((self.current_x, self.current_y), None)]
+        for nid in node_path:
+            if nid in self.map_data:
+                anchors.append(((self.map_data[nid]["x"], self.map_data[nid]["y"]), nid))
+        if goal_x is not None and goal_y is not None:
+            anchors.append(((goal_x, goal_y), None))
+
+        avoid_zones = self._collect_avoid_zones(extra_avoid=extra_avoid)
+        pruned = [anchors[0]]
+        i = 0
+        while i < len(anchors) - 1:
+            next_i = i + 1
+            x1, y1 = anchors[i][0]
+            for j in range(len(anchors) - 1, i + 1, -1):
+                x2, y2 = anchors[j][0]
+                if self._is_segment_clear_static(x1, y1, x2, y2, min_clearance_m=0.19, avoid_zones=avoid_zones):
+                    next_i = j
+                    break
+            pruned.append(anchors[next_i])
+            i = next_i
+
+        surviving_nodes = [nid for (_, nid) in pruned if nid is not None]
+        self.node_path = surviving_nodes if surviving_nodes else [node_path[-1]]
+
+        dense = []
+        for idx in range(len(pruned) - 1):
+            x1, y1 = pruned[idx][0]
+            x2, y2 = pruned[idx + 1][0]
+            seg_len = math.hypot(x2 - x1, y2 - y1)
+            if seg_len < 1e-4:
+                continue
+            seg_th = math.atan2(y2 - y1, x2 - x1)
+            n_steps = max(1, int(math.ceil(seg_len / 0.10)))
+            for k in range(1, n_steps + 1):
+                t = k / float(n_steps)
+                dense.append((x1 + t * (x2 - x1), y1 + t * (y2 - y1), seg_th))
+
+        if not dense and goal_x is not None and goal_y is not None:
+            th = math.atan2(goal_y - self.current_y, goal_x - self.current_x)
+            dense = [(goal_x, goal_y, th)]
+
+        for k in range(len(dense) - 1):
+            x1, y1, _ = dense[k]
+            x2, y2, _ = dense[k + 1]
+            dense[k] = (x1, y1, math.atan2(y2 - y1, x2 - x1))
+
+        self.path_plan = dense
+        self.current_target_index = 0
         self._visited_plan_nodes = set()
         self._is_pivoting = False
 
@@ -1555,19 +1750,28 @@ class RouteRunner(Node):
 
         self.get_logger().info(f"Snapping to nodes: Start={start_node}, Target={self.target_node}")
 
-        if start_node == self.target_node:
-            dist_direct = math.hypot(goal_x - self.current_x, goal_y - self.current_y)
-            if dist_direct < self.goal_arrival_tolerance:
-                self.get_logger().info(f"[BRAIN] Already at target destination ({dist_direct:.3f}m < {self.goal_arrival_tolerance:.2f}m). Arrival complete.")
-                self.state = "IDLE"
-                self._restore_nominal_mppi_params()
-                self.mppi_tuner.reset()
-                self._stop_robot()
-                self._publish_agv_state("ARRIVED")
-                return
+        dist_direct = math.hypot(goal_x - self.current_x, goal_y - self.current_y)
+        if dist_direct < self.goal_arrival_tolerance:
+            self.get_logger().info(f"[BRAIN] Already at target destination ({dist_direct:.3f}m < {self.goal_arrival_tolerance:.2f}m). Arrival complete.")
+            self.state = "IDLE"
+            self._restore_nominal_mppi_params()
+            self.mppi_tuner.reset()
+            self._stop_robot()
+            self._publish_agv_state("ARRIVED")
+            return
+
+        avoid_zones = self._collect_avoid_zones()
+        use_smart_planner = not getattr(self, "enable_congestion_aware_routing", False)
+        direct_clear = (
+            use_smart_planner
+            and self._static_wall_edt is not None
+            and dist_direct <= 2.5
+            and self._is_segment_clear_static(self.current_x, self.current_y, goal_x, goal_y, min_clearance_m=0.19, avoid_zones=avoid_zones)
+        )
+        if direct_clear or (start_node == self.target_node and (not use_smart_planner or self._static_wall_edt is None or self._is_segment_clear_static(self.current_x, self.current_y, goal_x, goal_y, min_clearance_m=0.16))):
             num_pts = max(3, int(math.ceil(dist_direct / 0.08)))
             direct_th = math.atan2(goal_y - self.current_y, goal_x - self.current_x)
-            self.node_path = [start_node]
+            self.node_path = [self.target_node] if self.target_node else [start_node]
             self.path_plan = [
                 (self.current_x + (k / float(num_pts)) * (goal_x - self.current_x),
                  self.current_y + (k / float(num_pts)) * (goal_y - self.current_y),
@@ -1576,15 +1780,22 @@ class RouteRunner(Node):
             ]
             self.current_target_index = 0
             self._visited_plan_nodes = set()
+            self._is_pivoting = False
         else:
-            node_path = self.calculate_dijkstra(start_node, self.target_node)
+            if use_smart_planner:
+                node_path, chosen_start = self._plan_best_node_path(self.target_node, exclude_same_node=False)
+            else:
+                node_path, chosen_start = [], start_node
+            if not node_path:
+                node_path = self.calculate_dijkstra(start_node, self.target_node)
+                chosen_start = start_node
 
             if not node_path:
                 self.state = "IDLE"
                 self._publish_agv_state("IDLE")
                 return
 
-            self._set_node_path_plan(node_path, start_node, goal_x, goal_y)
+            self._set_node_path_plan(node_path, chosen_start or start_node, goal_x, goal_y)
 
         self.get_logger().info(
             f"Active Plan: {self.node_path} ({len(self.path_plan)} waypoints, "
@@ -1746,6 +1957,8 @@ class RouteRunner(Node):
 
         ox = float(np.mean(cluster_pts[:, 0]))
         oy = float(np.mean(cluster_pts[:, 1]))
+        if self.static_wall_mask is not None and self.is_near_static_wall(ox, oy, margin_m=0.18):
+            return None
         min_dist_to_robot = math.hypot(ox - self.current_x, oy - self.current_y)
 
         # Estimate obstacle physical radius from cluster spread (clamped between 0.18m and 0.35m)
@@ -1877,6 +2090,98 @@ class RouteRunner(Node):
             'block_rejoin_idx': block_rejoin_idx,
         }
 
+    def _try_local_detour(self, corridor_obs, now):
+        """Apply a smooth lateral bypass arc around a locally passable obstacle without global edge banning."""
+        if not corridor_obs.get('passable', False) or self.active_detour is not None:
+            return False
+        s_idx = max(self.current_target_index, int(corridor_obs.get('block_start_idx', 0)))
+        r_idx = min(len(self.path_plan) - 2, int(corridor_obs.get('block_rejoin_idx', 0)) + 1)
+        if r_idx - s_idx < 3 or s_idx >= r_idx:
+            return False
+
+        x_s, y_s, _ = self.path_plan[s_idx]
+        x_r, y_r, _ = self.path_plan[r_idx]
+        dx = x_r - x_s
+        dy = y_r - y_s
+        seg_len = math.hypot(dx, dy)
+        if seg_len < 0.25:
+            return False
+
+        nx_left = -dy / seg_len
+        ny_left = dx / seg_len
+        lat_off = max(-0.48, min(0.48, float(corridor_obs.get('lateral_offset', 0.0))))
+        if abs(lat_off) < 0.15:
+            return False
+
+        ox, oy = corridor_obs['obstacle_pos']
+        u_obs = max(0.25, min(0.75, ((ox - x_s) * dx + (oy - y_s) * dy) / (seg_len * seg_len)))
+        min_obs_clear = max(0.22, float(corridor_obs.get('safe_radius', 0.30)) * 0.68)
+
+        min_side = self.robot_radius + 0.05
+        primary_side = corridor_obs.get('best_side', 'LEFT')
+        alt_side = 'RIGHT' if primary_side == 'LEFT' else 'LEFT'
+        alt_clear = float(corridor_obs.get('clearance_right' if alt_side == 'RIGHT' else 'clearance_left', 0.0))
+        candidate_sides = [(primary_side, lat_off)]
+        if alt_clear >= min_side:
+            candidate_sides.append((alt_side, -lat_off))
+
+        span = r_idx - s_idx
+        chosen_side = None
+        chosen_lat = lat_off
+        shifted = None
+        for cand_side, cand_lat in candidate_sides:
+            trial = []
+            valid = True
+            for k in range(span + 1):
+                u = k / float(span)
+                if u <= u_obs:
+                    phase = 0.5 * (u / u_obs)
+                else:
+                    phase = 0.5 + 0.5 * ((u - u_obs) / (1.0 - u_obs))
+                bell = math.sin(math.pi * phase)
+                bx, by, bth = self.path_plan[s_idx + k]
+                sx = bx + nx_left * cand_lat * bell
+                sy = by + ny_left * cand_lat * bell
+                if self._static_wall_edt is not None:
+                    gx = int((sx - self.static_map_origin_x) / self.static_map_resolution)
+                    gy = int((sy - self.static_map_origin_y) / self.static_map_resolution)
+                    if not (0 <= gx < self.static_map_width and 0 <= gy < self.static_map_height):
+                        valid = False
+                        break
+                    if self._static_wall_edt[gy, gx] < 0.16:
+                        valid = False
+                        break
+                if 0 < k < span and math.hypot(sx - ox, sy - oy) < min_obs_clear:
+                    valid = False
+                    break
+                trial.append([sx, sy, bth])
+            if valid:
+                chosen_side = cand_side
+                chosen_lat = cand_lat
+                shifted = trial
+                break
+
+        if shifted is None:
+            return False
+
+        for k in range(len(shifted) - 1):
+            shifted[k][2] = math.atan2(shifted[k + 1][1] - shifted[k][1], shifted[k + 1][0] - shifted[k][0])
+        for k, pt in enumerate(shifted):
+            self.path_plan[s_idx + k] = (pt[0], pt[1], pt[2])
+
+        self.active_detour = {
+            'rejoin_idx': r_idx,
+            'created_time': now,
+            'side': chosen_side,
+        }
+        self._reroute_cooldown_time = now + 1.5
+        self.publish_active_path()
+        self.get_logger().info(
+            f"[BRAIN: LOCAL_BYPASS] Applied {chosen_side} lateral bypass "
+            f"(offset={chosen_lat:+.2f}m, idx {s_idx}->{r_idx}) around ({ox:.2f}, {oy:.2f}) without banning graph edges."
+        )
+        return True
+
     @staticmethod
     def _dist_point_to_segment(px, py, x1, y1, x2, y2):
         """Calculates perpendicular Euclidean distance from point (px, py) to segment (x1, y1)-(x2, y2)."""
@@ -1982,8 +2287,9 @@ class RouteRunner(Node):
         # Clean expired hazard memory
         self.hazard_zones = [h for h in self.hazard_zones if now < h.get('expire_time', 0.0)]
 
-        # Try with requested r_safe, fall back to tighter safe radius if graph is narrow
-        for safe_radius in [max(0.35, min(0.45, r_safe)), 0.35]:
+        # Try bounded local safe radii suitable for room/corridor scale
+        r_clamped = max(0.28, min(0.36, r_safe))
+        for safe_radius in [r_clamped, 0.28]:
             # 1. Identify all nodes within safe radius (current obstacle + active hazard zones)
             blocked_nodes = set()
             keep_target_for_obs = (
@@ -2011,7 +2317,7 @@ class RouteRunner(Node):
             check_centers = [(ox, oy, safe_radius)] + [(h['pos'][0], h['pos'][1], h['radius']) for h in self.hazard_zones]
             for nid, data in self.map_data.items():
                 for (cx, cy, cr) in check_centers:
-                    if math.hypot(data["x"] - cx, data["y"] - cy) < 2.5:
+                    if math.hypot(data["x"] - cx, data["y"] - cy) < 1.8:
                         x1, y1 = data["x"], data["y"]
                         for edge in data["edges"]:
                             v = edge["to_node"]
@@ -2019,51 +2325,30 @@ class RouteRunner(Node):
                             if self._dist_point_to_segment(cx, cy, x1, y1, x2, y2) < cr:
                                 blocked_edges.add((min(nid, v), max(nid, v)))
 
-            # 3. Find candidate start nodes near the robot
-            candidates = []
-            for nid, data in self.map_data.items():
-                if nid in blocked_nodes:
-                    continue
-                dist = math.hypot(data["x"] - self.current_x, data["y"] - self.current_y)
-                if dist < 1.3:
-                    # Critical Line-of-Sight Check: direct segment from robot to candidate start node
-                    # must NOT cross the obstacle or any hazard zone!
-                    d_obs_seg = self._dist_point_to_segment(ox, oy, self.current_x, self.current_y, data["x"], data["y"])
-                    if d_obs_seg < safe_radius:
-                        continue
-                    if any(self._dist_point_to_segment(h['pos'][0], h['pos'][1], self.current_x, self.current_y, data["x"], data["y"]) < h['radius'] for h in self.hazard_zones):
-                        continue
-
-                    fwd_proj = (data["x"] - self.current_x) * math.cos(self.current_yaw) + (data["y"] - self.current_y) * math.sin(self.current_yaw)
-                    candidates.append((dist, fwd_proj, nid))
-
-            candidates.sort(key=lambda c: (0 if c[1] >= -0.15 else 1, c[0]))
-
-            # Try planning from the best candidate start node to target_node
-            new_path = []
-            chosen_start = None
-            for dist, fwd_proj, s_node in candidates:
-                path = self.calculate_dijkstra_avoiding(s_node, self.target_node, blocked_nodes, blocked_edges)
-                if path and len(path) > 1:
-                    new_path = path
-                    chosen_start = s_node
-                    break
-
-            if not new_path:
-                fallback_start = self.find_best_reroute_start_node(self.current_x, self.current_y, self.current_yaw, blocked_nodes)
-                if fallback_start:
-                    path = self.calculate_dijkstra_avoiding(fallback_start, self.target_node, blocked_nodes, blocked_edges)
-                    if path and len(path) > 1:
-                        new_path = path
-                        chosen_start = fallback_start
+            # 3. Pick globally optimal candidate start node (approach + turn + graph cost)
+            new_path, chosen_start = self._plan_best_node_path(
+                self.target_node,
+                blocked_nodes=blocked_nodes,
+                blocked_edges=blocked_edges,
+                ox=ox,
+                oy=oy,
+                safe_radius=safe_radius,
+                exclude_same_node=True,
+            )
 
             if new_path and len(new_path) > 1:
                 # Temporarily penalize blocked edges in self.blocked_edges so other routines respect them
                 for (u, v) in blocked_edges:
                     if (u, v) not in self.blocked_edges:
-                        self.blocked_edges[(u, v)] = (self._get_edge_cost(u, v), now + 25.0)
+                        self.blocked_edges[(u, v)] = (self._get_edge_cost(u, v), now + 8.0)
 
-                self._set_node_path_plan(new_path, chosen_start, self.final_goal_x, self.final_goal_y)
+                self._set_node_path_plan(
+                    new_path,
+                    chosen_start,
+                    self.final_goal_x,
+                    self.final_goal_y,
+                    extra_avoid=[(ox, oy, safe_radius)],
+                )
                 self._reroute_cooldown_time = now + 3.5  # Lock path for 3.5s to prevent flip-flopping
                 self.active_detour = None
                 self._swerve_bias = 0.0
@@ -2132,7 +2417,7 @@ class RouteRunner(Node):
             self.get_logger().warn(
                 f"[BRAIN: DIJKSTRA_ROUTER] Triggering connected node avoidance around obstacle at ({ox:.2f}, {oy:.2f})..."
             )
-            if self.replan_around_obstacle(ox, oy, r_safe=0.45):
+            if self.replan_around_obstacle(ox, oy, r_safe=0.34):
                 return
 
         # Fallback if no specific obstacle cluster was found or replan_around_obstacle failed:
@@ -2159,17 +2444,17 @@ class RouteRunner(Node):
                 if edge["to_node"] == v:
                     orig_cost = float(edge.get("base_cost", edge.get("distance_m", 1.0)))
                     edge["distance_m"] = 999.0
-                    self.blocked_edges[(u, v)] = (orig_cost, now + 25.0)
+                    self.blocked_edges[(u, v)] = (orig_cost, now + 8.0)
 
             for edge in self.map_data[v]["edges"]:
                 if edge["to_node"] == u:
                     orig_cost = float(edge.get("base_cost", edge.get("distance_m", 1.0)))
                     edge["distance_m"] = 999.0
-                    self.blocked_edges[(v, u)] = (orig_cost, now + 25.0)
+                    self.blocked_edges[(v, u)] = (orig_cost, now + 8.0)
 
             self.get_logger().warn(
                 f"[BRAIN: DIJKSTRA_ROUTER] Commanded ROUTE CHANGE to avoid blockage! "
-                f"Blocked edge ({u} <-> {v}) temporarily penalized (+999.0 for 25s)."
+                f"Blocked edge ({u} <-> {v}) temporarily penalized (+999.0 for 8s)."
             )
 
         blocked_nodes = set()
@@ -2178,31 +2463,15 @@ class RouteRunner(Node):
                 if math.hypot(data["x"] - h['pos'][0], data["y"] - h['pos'][1]) < h['radius']:
                     blocked_nodes.add(nid)
 
-        start_node = self.find_best_reroute_start_node(self.current_x, self.current_y, self.current_yaw, blocked_nodes)
-        if not start_node:
-            start_node = self.find_closest_node(self.current_x, self.current_y)
-
-        new_path = self.calculate_dijkstra(start_node, self.target_node)
-        chosen_start = start_node
-        if (not new_path or len(new_path) <= 1) and self.target_node in self.map_data:
-            adj_cands = []
-            for nid, data in self.map_data.items():
-                if nid == self.target_node or nid in blocked_nodes:
-                    continue
-                d_rob = math.hypot(data["x"] - self.current_x, data["y"] - self.current_y)
-                if d_rob < 1.3:
-                    if ox is not None and self._dist_point_to_segment(ox, oy, self.current_x, self.current_y, data["x"], data["y"]) < 0.35:
-                        continue
-                    if any(self._dist_point_to_segment(h['pos'][0], h['pos'][1], self.current_x, self.current_y, data["x"], data["y"]) < h['radius'] for h in self.hazard_zones):
-                        continue
-                    adj_cands.append((d_rob, nid))
-            adj_cands.sort()
-            for _, s_node in adj_cands:
-                cand_path = self.calculate_dijkstra_avoiding(s_node, self.target_node, blocked_nodes, set())
-                if cand_path and len(cand_path) > 1:
-                    new_path = cand_path
-                    chosen_start = s_node
-                    break
+        new_path, chosen_start = self._plan_best_node_path(
+            self.target_node,
+            blocked_nodes=blocked_nodes,
+            blocked_edges=set(),
+            ox=ox,
+            oy=oy,
+            safe_radius=0.34,
+            exclude_same_node=True,
+        )
 
         if new_path and len(new_path) > 1:
             self._set_node_path_plan(new_path, chosen_start, self.final_goal_x, self.final_goal_y)
@@ -2752,16 +3021,21 @@ class RouteRunner(Node):
                 self.get_logger().info("[BRAIN: DETOUR] Circumnavigation complete. Rejoined global roadmap.")
                 self.active_detour = None
 
-        # Proactive ahead-of-path corridor scan (scaled for room scale navigation)
+        # Proactive ahead-of-path corridor scan: prefer local lateral bypass when passable before global replanning
         corridor_obs = self.get_corridor_obstacle_analysis(lookahead_horizon=1.2)
-        if corridor_obs is not None and dist_to_final > 0.8:
-            # Proactively re-route via connected graph nodes around the obstacle ahead of reaching its close zone
-            if now > self._reroute_cooldown_time:
-                ox, oy = corridor_obs['obstacle_pos']
-                r_safe = max(0.35, corridor_obs.get('safe_radius', 0.42))
-                if not corridor_obs.get('is_dynamic', False):
+        if corridor_obs is not None and dist_to_final > 0.65:
+            if not corridor_obs.get('is_dynamic', False):
+                if self.active_detour is None and self._try_local_detour(corridor_obs, now):
+                    pass
+                elif (
+                    self.active_detour is None
+                    and now > self._reroute_cooldown_time
+                    and corridor_obs.get('dist_along_path', 99.0) < 0.85
+                ):
+                    ox, oy = corridor_obs['obstacle_pos']
+                    r_safe = max(0.28, min(0.36, corridor_obs.get('safe_radius', 0.34)))
                     self.get_logger().info(
-                        f"[BRAIN: CORRIDOR_SCAN] Detected stationary obstacle in path corridor at ({ox:.2f}, {oy:.2f}) "
+                        f"[BRAIN: CORRIDOR_SCAN] Detected impassable stationary obstacle at ({ox:.2f}, {oy:.2f}) "
                         f"[dist_along={corridor_obs['dist_along_path']:.2f}m, dist_robot={corridor_obs['min_dist_to_robot']:.2f}m]. "
                         f"Re-planning route via connected roadmap nodes..."
                     )
