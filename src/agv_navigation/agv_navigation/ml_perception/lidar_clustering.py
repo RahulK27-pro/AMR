@@ -368,8 +368,8 @@ def extract_lidar_clusters(
     oy_loc = r * np.sin(th)
     r_loc = np.hypot(ox_loc, oy_loc)
 
-    # Exact robot footprint self-masking (matching route_runner.py chassis + wheels)
-    is_chassis = r_loc < 0.160
+    # Exact robot footprint self-masking (URDF base_link radius 0.11m -> 0.115m + wheel boxes)
+    is_chassis = r_loc < 0.115
     is_wheel = (np.abs(oy_loc) >= 0.110) & (np.abs(oy_loc) <= 0.165) & (np.abs(ox_loc) <= 0.080)
     ext = (~is_chassis) & (~is_wheel)
     if not np.any(ext):
