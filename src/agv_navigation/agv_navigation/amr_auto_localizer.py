@@ -510,48 +510,93 @@ class AMRAutoLocalizer(Node):
         best_coarse_net = -1.0
         best_pose = None
         best_score = -1.0
-        for raw_sc, cx, cy, cyaw in coarse_peaks[:8]:
-            sc, _, _, _, nsc = self._evaluate_scan_fit(cx, cy, cyaw, local_x, local_y, ranges, beam_weights)
+        best_coarse_pt = 1.0
+        best_valid_net = -1.0
+        best_valid_pose = None
+        best_valid_score = -1.0
+        for _raw_sc, cx, cy, cyaw in coarse_peaks[:8]:
+            sc, _, pt, _, nsc = self._evaluate_scan_fit(cx, cy, cyaw, local_x, local_y, ranges, beam_weights)
+            if pt <= self.max_pass_through_ratio and nsc > best_valid_net:
+                best_valid_net = nsc
+                best_valid_score = sc
+                best_valid_pose = (cx, cy, cyaw)
             if nsc > best_coarse_net:
                 best_coarse_net = nsc
                 best_score = sc
                 best_pose = (cx, cy, cyaw)
+                best_coarse_pt = pt
 
-        # Fine Grid Refinement (0.02m spatial step, 1.5 deg angular step)
+        if best_valid_pose is not None:
+            best_coarse_net = best_valid_net
+            best_score = best_valid_score
+            best_pose = best_valid_pose
+            best_coarse_pt = 0.0  # guaranteed <= self.max_pass_through_ratio
+
+        # Fine Grid Refinement (0.02m spatial step over +-0.10m, 1.5 deg angular step over +-10.5 deg)
         bx, by, byaw = best_pose
-        fine_x = np.linspace(bx - 0.10, bx + 0.10, 7)
-        fine_y = np.linspace(by - 0.10, by + 0.10, 7)
-        fine_yaws = np.linspace(byaw - np.radians(10), byaw + np.radians(10), 13)
+        fine_x = np.linspace(bx - 0.10, bx + 0.10, 11)
+        fine_y = np.linspace(by - 0.10, by + 0.10, 11)
+        fine_yaws = np.linspace(byaw - np.radians(10.5), byaw + np.radians(10.5), 15)
 
-        refined_best_score = best_score
+        px_grid, py_grid = np.meshgrid(fine_x, fine_y, indexing='ij')
+        px_flat = px_grid.ravel()
+        py_flat = py_grid.ravel()
+        test_gx = ((px_flat - self.map_origin_x) / self.map_res).astype(int)
+        test_gy = ((py_flat - self.map_origin_y) / self.map_res).astype(int)
+        in_grid = (test_gx >= 0) & (test_gx < self.map_w) & (test_gy >= 0) & (test_gy < self.map_h)
+        clear_ok = np.zeros(len(px_flat), dtype=bool)
+        if np.any(in_grid):
+            # Enforce strict clearance during fine refinement (never drift into walls)
+            clear_ok[in_grid] = self.dist_map[test_gy[in_grid], test_gx[in_grid]] >= 0.20
+        px_cand = px_flat[clear_ok]
+        py_cand = py_flat[clear_ok]
+
+        fine_candidates = []
+        if len(px_cand) > 0:
+            for yaw in fine_yaws:
+                c_y_f = math.cos(float(yaw))
+                s_y_f = math.sin(float(yaw))
+                rot_x_f = local_x * c_y_f - local_y * s_y_f
+                rot_y_f = local_x * s_y_f + local_y * c_y_f
+
+                gx = ((px_cand[:, None] + rot_x_f[None, :] - self.map_origin_x) / self.map_res).astype(int)
+                gy = ((py_cand[:, None] + rot_y_f[None, :] - self.map_origin_y) / self.map_res).astype(int)
+                in_b = (gx >= 0) & (gx < self.map_w) & (gy >= 0) & (gy < self.map_h)
+                gx_c = np.clip(gx, 0, self.map_w - 1)
+                gy_c = np.clip(gy, 0, self.map_h - 1)
+                lk = self.likelihood_map[gy_c, gx_c]
+                lk[~in_b] = 0.0
+                scores = np.average(lk, axis=1, weights=beam_weights)
+                for idx_c, sc_val in enumerate(scores):
+                    fine_candidates.append((float(sc_val), float(px_cand[idx_c]), float(py_cand[idx_c]), float(yaw)))
+
+        fine_candidates.sort(key=lambda item: item[0], reverse=True)
+
+        has_valid_pose = (best_coarse_pt <= self.max_pass_through_ratio)
+        refined_best_net = best_coarse_net if has_valid_pose else -1.0
         refined_pose = best_pose
+        fallback_best_net = best_coarse_net
+        fallback_pose = best_pose
 
-        for yaw in fine_yaws:
-            c_y_f = np.cos(yaw)
-            s_y_f = np.sin(yaw)
-            rot_x_f = local_x * c_y_f - local_y * s_y_f
-            rot_y_f = local_x * s_y_f + local_y * c_y_f
-            for px in fine_x:
-                for py in fine_y:
-                    # Enforce strict clearance during fine refinement (never drift into walls)
-                    test_gx = int((px - self.map_origin_x) / self.map_res)
-                    test_gy = int((py - self.map_origin_y) / self.map_res)
-                    if not (0 <= test_gx < self.map_w and 0 <= test_gy < self.map_h):
-                        continue
-                    if self.dist_map[test_gy, test_gx] < 0.20:
-                        continue
+        for idx_f, (raw_sc, px, py, yaw) in enumerate(fine_candidates):
+            if has_valid_pose and raw_sc <= refined_best_net:
+                break
+            if not has_valid_pose and idx_f >= 24:
+                break
+            _sc, _hr, pt, _oob, nsc = self._evaluate_scan_fit(
+                px, py, yaw, local_x, local_y, ranges, beam_weights
+            )
+            if pt <= self.max_pass_through_ratio:
+                if not has_valid_pose or nsc > refined_best_net:
+                    has_valid_pose = True
+                    refined_best_net = nsc
+                    refined_pose = (px, py, yaw)
+            elif not has_valid_pose and nsc > fallback_best_net:
+                fallback_best_net = nsc
+                fallback_pose = (px, py, yaw)
 
-                    gx = ((px + rot_x_f - self.map_origin_x) / self.map_res).astype(int)
-                    gy = ((py + rot_y_f - self.map_origin_y) / self.map_res).astype(int)
-                    in_b = (gx >= 0) & (gx < self.map_w) & (gy >= 0) & (gy < self.map_h)
-                    gx_c = np.clip(gx, 0, self.map_w - 1)
-                    gy_c = np.clip(gy, 0, self.map_h - 1)
-                    lk = self.likelihood_map[gy_c, gx_c]
-                    lk[~in_b] = 0.0
-                    score = np.average(lk, weights=beam_weights)
-                    if score > refined_best_score:
-                        refined_best_score = float(score)
-                        refined_pose = (float(px), float(py), float(yaw))
+        if not has_valid_pose:
+            refined_pose = fallback_pose
 
         elapsed_ms = (time.time() - t0) * 1000.0
         final_x, final_y, final_yaw = refined_pose
@@ -635,10 +680,11 @@ class AMRAutoLocalizer(Node):
 
         self.last_solved_msg = msg
         # Dispatch via /set_initial_pose service OR /initialpose topic (never duplicate both)
-        if self.set_initial_pose_client.service_is_ready():
-            self._send_set_initial_pose_srv(msg)
+        if self._send_set_initial_pose_srv(msg):
+            dispatch_note = "Initial pose dispatched via /set_initial_pose service. AMCL filter active."
         else:
             self.initial_pose_pub.publish(msg)
+            dispatch_note = "Initial pose published to /initialpose (TRANSIENT_LOCAL latched). AMCL filter active."
 
         # Trigger AMCL no-motion update so particle filter updates weights immediately
         self._trigger_amcl_nomotion_update()
@@ -662,20 +708,22 @@ class AMRAutoLocalizer(Node):
         )
         self.get_logger().info("=" * 72)
         self.get_logger().info(log_str)
-        self.get_logger().info("  Initial pose published (TRANSIENT_LOCAL latched). AMCL filter active.")
+        self.get_logger().info(f"  {dispatch_note}")
         self.get_logger().info("=" * 72)
 
         return True, log_str
 
-    def _send_set_initial_pose_srv(self, pose_msg: PoseWithCovarianceStamped):
-        """Calls /set_initial_pose service if AMCL provides it."""
+    def _send_set_initial_pose_srv(self, pose_msg: PoseWithCovarianceStamped) -> bool:
+        """Calls /set_initial_pose service if AMCL provides it. Returns True if dispatched."""
         try:
             if self.set_initial_pose_client.service_is_ready():
                 req = SetInitialPose.Request()
                 req.pose = pose_msg
                 self.set_initial_pose_client.call_async(req)
+                return True
         except Exception:
             pass
+        return False
 
     def _trigger_amcl_nomotion_update(self):
         """Calls AMCL's /request_nomotion_update service to converge particles immediately."""

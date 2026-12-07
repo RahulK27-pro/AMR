@@ -80,7 +80,13 @@ def extract_drift_features_batch(windows: np.ndarray) -> np.ndarray:
     ds_ekf_1s = np.hypot(ekf_x[:, -1] - ekf_x[:, 0], ekf_y[:, -1] - ekf_y[:, 0])
     disp_diff_1s = np.abs(ds_map_1s - ds_ekf_1s)
     raw_disp_ratio_1s = np.clip((ds_map_1s + 0.015) / (ds_ekf_1s + 0.015) - 1.0, -1.5, 1.5)
-    disp_ratio_1s = np.where((ds_ekf_1s < 0.04) & (ds_map_1s < 0.04), 0.0, raw_disp_ratio_1s)
+    # Require meaningful physical translation difference (>= 0.06 m) and motion (>= 0.06 m)
+    # so stationary-pivot AMCL micro-corrections do not spike disp_ratio_1s.
+    disp_ratio_1s = np.where(
+        (disp_diff_1s < 0.06) | (np.maximum(ds_ekf_1s, ds_map_1s) < 0.06),
+        0.0,
+        raw_disp_ratio_1s,
+    )
 
     dyaw_map = _wrap_angle(map_yaw[:, -1] - map_yaw[:, 0])
     if win_len >= 2:
@@ -293,8 +299,8 @@ class DriftDetectorRuntime:
         cov_yaw_sl = np.maximum(0.0, feats[:, 11])
         beam_health = feats[:, 12]
 
-        # Gate disp_ratio by minimum physical displacement diff to avoid low-speed noise
-        disp_gate = np.clip(disp_diff / 0.045, 0.0, 1.0)
+        # Gate disp_ratio by minimum physical displacement diff (>= 0.06 m) to avoid pivot/low-speed noise
+        disp_gate = np.where(disp_diff < 0.06, 0.0, np.clip(disp_diff / 0.06, 0.0, 1.0))
         contrib[:, 0] = np.maximum(0.0, abs_v - 0.04) / 0.14
         contrib[:, 1] = np.maximum(0.0, rel_v - 0.25) / 0.85
         contrib[:, 2] = np.maximum(0.0, std_v - 0.03) / 0.10

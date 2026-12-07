@@ -55,8 +55,19 @@ class AMRRunLogger(Node):
         os.makedirs(self.log_dir, exist_ok=True)
 
         timestamp_str = datetime.now().strftime('%Y%m%d_%H%M%S')
-        self.csv_path = os.path.join(self.log_dir, f'navigation_run_{timestamp_str}.csv')
-        self.log_path = os.path.join(self.log_dir, f'navigation_run_{timestamp_str}.log')
+        base_stem = f'navigation_run_{timestamp_str}'
+        self.csv_path = os.path.join(self.log_dir, f'{base_stem}.csv')
+        self.log_path = os.path.join(self.log_dir, f'{base_stem}.log')
+        suffix = 1
+        while os.path.exists(self.csv_path) or os.path.exists(self.log_path):
+            self.csv_path = os.path.join(self.log_dir, f'{base_stem}_{suffix}.csv')
+            self.log_path = os.path.join(self.log_dir, f'{base_stem}_{suffix}.log')
+            suffix += 1
+
+        # Telemetry Localization Readiness & Monotonic Clock Reference
+        self._mono_start = time.monotonic()
+        self.has_map_tf = False
+        self.has_amcl_pose = False
 
         # CSV Writer setup
         self.csv_file = open(self.csv_path, 'w', newline='', buffering=1)
@@ -91,7 +102,6 @@ class AMRRunLogger(Node):
         self.map_x = 0.0
         self.map_y = 0.0
         self.map_yaw = 0.0
-        self.has_map_tf = False
 
         self.amcl_x = 0.0
         self.amcl_y = 0.0
@@ -99,7 +109,6 @@ class AMRRunLogger(Node):
         self.amcl_cov_xx = 0.0
         self.amcl_cov_yy = 0.0
         self.amcl_cov_yaw = 0.0
-        self.has_amcl_pose = False
 
         self.ekf_x = 0.0
         self.ekf_y = 0.0
@@ -173,7 +182,12 @@ class AMRRunLogger(Node):
 
     def _write_milestone(self, event_name: str, message: str):
         now_str = datetime.now().strftime('%H:%M:%S.%f')[:-3]
-        line = f"[{now_str}] [{event_name:18s}] {message}\n"
+        mono_s = time.monotonic() - self._mono_start
+        line = (
+            f"[{now_str}] [mono={mono_s:.3f}s] "
+            f"[has_map_tf={self.has_map_tf} has_amcl_pose={self.has_amcl_pose}] "
+            f"[{event_name:18s}] {message}\n"
+        )
         self.text_file.write(line)
         self.text_file.flush()
 
@@ -181,9 +195,14 @@ class AMRRunLogger(Node):
         prev_state = self.current_state
         self.current_state = msg.data.strip()
         if self.current_state != prev_state:
+            pose_str = (
+                f"Pose=({self.map_x:.2f}, {self.map_y:.2f}, {math.degrees(self.map_yaw):.1f}°)"
+                if self.has_map_tf
+                else "Pose=UNLOCALIZED"
+            )
             self._write_milestone(
                 "STATE_CHANGE",
-                f"{prev_state} -> {self.current_state} | Pose=({self.map_x:.2f}, {self.map_y:.2f}, {math.degrees(self.map_yaw):.1f}°)"
+                f"{prev_state} -> {self.current_state} | {pose_str}"
             )
 
     def amcl_cb(self, msg: PoseWithCovarianceStamped):
@@ -225,9 +244,25 @@ class AMRRunLogger(Node):
             self._update_path(msg)
 
     def scan_cb(self, msg: LaserScan):
-        ranges = [r for r in msg.ranges if msg.range_min < r < msg.range_max and math.isfinite(r)]
-        self.valid_beams = len(ranges)
-        self.min_scan_dist = min(ranges) if len(ranges) > 0 else 99.0
+        ext_ranges = []
+        angle_min = float(msg.angle_min)
+        angle_inc = float(msg.angle_increment)
+        r_min = float(msg.range_min)
+        r_max = float(msg.range_max)
+        for i, r in enumerate(msg.ranges):
+            if not (r_min < r < r_max and math.isfinite(r)):
+                continue
+            theta = angle_min + i * angle_inc
+            ox = r * math.cos(theta)
+            oy = r * math.sin(theta)
+            # Apply physical chassis self-mask (0.115m radius + wheel boxes, matching lidar_clustering.py)
+            if math.hypot(ox, oy) < 0.115:
+                continue
+            if 0.110 <= abs(oy) <= 0.165 and abs(ox) <= 0.080:
+                continue
+            ext_ranges.append(r)
+        self.valid_beams = len(ext_ranges)
+        self.min_scan_dist = min(ext_ranges) if self.valid_beams > 0 else 99.0
 
     def ml_obs_cb(self, msg: String):
         try:
@@ -271,9 +306,12 @@ class AMRRunLogger(Node):
             pass
 
     def timer_tick(self):
-        # 1. Update Map Frame Pose from TF
+        # 1. Update Map Frame Pose from TF (non-blocking lookup for latest transform)
         try:
-            t = self.tf_buffer.lookup_transform('map', 'base_link', rclpy.time.Time(), timeout=rclpy.duration.Duration(seconds=0.04))
+            t = self.tf_buffer.lookup_transform(
+                'map', 'base_link', rclpy.time.Time(),
+                timeout=rclpy.duration.Duration(seconds=0.0)
+            )
             self.map_x = t.transform.translation.x
             self.map_y = t.transform.translation.y
             self.map_yaw = get_yaw_from_quaternion(t.transform.rotation)
@@ -287,18 +325,17 @@ class AMRRunLogger(Node):
             pass
 
         # 2. Compute Distance to Goal & Active Waypoint Index
-        if len(self.path_points) > 0:
+        if len(self.path_points) > 0 and self.has_map_tf:
             goal_x, goal_y = self.path_points[-1]
             self.dist_to_goal = math.hypot(goal_x - self.map_x, goal_y - self.map_y)
-            if self.has_map_tf:
-                best_i = 0
-                best_d2 = float('inf')
-                for idx_p, (px, py) in enumerate(self.path_points):
-                    d2 = (px - self.map_x) ** 2 + (py - self.map_y) ** 2
-                    if d2 < best_d2:
-                        best_d2 = d2
-                        best_i = idx_p
-                self.current_target_idx = best_i
+            best_i = 0
+            best_d2 = float('inf')
+            for idx_p, (px, py) in enumerate(self.path_points):
+                d2 = (px - self.map_x) ** 2 + (py - self.map_y) ** 2
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_i = idx_p
+            self.current_target_idx = best_i
         else:
             self.dist_to_goal = 0.0
             self.current_target_idx = 0
