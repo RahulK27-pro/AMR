@@ -125,13 +125,87 @@ export CYCLONEDDS_URI="file://$CFG_FILE"
 # Clean up temporary DDS config on exit
 trap "rm -f $CFG_FILE 2>/dev/null || true" EXIT
 
-# 0. Inter-machine system clock synchronization
-echo "[INFO] Synchronizing system clock with Raspberry Pi ($PI_IP)..."
-if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "sudo -n date -s '@$(date +%s.%N)'" 2>/dev/null; then
+# 0. Inter-machine system clock synchronization & WSL2 time-step / skew guard
+echo "[INFO] Measuring & synchronizing system clock with Raspberry Pi ($PI_IP)..."
+MAX_CLOCK_SKEW_MS="${MAX_CLOCK_SKEW_MS:-50}"
+ABORT_ON_CLOCK_SKEW="${ABORT_ON_CLOCK_SKEW:-0}"
+
+_measure_pi_clock_skew() {
+    python3 - "$PI_IP" <<'PYEOF'
+import subprocess, sys, time
+pi_ip = sys.argv[1]
+t0 = time.time()
+try:
+    res = subprocess.run(
+        ["ssh", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+         f"amr@{pi_ip}", "python3 -c 'import time; print(f\"{time.time():.6f}\")' 2>/dev/null || date +%s.%N"],
+        capture_output=True, text=True, timeout=4.5
+    )
+except Exception:
+    sys.exit(2)
+t1 = time.time()
+if res.returncode != 0 or not res.stdout.strip():
+    sys.exit(2)
+try:
+    pi_t = float(res.stdout.strip().splitlines()[-1])
+except ValueError:
+    sys.exit(2)
+rtt_ms = max(0.0, (t1 - t0) * 1000.0)
+laptop_mid = t0 + 0.5 * (t1 - t0)
+skew_ms = (pi_t - laptop_mid) * 1000.0
+print(f"{skew_ms:.2f} {rtt_ms:.2f}")
+PYEOF
+}
+
+# Non-blocking NTP / time-sync diagnostics (no interactive sudo)
+if command -v chronyc >/dev/null 2>&1; then
+    CHRONY_LINE=$(timeout 2 chronyc tracking 2>/dev/null | grep -E "System time|Last offset|Leap status" | tr '\n' ';' || true)
+    [ -n "$CHRONY_LINE" ] && echo "  [TIME] Laptop chronyc: $CHRONY_LINE"
+elif command -v timedatectl >/dev/null 2>&1; then
+    SYNC_STAT=$(timeout 2 timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
+    [ -n "$SYNC_STAT" ] && echo "  [TIME] Laptop systemd-timesyncd NTPSynchronized=$SYNC_STAT"
+fi
+
+PRE_SKEW_OUT=$(_measure_pi_clock_skew || true)
+HALF_RTT_SEC="0"
+if [ -n "$PRE_SKEW_OUT" ]; then
+    read -r PRE_SKEW_MS PRE_RTT_MS <<< "$PRE_SKEW_OUT"
+    echo "  [TIME] Pre-sync Pi-Laptop skew: ${PRE_SKEW_MS} ms (SSH RTT: ${PRE_RTT_MS} ms)"
+    HALF_RTT_SEC=$(python3 -c "print(f'{float(\"${PRE_RTT_MS}\") / 2000.0:.6f}')")
+fi
+
+TARGET_EPOCH=$(python3 -c "import time; print(f'{time.time() + float(\"${HALF_RTT_SEC}\"):.6f}')")
+CLOCK_SYNC_OK=0
+if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "sudo -n date -s '@${TARGET_EPOCH}'" 2>/dev/null; then
+    CLOCK_SYNC_OK=1
     echo "  ✅ Clock synchronized successfully with Raspberry Pi!"
 else
-    echo "  ⚠️  Could not auto-sync clock over SSH without password."
+    echo "  ⚠️  Could not auto-sync clock over SSH without passwordless sudo."
+fi
+
+POST_SKEW_OUT=$(_measure_pi_clock_skew || true)
+if [ -n "$POST_SKEW_OUT" ]; then
+    read -r POST_SKEW_MS POST_RTT_MS <<< "$POST_SKEW_OUT"
+    echo "  [TIME] Post-sync Pi-Laptop skew: ${POST_SKEW_MS} ms (SSH RTT: ${POST_RTT_MS} ms)"
+    SKEW_EXCEEDED=$(python3 -c "print('1' if abs(float('${POST_SKEW_MS}')) > float('${MAX_CLOCK_SKEW_MS}') else '0')")
+    if [ "$SKEW_EXCEEDED" = "1" ]; then
+        echo ""
+        echo "  🚨 [CRITICAL CLOCK SKEW WARNING] |skew| = ${POST_SKEW_MS} ms > ${MAX_CLOCK_SKEW_MS} ms!"
+        echo "     Large Pi-to-Laptop skew causes AMCL scan extrapolation errors & TF drops."
+        echo "     - On Raspberry Pi run : sudo date -s \"$(date -u +'%Y-%m-%d %H:%M:%S')\""
+        echo "     - On WSL2 Laptop run  : sudo hwclock -s   (fixes WSL2 sleep/resume clock drift)"
+        if command -v chronyc >/dev/null 2>&1; then
+            echo "     - Check Pi chrony     : ssh amr@$PI_IP 'chronyc tracking'"
+        fi
+        echo ""
+        if [ "$ABORT_ON_CLOCK_SKEW" = "1" ]; then
+            echo "[ERROR] Aborting launch because ABORT_ON_CLOCK_SKEW=1 and skew > ${MAX_CLOCK_SKEW_MS} ms."
+            exit 1
+        fi
+    fi
+elif [ "$CLOCK_SYNC_OK" = "0" ]; then
     echo "     If scans are dropped in AMCL, run on Pi: sudo date -s \"$(date -u +'%Y-%m-%d %H:%M:%S')\""
+    echo "     On WSL2 after host sleep/resume, run  : sudo hwclock -s"
 fi
 
 # 4. Kill any lingering SLAM or static transform publishers
@@ -190,10 +264,20 @@ echo "=================================================================="
 echo ""
 
 # 6. Launch Hardware Navigation Stack and tee all output to log file
+# Enable ML perception, drift detection, and RL MPPI tuner by default; keep congestion routing false to preserve LoS string-pulling
+ENABLE_ML_PERCEPTION="${ENABLE_ML_PERCEPTION:-true}"
+ENABLE_ML_DRIFT="${ENABLE_ML_DRIFT:-true}"
+ENABLE_RL_MPPI_TUNER="${ENABLE_RL_MPPI_TUNER:-true}"
+ENABLE_CONGESTION_AWARE_ROUTING="${ENABLE_CONGESTION_AWARE_ROUTING:-false}"
+
 ros2 launch agv_description hardware_navigation.launch.py \
     map:="$MAP_INPUT" \
     max_linear_speed:="$MAX_SPEED" \
     cruise_linear_speed:="0.10" \
     max_angular_speed:="0.40" \
     lookahead_dist:="0.25" \
+    enable_ml_perception:="$ENABLE_ML_PERCEPTION" \
+    enable_ml_drift:="$ENABLE_ML_DRIFT" \
+    enable_rl_mppi_tuner:="$ENABLE_RL_MPPI_TUNER" \
+    enable_congestion_aware_routing:="$ENABLE_CONGESTION_AWARE_ROUTING" \
     use_rviz:=true 2>&1 | tee "$LAUNCH_LOG"

@@ -11,7 +11,7 @@ Calibrated Constants:
   - Wheel Diameter (D)     : 0.070 m (70 mm)
   - Wheel Radius (r)       : 0.035 m (35 mm)
   - Wheel Separation (L)   : 0.240 m (240 mm)
-  - Ticks Per Revolution   : 4713 ticks (4x quadrature decoding)
+  - Ticks Per Revolution   : 4246 ticks (Dec 7 calibrated 4713 / 1.11; 4x quadrature decoding)
 
 Pinout (BCM Numbering):
   - Left Motor : PWM = GPIO 12 (Pin 32), DIR = GPIO 16 (Pin 36) [DIR: 0=Fwd, 1=Rev]
@@ -42,7 +42,7 @@ except ImportError:
         pass
 from geometry_msgs.msg import Twist, TransformStamped, Quaternion
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import JointState
+from sensor_msgs.msg import JointState, Imu
 from std_msgs.msg import Bool, String
 from tf2_ros import TransformBroadcaster
 
@@ -84,20 +84,28 @@ class AMRHardwareDriveNode(Node):
         # Declare ROS 2 Parameters
         self.declare_parameter('wheel_radius', 0.035)
         self.declare_parameter('wheel_separation', 0.240)
-        self.declare_parameter('ticks_per_rev', 4713)
+        # Dec 7 calibration: encoder odometry under-read by ~1.11x linearly (1.1202x angularly);
+        # scale ticks_per_rev = 4713 / 1.11 = 4246 while keeping wheel_radius=0.035 aligned with URDF.
+        self.declare_parameter('ticks_per_rev', 4246)
         self.declare_parameter('max_wheel_speed', 0.65)       # m/s free speed calibration
         self.declare_parameter('min_pwm', 18.0)               # retained for launch compatibility
         self.declare_parameter('max_pwm', 100.0)              # % duty absolute max
         self.declare_parameter('max_pwm_cap', 35.0)           # % duty safety ceiling for closed-loop PI
         self.declare_parameter('min_pivot_pwm', 16.0)         # retained for launch compatibility
         self.declare_parameter('max_pivot_pwm', 22.0)         # retained for launch compatibility
-        self.declare_parameter('ff_offset', 1.5)              # % duty kinetic friction offset
+        self.declare_parameter('ff_offset', 0.0)              # % duty kinetic friction offset (calibrated to Dec 7 steady-state curve)
         self.declare_parameter('ff_slope', 110.0)             # % duty per (m/s) feedforward slope
         self.declare_parameter('breakaway_pwm', 14.5)         # % duty static stiction assist while stationary
         self.declare_parameter('pid_kp', 85.0)                # % duty per (m/s) error
         self.declare_parameter('pid_ki', 160.0)               # % duty per m integral error
         self.declare_parameter('odom_rate', 50.0)             # Hz
         self.declare_parameter('cmd_vel_timeout', 1.5)        # seconds safety watchdog
+        self.declare_parameter('nav_cmd_vel_timeout', 0.45)   # seconds tight watchdog during active autonomous nav
+        self.declare_parameter('agv_state_topic', '/agv_state')
+        self.declare_parameter('stall_duty_threshold', 20.0)  # % PWM threshold for stall/encoder-disconnect check
+        self.declare_parameter('stall_timeout', 0.6)          # seconds continuous stall before latching fault
+        self.declare_parameter('motor_fault_topic', '/motor_fault')
+        self.declare_parameter('enable_stall_detection_in_mock', False)
         self.declare_parameter('publish_tf', False)           # Set True only if EKF is disabled
         self.declare_parameter('odom_frame', 'odom')
         self.declare_parameter('base_frame', 'base_link')
@@ -107,6 +115,14 @@ class AMRHardwareDriveNode(Node):
         self.declare_parameter('use_ml_feedforward', True)
         self.declare_parameter('ff_model_path', '')
         self.declare_parameter('motor_telemetry_rate', 20.0)
+        self.declare_parameter('enable_imu_wz_trim', True)
+        self.declare_parameter('enable_cross_wheel_coupling', True)
+        self.declare_parameter('enable_saturation_coupling', True)
+        self.declare_parameter('imu_topic', '/imu/data')
+        self.declare_parameter('imu_timeout', 0.25)
+        self.declare_parameter('imu_wz_kp', 0.35)
+        self.declare_parameter('imu_wz_ki', 0.80)
+        self.declare_parameter('imu_wz_max_trim', 0.18)
 
         # Read Parameters
         self.r = self.get_parameter('wheel_radius').value
@@ -124,6 +140,12 @@ class AMRHardwareDriveNode(Node):
         self.pid_kp = float(self.get_parameter('pid_kp').value)
         self.pid_ki = float(self.get_parameter('pid_ki').value)
         self.cmd_timeout = self.get_parameter('cmd_vel_timeout').value
+        self.nav_cmd_vel_timeout = float(self.get_parameter('nav_cmd_vel_timeout').value)
+        self.agv_state_topic = str(self.get_parameter('agv_state_topic').value).strip() or '/agv_state'
+        self.stall_duty_threshold = float(self.get_parameter('stall_duty_threshold').value)
+        self.stall_timeout = float(self.get_parameter('stall_timeout').value)
+        self.motor_fault_topic = str(self.get_parameter('motor_fault_topic').value).strip() or '/motor_fault'
+        self.enable_stall_detection_in_mock = bool(self.get_parameter('enable_stall_detection_in_mock').value)
         self.publish_tf = self.get_parameter('publish_tf').value
         self.odom_frame = self.get_parameter('odom_frame').value
         self.base_frame = self.get_parameter('base_frame').value
@@ -133,6 +155,14 @@ class AMRHardwareDriveNode(Node):
         self.use_ml_feedforward = bool(self.get_parameter('use_ml_feedforward').value)
         self.ff_model_path_param = str(self.get_parameter('ff_model_path').value).strip()
         self.motor_telemetry_rate = max(1.0, float(self.get_parameter('motor_telemetry_rate').value))
+        self.enable_imu_wz_trim = bool(self.get_parameter('enable_imu_wz_trim').value)
+        self.enable_cross_wheel_coupling = bool(self.get_parameter('enable_cross_wheel_coupling').value)
+        self.enable_saturation_coupling = bool(self.get_parameter('enable_saturation_coupling').value)
+        self.imu_topic = str(self.get_parameter('imu_topic').value).strip() or '/imu/data'
+        self.imu_timeout = max(0.05, float(self.get_parameter('imu_timeout').value))
+        self.imu_wz_kp = max(0.0, float(self.get_parameter('imu_wz_kp').value))
+        self.imu_wz_ki = max(0.0, float(self.get_parameter('imu_wz_ki').value))
+        self.imu_wz_max_trim = max(0.0, float(self.get_parameter('imu_wz_max_trim').value))
 
         self.meters_per_tick = (2.0 * math.pi * self.r) / self.ticks_per_rev
 
@@ -159,9 +189,13 @@ class AMRHardwareDriveNode(Node):
         self._wheel_pos_r = 0.0
         self.last_odom_time = self.get_clock().now()
 
-        # Watchdog
+        # Watchdog & motor stall / encoder-disconnect safety state
         self.last_cmd_time = self.get_clock().now()
         self._watchdog_stopped = True
+        self._nav_active = False
+        self._stall_elapsed = {'left': 0.0, 'right': 0.0}
+        self.motor_stall_latched = False
+        self.motor_stall_side = None
 
         # Closed-loop per-wheel PI + ML residual feedforward state
         self.target_vx = 0.0
@@ -179,12 +213,23 @@ class AMRHardwareDriveNode(Node):
             'left':  {
                 'v_filt': 0.0, 'integ': 0.0, 'prev_sign': 0,
                 'prev_target_v': 0.0, 'slow_integ_bias': 0.0, 'last_ff': 0.0,
+                'last_u_unsat': 0.0,
             },
             'right': {
                 'v_filt': 0.0, 'integ': 0.0, 'prev_sign': 0,
                 'prev_target_v': 0.0, 'slow_integ_bias': 0.0, 'last_ff': 0.0,
+                'last_u_unsat': 0.0,
             },
         }
+        # Coupled 50 Hz (vx, wz) + IMU yaw-rate trim state
+        self._imu_wz_filt = 0.0
+        self._last_imu_time = None
+        self._imu_wz_active = False
+        self._wz_integ = 0.0
+        self._prev_ramped_wz = 0.0
+        self._last_wz_meas = 0.0
+        self._last_wz_trim = 0.0
+        self._last_sat_coupled = False
         self.ml_ff_active = False
         self._ff_model = None
         self._load_ff_model()
@@ -210,9 +255,22 @@ class AMRHardwareDriveNode(Node):
             self.cmd_vel_callback,
             10
         )
+        self.imu_sub = self.create_subscription(
+            Imu,
+            self.imu_topic,
+            self.imu_callback,
+            10
+        )
+        self.agv_state_sub = self.create_subscription(
+            String,
+            self.agv_state_topic,
+            self.agv_state_callback,
+            10
+        )
         self.odom_pub = self.create_publisher(Odometry, '/odom', 10)
         self.joint_pub = self.create_publisher(JointState, '/joint_states', 10)
         self.motor_telemetry_pub = self.create_publisher(String, '/motor_telemetry', 10)
+        self.motor_fault_pub = self.create_publisher(String, self.motor_fault_topic, 10)
         self.tf_broadcaster = TransformBroadcaster(self) if self.publish_tf else None
 
         # Timer for Odometry & Watchdog (50 Hz)
@@ -460,6 +518,7 @@ class AMRHardwareDriveNode(Node):
             st['prev_sign'] = 0
             st['prev_target_v'] = 0.0
             st['last_ff'] = 0.0
+            st['last_u_unsat'] = 0.0
             return 0.0
 
         sign = 1 if target_v >= 0.0 else -1
@@ -530,14 +589,16 @@ class AMRHardwareDriveNode(Node):
                 ff_total = max(0.0, min(pwm_ceil, anchor + clipped_delta))
         else:
             ff = self.ff_offset + self.ff_slope * speed_tgt
-            # Temporary static-friction boost only while rotor is nearly stalled (< 0.008 m/s)
-            kick = max(0.0, min(5.5, self.breakaway_pwm - ff)) if abs(st['v_filt']) < 0.008 else 0.0
+            # Temporary static-friction boost while rotor is nearly stalled (< 0.008 m/s):
+            # reach full breakaway_pwm from rest instead of capping kick at 5.5%
+            kick = max(0.0, self.breakaway_pwm - ff) if abs(st['v_filt']) < 0.008 else 0.0
             ff_total = ff + kick
 
         st['last_ff'] = ff_total
         st['prev_target_v'] = target_v
 
         u_unsat = ff_total + self.pid_kp * err + self.pid_ki * st['integ']
+        st['last_u_unsat'] = u_unsat
         duty = max(0.0, min(self.max_pwm_cap, u_unsat))
 
         # Conditional anti-windup: freeze integrator if saturated in the error direction
@@ -548,6 +609,39 @@ class AMRHardwareDriveNode(Node):
         st['slow_integ_bias'] = (1.0 - alpha) * st['slow_integ_bias'] + alpha * st['integ']
 
         return duty
+
+    def _compute_wz_trim(self, ramped_wz: float, dt_ctrl: float, now_sec: float):
+        """Compute bounded 50 Hz yaw-rate PI trim from fresh /imu/data or encoder differential."""
+        imu_fresh = (
+            self.enable_imu_wz_trim
+            and self._last_imu_time is not None
+            and (0.0 <= (now_sec - self._last_imu_time) <= self.imu_timeout)
+        )
+        if imu_fresh:
+            wz_meas = self._imu_wz_filt
+            self._imu_wz_active = True
+        elif self.enable_cross_wheel_coupling and self.L > 1e-4:
+            wz_meas = (self._wheel_pi['right']['v_filt'] - self._wheel_pi['left']['v_filt']) / self.L
+            self._imu_wz_active = False
+        else:
+            self._imu_wz_active = False
+            self._wz_integ = 0.0
+            self._last_wz_meas = 0.0
+            self._last_wz_trim = 0.0
+            return 0.0, 0.0, 0.0
+
+        # Reset yaw-rate integrator on turning direction reversal or turn-to-straight transition
+        if (self._prev_ramped_wz != 0.0 and self._prev_ramped_wz * ramped_wz < 0.0) or (
+            abs(ramped_wz) < 0.005 and abs(self._prev_ramped_wz) >= 0.01
+        ):
+            self._wz_integ = 0.0
+
+        wz_err = ramped_wz - wz_meas
+        wz_trim_raw = self.imu_wz_kp * wz_err + self.imu_wz_ki * self._wz_integ
+        wz_trim = max(-self.imu_wz_max_trim, min(self.imu_wz_max_trim, wz_trim_raw))
+        self._last_wz_meas = wz_meas
+        self._last_wz_trim = wz_trim
+        return wz_trim, wz_err, wz_trim_raw
 
     @staticmethod
     def _ramp_cmd(cur: float, tgt: float, max_step_up: float) -> float:
@@ -564,7 +658,7 @@ class AMRHardwareDriveNode(Node):
         return tgt
 
     def _apply_closed_loop_motors(self, dt: float, now_sec: float):
-        """Run independent L/R wheel PI loops and write GPIO PWM outputs."""
+        """Run coupled (vx, wz) + 50 Hz IMU yaw-rate trim & saturation coupling, then write GPIO PWM."""
         if abs(self.target_vx) < 0.005 and abs(self.target_wz) < 0.005:
             self.stop_motors()
             return
@@ -573,8 +667,24 @@ class AMRHardwareDriveNode(Node):
         self._ramped_vx = self._ramp_cmd(self._ramped_vx, self.target_vx, 0.8 * dt_ctrl)
         self._ramped_wz = self._ramp_cmd(self._ramped_wz, self.target_wz, 2.0 * dt_ctrl)
 
-        v_left = self._ramped_vx - (self._ramped_wz * self.L / 2.0)
-        v_right = self._ramped_vx + (self._ramped_wz * self.L / 2.0)
+        wz_trim, wz_err, wz_trim_raw = self._compute_wz_trim(self._ramped_wz, dt_ctrl, now_sec)
+        self._prev_ramped_wz = self._ramped_wz
+
+        vx_eff = self._ramped_vx
+        wz_eff = self._ramped_wz + wz_trim
+        half_diff = wz_eff * self.L / 2.0
+
+        # Kinematic turn-priority saturation: preserve angular rate wz_eff if wheel speed exceeds max_speed
+        if self.enable_saturation_coupling and self.max_speed > 0.0:
+            if abs(half_diff) > self.max_speed:
+                half_diff = math.copysign(self.max_speed, half_diff)
+                wz_eff = (2.0 * half_diff) / self.L
+                vx_eff = 0.0
+            elif abs(vx_eff) + abs(half_diff) > self.max_speed:
+                vx_eff = math.copysign(max(0.0, self.max_speed - abs(half_diff)), vx_eff)
+
+        v_left = vx_eff - half_diff
+        v_right = vx_eff + half_diff
         self.target_v_l = v_left
         self.target_v_r = v_right
 
@@ -582,8 +692,48 @@ class AMRHardwareDriveNode(Node):
         dir_left = 0 if v_left >= 0.0 else 1
         dir_right = 1 if v_right >= 0.0 else 0
 
+        prev_integ_l = self._wheel_pi['left']['integ']
+        prev_slow_l = self._wheel_pi['left']['slow_integ_bias']
+        prev_integ_r = self._wheel_pi['right']['integ']
+        prev_slow_r = self._wheel_pi['right']['slow_integ_bias']
+
         duty_left = self._compute_wheel_duty('left', v_left, dt_ctrl)
         duty_right = self._compute_wheel_duty('right', v_right, dt_ctrl)
+
+        # Actuator PWM saturation coupling: preserve differential turn torque on same-direction arcs
+        sat_coupled = False
+        u_l = self._wheel_pi['left']['last_u_unsat']
+        u_r = self._wheel_pi['right']['last_u_unsat']
+        if (
+            self.enable_saturation_coupling
+            and v_left * v_right > 0.0
+            and abs(v_left) >= 0.005
+            and abs(v_right) >= 0.005
+        ):
+            if u_r > self.max_pwm_cap and u_l <= self.max_pwm_cap:
+                excess = u_r - self.max_pwm_cap
+                duty_left = max(0.0, duty_left - excess)
+                self._wheel_pi['left']['integ'] = prev_integ_l
+                self._wheel_pi['left']['slow_integ_bias'] = prev_slow_l
+                sat_coupled = True
+            elif u_l > self.max_pwm_cap and u_r <= self.max_pwm_cap:
+                excess = u_l - self.max_pwm_cap
+                duty_right = max(0.0, duty_right - excess)
+                self._wheel_pi['right']['integ'] = prev_integ_r
+                self._wheel_pi['right']['slow_integ_bias'] = prev_slow_r
+                sat_coupled = True
+
+        self._last_sat_coupled = sat_coupled
+
+        # Conditional anti-windup for 50 Hz yaw-rate trim integrator
+        if self._imu_wz_active or self.enable_cross_wheel_coupling:
+            any_wheel_sat = sat_coupled or (u_l >= self.max_pwm_cap) or (u_r >= self.max_pwm_cap)
+            trim_sat = (
+                (wz_trim_raw >= self.imu_wz_max_trim and wz_err > 0.0)
+                or (wz_trim_raw <= -self.imu_wz_max_trim and wz_err < 0.0)
+            )
+            if not any_wheel_sat and not trim_sat:
+                self._wz_integ = max(-0.25, min(0.25, self._wz_integ + wz_err * dt_ctrl))
 
         self.active_duty_l = duty_left
         self.active_duty_r = duty_right
@@ -599,9 +749,11 @@ class AMRHardwareDriveNode(Node):
 
         if (duty_left > 0.0 or duty_right > 0.0) and (now_sec - self._last_motor_log_sec >= 0.5):
             self._last_motor_log_sec = now_sec
+            imu_tag = "IMU" if self._imu_wz_active else "ENC"
             self.get_logger().info(
                 f"[MOTORS PI] L: {v_left:+.3f}m/s (meas {self._wheel_pi['left']['v_filt']:+.3f}) PWM={duty_left:.1f}% | "
-                f"R: {v_right:+.3f}m/s (meas {self._wheel_pi['right']['v_filt']:+.3f}) PWM={duty_right:.1f}%"
+                f"R: {v_right:+.3f}m/s (meas {self._wheel_pi['right']['v_filt']:+.3f}) PWM={duty_right:.1f}% | "
+                f"{imu_tag}_wz={self._last_wz_meas:+.3f} trim={wz_trim:+.3f}"
             )
 
     def stop_motors(self):
@@ -609,6 +761,11 @@ class AMRHardwareDriveNode(Node):
         self.target_wz = 0.0
         self._ramped_vx = 0.0
         self._ramped_wz = 0.0
+        self._prev_ramped_wz = 0.0
+        self._wz_integ = 0.0
+        self._last_wz_meas = 0.0
+        self._last_wz_trim = 0.0
+        self._last_sat_coupled = False
         self.target_v_l = 0.0
         self.target_v_r = 0.0
         self.active_duty_l = 0.0
@@ -619,12 +776,31 @@ class AMRHardwareDriveNode(Node):
             st['prev_target_v'] = 0.0
             st['slow_integ_bias'] = 0.0
             st['last_ff'] = 0.0
+            st['last_u_unsat'] = 0.0
         if self.mock_mode or self.chip is None:
             return
         self.lgpio.tx_pwm(self.chip, LEFT_PWM_PIN, PWM_FREQ, 0)
         self.lgpio.tx_pwm(self.chip, RIGHT_PWM_PIN, PWM_FREQ, 0)
 
-    # ── Emergency Stop & Command Velocity Callbacks ────────────────────────
+    def imu_callback(self, msg: Imu):
+        gz = float(msg.angular_velocity.z)
+        if not math.isfinite(gz):
+            return
+        now_sec = self.get_clock().now().nanoseconds / 1e9
+        if self._last_imu_time is None or (now_sec - self._last_imu_time) > self.imu_timeout:
+            self._imu_wz_filt = gz
+        else:
+            self._imu_wz_filt = 0.5 * gz + 0.5 * self._imu_wz_filt
+        self._last_imu_time = now_sec
+
+    # ── Emergency Stop, State & Command Velocity Callbacks ────────────────
+    def agv_state_callback(self, msg: String):
+        s = msg.data.strip().upper()
+        if s in ('PLANNING', 'NAVIGATING', 'YIELDING', 'DETOURING', 'RE_ROUTING', 'RECOVERY'):
+            self._nav_active = True
+        elif s in ('IDLE', 'ARRIVED', 'CANCELLED', 'PREEMPTED'):
+            self._nav_active = False
+
     def estop_callback(self, msg: Bool):
         if msg.data:
             if not self.estop_active:
@@ -635,9 +811,16 @@ class AMRHardwareDriveNode(Node):
             if self.estop_active:
                 self.get_logger().info("[E-STOP] /agv_estop cleared — /cmd_vel unlocked.")
             self.estop_active = False
+            if self.motor_stall_latched:
+                self.get_logger().info(
+                    f"[SAFETY: MOTOR_STALL] /agv_estop False received — clearing latched {self.motor_stall_side} stall."
+                )
+            self.motor_stall_latched = False
+            self.motor_stall_side = None
+            self._stall_elapsed = {'left': 0.0, 'right': 0.0}
 
     def cmd_vel_callback(self, msg: Twist):
-        if self.estop_active:
+        if self.estop_active or self.motor_stall_latched:
             self.stop_motors()
             return
         now = self.get_clock().now()
@@ -665,8 +848,11 @@ class AMRHardwareDriveNode(Node):
         dt_ctrl = min(dt, 0.25)
 
         # Watchdog check: halt active motion once when /cmd_vel stream drops
+        active_cmd_timeout = (
+            min(self.cmd_timeout, self.nav_cmd_vel_timeout) if self._nav_active else self.cmd_timeout
+        )
         time_since_cmd = (current_time - self.last_cmd_time).nanoseconds / 1e9
-        timed_out = (time_since_cmd > self.cmd_timeout)
+        timed_out = (time_since_cmd > active_cmd_timeout)
         if timed_out:
             was_moving = (
                 self.active_duty_l > 0.0 or self.active_duty_r > 0.0 or
@@ -677,7 +863,7 @@ class AMRHardwareDriveNode(Node):
                 self._watchdog_stopped = True
                 if was_moving:
                     self.get_logger().warn(
-                        f"[WATCHDOG] /cmd_vel silent for {time_since_cmd:.2f}s (> {self.cmd_timeout:.2f}s); motors halted."
+                        f"[WATCHDOG] /cmd_vel silent for {time_since_cmd:.2f}s (> {active_cmd_timeout:.2f}s); motors halted."
                     )
 
         # Capture encoder deltas atomically (swap channels if physically inverted)
@@ -694,6 +880,47 @@ class AMRHardwareDriveNode(Node):
 
         self.prev_left_ticks = cur_l
         self.prev_right_ticks = cur_r
+
+        # 50 Hz per-wheel motor-stall / encoder-disconnect detection
+        if (
+            (not self.mock_mode or self.enable_stall_detection_in_mock)
+            and not timed_out
+            and not self.estop_active
+            and not self.motor_stall_latched
+        ):
+            wheel_checks = (
+                ('left', self.active_duty_l, delta_l),
+                ('right', self.active_duty_r, delta_r),
+            )
+            for side, duty, delta in wheel_checks:
+                if duty > self.stall_duty_threshold and delta == 0:
+                    self._stall_elapsed[side] += dt_ctrl
+                else:
+                    self._stall_elapsed[side] = 0.0
+
+            for side, duty, _ in wheel_checks:
+                if self._stall_elapsed[side] > self.stall_timeout:
+                    self.motor_stall_latched = True
+                    self.motor_stall_side = side
+                    fault_duty = duty
+                    fault_dur = self._stall_elapsed[side]
+                    self.stop_motors()
+                    fault_msg = String()
+                    fault_msg.data = json.dumps({
+                        'fault': 'MOTOR_STALL',
+                        'side': side,
+                        'duty_pct': round(float(fault_duty), 2),
+                        'delta_ticks': 0,
+                        'stall_sec': round(float(fault_dur), 3),
+                        'timestamp': round(current_time.nanoseconds / 1e9, 3),
+                    })
+                    self.motor_fault_pub.publish(fault_msg)
+                    self.get_logger().error(
+                        f"[SAFETY: MOTOR_STALL] {side} wheel duty={fault_duty:.1f}% "
+                        f"(> {self.stall_duty_threshold:.1f}%) with delta_ticks=0 for "
+                        f"{fault_dur:.3f}s (> {self.stall_timeout:.2f}s); motors halted & latched."
+                    )
+                    break
 
         # Distance traveled by each wheel
         d_left = delta_l * self.meters_per_tick
@@ -721,7 +948,7 @@ class AMRHardwareDriveNode(Node):
         self._wheel_pi['right']['v_filt'] = 0.45 * v_r_meas + 0.55 * self._wheel_pi['right']['v_filt']
 
         # 50 Hz Closed-loop per-wheel PI velocity control
-        if not timed_out and not self.estop_active:
+        if not timed_out and not self.estop_active and not self.motor_stall_latched:
             self._apply_closed_loop_motors(dt_ctrl, current_time.nanoseconds / 1e9)
 
         # Orientation Quaternion
@@ -812,6 +1039,12 @@ class AMRHardwareDriveNode(Node):
                 'integ_l': round(float(self._wheel_pi['left']['integ']), 5),
                 'integ_r': round(float(self._wheel_pi['right']['integ']), 5),
                 'ml_ff_active': bool(self.ml_ff_active),
+                'wz_meas': round(float(self._last_wz_meas), 4),
+                'wz_trim': round(float(self._last_wz_trim), 4),
+                'imu_wz_active': bool(self._imu_wz_active),
+                'sat_coupled': bool(self._last_sat_coupled),
+                'stall_latched': bool(self.motor_stall_latched),
+                'stall_side': self.motor_stall_side,
             })
             self.motor_telemetry_pub.publish(tel_msg)
 

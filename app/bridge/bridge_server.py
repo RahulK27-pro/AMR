@@ -1273,6 +1273,8 @@ class PiRemoteManager:
         self.start_time: Optional[float] = None
         self.clock_synced: Optional[bool] = None
         self.clock_sync_at: Optional[float] = None
+        self.clock_skew_ms: Optional[float] = None
+        self.clock_sync_warning: Optional[str] = None
         self._refresh_inflight = False
 
     def _remote_dir_expr(self) -> str:
@@ -1408,6 +1410,8 @@ class PiRemoteManager:
             'last_error': self.last_error,
             'clock_synced': self.clock_synced,
             'clock_sync_at': round(self.clock_sync_at, 2) if self.clock_sync_at else None,
+            'clock_skew_ms': round(self.clock_skew_ms, 2) if self.clock_skew_ms is not None else None,
+            'clock_sync_warning': self.clock_sync_warning,
             'checked_at': round(self.last_check_time, 2) if self.last_check_time else None,
         }
 
@@ -1429,20 +1433,70 @@ class PiRemoteManager:
             threading.Thread(target=_bg, daemon=True).start()
         return snap
 
-    def sync_clock(self, pi_ip: Optional[str] = None) -> bool:
+    def _measure_clock_offset_ms(self, pi_ip: str) -> Optional[Tuple[float, float]]:
+        """Measure (pi_minus_laptop_ms, rtt_ms) via SSH round-trip midpoint."""
+        try:
+            t0 = time.time()
+            res = self._run_ssh(
+                pi_ip,
+                "python3 -c 'import time; print(f\"{time.time():.6f}\")' 2>/dev/null || date +%s.%N",
+                timeout=3.5,
+            )
+            t1 = time.time()
+            if res.returncode != 0:
+                return None
+            lines = [ln.strip() for ln in (res.stdout or '').splitlines() if ln.strip()]
+            if not lines:
+                return None
+            pi_epoch = float(lines[-1])
+            rtt_s = max(0.0, t1 - t0)
+            laptop_mid = t0 + 0.5 * rtt_s
+            skew_ms = (pi_epoch - laptop_mid) * 1000.0
+            return (skew_ms, rtt_s * 1000.0)
+        except Exception:
+            return None
+
+    def sync_clock(self, pi_ip: Optional[str] = None, max_skew_ms: float = 50.0) -> bool:
         target_ip = (pi_ip or AMR_PI_IP).strip()
         try:
-            epoch_str = f"{time.time():.6f}"
+            pre = self._measure_clock_offset_ms(target_ip)
+            half_rtt_s = (pre[1] / 2000.0) if pre is not None else 0.0
+            epoch_str = f"{time.time() + half_rtt_s:.6f}"
             res = self._run_ssh(target_ip, f"sudo -n date -s '@{epoch_str}'", timeout=3.5)
-            ok = (res.returncode == 0)
+            set_ok = (res.returncode == 0)
+
+            post = self._measure_clock_offset_ms(target_ip)
+            measured_skew = post[0] if post is not None else (0.0 if set_ok else (pre[0] if pre is not None else None))
+            within_tol = (measured_skew is not None and abs(measured_skew) <= max_skew_ms)
+            ok = set_ok or within_tol
+
+            warn_msg: Optional[str] = None
+            if measured_skew is not None and abs(measured_skew) > max_skew_ms:
+                warn_msg = (
+                    f"Pi-to-Laptop clock skew {measured_skew:+.1f} ms exceeds {max_skew_ms:.0f} ms "
+                    f"(set_ok={set_ok}); AMCL/TF scan drops possible. "
+                    f"On Pi run: sudo date -s '@{time.time():.3f}' (WSL2 host: sudo hwclock -s)."
+                )
+                logger.warning(f"[PiRemoteManager] {warn_msg}")
+            elif not ok:
+                warn_msg = (
+                    f"Unable to measure or sync clock with Pi ({target_ip}); "
+                    f"ensure SSH/passwordless sudo or NTP/chrony is active."
+                )
+                logger.warning(f"[PiRemoteManager] {warn_msg}")
+
             with self.lock:
                 self.clock_synced = ok
+                self.clock_skew_ms = measured_skew
+                self.clock_sync_warning = warn_msg
                 if ok:
                     self.clock_sync_at = time.time()
             return ok
         except Exception:
             with self.lock:
                 self.clock_synced = False
+                self.clock_skew_ms = None
+                self.clock_sync_warning = f"Clock sync exception against {target_ip}"
             return False
 
     def clear_remote_slam_tf(self, pi_ip: Optional[str] = None) -> bool:
@@ -1787,9 +1841,9 @@ class SystemLaunchManager:
         auto_start_pi: bool = False,
         stop_pi_on_stop: bool = False,
         use_bt: bool = False,
-        enable_ml_perception: bool = False,
-        enable_ml_drift: bool = False,
-        enable_rl_mppi_tuner: bool = False,
+        enable_ml_perception: bool = True,
+        enable_ml_drift: bool = True,
+        enable_rl_mppi_tuner: bool = True,
         enable_congestion_aware_routing: bool = False,
     ) -> dict:
         with self.lock:
@@ -1972,12 +2026,12 @@ class SystemLaunchManager:
 
             flags = ml_flags or {}
             bt_flag = 'true' if flags.get('use_bt', False) else 'false'
-            ml_perc_flag = 'true' if flags.get('enable_ml_perception', False) else 'false'
-            ml_drift_flag = 'true' if flags.get('enable_ml_drift', False) else 'false'
-            ml_tuner_flag = 'true' if flags.get('enable_rl_mppi_tuner', False) else 'false'
+            ml_perc_flag = 'true' if flags.get('enable_ml_perception', True) else 'false'
+            ml_drift_flag = 'true' if flags.get('enable_ml_drift', True) else 'false'
+            ml_tuner_flag = 'true' if flags.get('enable_rl_mppi_tuner', True) else 'false'
             ml_cong_flag = 'true' if flags.get('enable_congestion_aware_routing', False) else 'false'
 
-            # Keep exact hardware navigation speeds & conservative non-ML defaults unless overridden
+            # Enable ML perception, drift, and RL MPPI tuner by default; keep congestion routing false to preserve LoS geometry
             hw_cmd = (
                 rviz_env_prefix
                 + f"unset ROS_LOCALHOST_ONLY && "
@@ -2120,9 +2174,9 @@ class SystemLaunchManager:
 
             flags = ml_flags or {}
             use_bt = bool(flags.get('use_bt', False))
-            ml_perc_flag = 'true' if flags.get('enable_ml_perception', False) else 'false'
-            ml_drift_flag = 'true' if flags.get('enable_ml_drift', False) else 'false'
-            ml_tuner_flag = 'true' if flags.get('enable_rl_mppi_tuner', False) else 'false'
+            ml_perc_flag = 'true' if flags.get('enable_ml_perception', True) else 'false'
+            ml_drift_flag = 'true' if flags.get('enable_ml_drift', True) else 'false'
+            ml_tuner_flag = 'true' if flags.get('enable_rl_mppi_tuner', True) else 'false'
             ml_cong_flag = 'true' if flags.get('enable_congestion_aware_routing', False) else 'false'
 
             runner_cmd = (
@@ -2460,6 +2514,8 @@ class AmrBridgeNode(Node):
         self.create_subscription(OccupancyGrid, '/map', self._map_cb, latched_map_qos)
         # Latched map-match & localization verification status from auto_localizer
         self.create_subscription(String, '/localization_status', self._loc_status_cb, latched_map_qos)
+        # 50 Hz drive watchdog stall/encoder-disconnect latch
+        self.create_subscription(String, '/motor_fault', self._motor_fault_cb, 10)
 
         # Exploration status & frontiers subscriptions
         if _EXPLORE_MSGS_AVAILABLE:
@@ -2484,6 +2540,7 @@ class AmrBridgeNode(Node):
         self._estop_latched = False
         self.localization_status: Optional[dict] = None
         self._loc_status_rx_time = 0.0
+        self.motor_fault: Optional[dict] = None
         self._tf_buffer   = None
         self._tf_listener = None
         if _TF2_AVAILABLE:
@@ -2570,6 +2627,7 @@ class AmrBridgeNode(Node):
         self._estop_latched = False
         self.localization_status: Optional[dict] = None
         self._loc_status_rx_time = 0.0
+        self.motor_fault = None
         self.explore_raw_status = 'idle'
         self.explore_status_label = 'Not started'
         self.is_exploring = False
@@ -2721,7 +2779,7 @@ class AmrBridgeNode(Node):
             self.path_waypoints = []
         if self.active_place_nav:
             self.active_place_nav['nav_state'] = msg.data
-            if msg.data in ('WHEEL_SLIP', 'MAP_MISMATCH', 'ESTOP'):
+            if msg.data in ('WHEEL_SLIP', 'MAP_MISMATCH', 'ESTOP', 'MOTOR_STALL'):
                 self.active_place_nav['status'] = msg.data
             elif msg.data == 'IDLE' and self.active_place_nav.get('status') in (
                 'NAVIGATING', 'PLANNING', 'YIELDING', 'RECOVERY', 'DETOURING', 'RE_ROUTING'
@@ -2748,11 +2806,25 @@ class AmrBridgeNode(Node):
         except Exception:
             pass
 
+    def _motor_fault_cb(self, msg):
+        try:
+            data = json.loads(msg.data)
+            self.motor_fault = data
+            if isinstance(data, dict) and data.get('fault') == 'MOTOR_STALL':
+                self.nav_state = 'MOTOR_STALL'
+                if self.active_place_nav:
+                    self.active_place_nav['nav_state'] = 'MOTOR_STALL'
+                    self.active_place_nav['status'] = 'MOTOR_STALL'
+        except Exception:
+            pass
+
     def get_dispatch_block_error(self) -> Optional[str]:
         if self._estop_latched or self.nav_state == 'ESTOP':
             return 'E-STOP active. Clear E-STOP before dispatching navigation.'
-        if self.nav_state in ('WHEEL_SLIP', 'MAP_MISMATCH'):
+        if self.nav_state in ('WHEEL_SLIP', 'MAP_MISMATCH', 'MOTOR_STALL'):
             return f'Navigation halted by safety fault ({self.nav_state}). Re-localize or clear fault before dispatching.'
+        if isinstance(self.motor_fault, dict) and self.motor_fault.get('fault') == 'MOTOR_STALL':
+            return 'Navigation halted by safety fault (MOTOR_STALL). Clear E-STOP before dispatching.'
         loc = self.localization_status
         if loc and not loc.get('verified', True):
             st = loc.get('status', '')
@@ -2976,8 +3048,10 @@ class AmrBridgeNode(Node):
                         self._nav_cancel_client.call_async(CancelGoal.Request())
                 except Exception:
                     pass
-        elif self.nav_state in ('ESTOP', 'WHEEL_SLIP', 'MAP_MISMATCH'):
-            self.nav_state = 'IDLE'
+        else:
+            self.motor_fault = None
+            if self.nav_state in ('ESTOP', 'WHEEL_SLIP', 'MAP_MISMATCH', 'MOTOR_STALL'):
+                self.nav_state = 'IDLE'
 
     def publish_initial_pose(self, x: float, y: float, theta: float):
         msg = PoseWithCovarianceStamped()
@@ -3329,9 +3403,12 @@ class AmrBridgeNode(Node):
                 'loc_verified':        bool(self.localization_status.get('verified', True)) if self.localization_status else (amcl_alive or map_tf_locked),
                 'clock_synced':        pi_ssh_snap.get('clock_synced') if pi_ssh_snap else None,
                 'clock_sync_at':       pi_ssh_snap.get('clock_sync_at') if pi_ssh_snap else None,
+                'clock_skew_ms':       pi_ssh_snap.get('clock_skew_ms') if pi_ssh_snap else None,
+                'clock_sync_warning':  pi_ssh_snap.get('clock_sync_warning') if pi_ssh_snap else None,
                 'pi_ssh':              pi_ssh_snap,
             },
             'localization_status': self.localization_status,
+            'motor_fault':         self.motor_fault,
             'pose':            self.pose,
             'velocity':        self.velocity,
             'min_obstacle_dist': round(obs_dist, 3) if obs_dist is not None else None,
@@ -3458,9 +3535,9 @@ class SystemStartRequest(BaseModel):
     auto_start_pi: bool = False
     stop_pi_on_stop: bool = False
     use_bt: bool = False
-    enable_ml_perception: bool = False
-    enable_ml_drift: bool = False
-    enable_rl_mppi_tuner: bool = False
+    enable_ml_perception: bool = True
+    enable_ml_drift: bool = True
+    enable_rl_mppi_tuner: bool = True
     enable_congestion_aware_routing: bool = False
 
 

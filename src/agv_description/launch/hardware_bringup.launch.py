@@ -43,6 +43,9 @@ def generate_launch_description():
     enable_slam = LaunchConfiguration('enable_slam')
     use_ml_feedforward = LaunchConfiguration('use_ml_feedforward')
     ff_model_path = LaunchConfiguration('ff_model_path')
+    enable_imu_wz_trim = LaunchConfiguration('enable_imu_wz_trim')
+    enable_cross_wheel_coupling = LaunchConfiguration('enable_cross_wheel_coupling')
+    enable_saturation_coupling = LaunchConfiguration('enable_saturation_coupling')
 
     declare_lidar = DeclareLaunchArgument(
         'enable_lidar', default_value='true',
@@ -65,12 +68,24 @@ def generate_launch_description():
         description='Whether to launch SLAM Toolbox onboard the robot'
     )
     declare_use_ml_ff = DeclareLaunchArgument(
-        'use_ml_feedforward', default_value='false',
+        'use_ml_feedforward', default_value='true',
         description='Whether to enable pure-Python ML residual feedforward in motor drive node'
     )
     declare_ff_model = DeclareLaunchArgument(
         'ff_model_path', default_value='',
         description='Optional explicit path to motor_feedforward.json'
+    )
+    declare_imu_wz_trim = DeclareLaunchArgument(
+        'enable_imu_wz_trim', default_value='true',
+        description='Whether to enable 50 Hz /imu/data yaw-rate trim in motor drive node'
+    )
+    declare_cross_wheel = DeclareLaunchArgument(
+        'enable_cross_wheel_coupling', default_value='true',
+        description='Whether to enable encoder cross-wheel yaw coupling when IMU is unavailable'
+    )
+    declare_sat_coupling = DeclareLaunchArgument(
+        'enable_saturation_coupling', default_value='true',
+        description='Whether to couple L/R wheel saturation to preserve turn rate wz'
     )
 
     # 1. Robot State Publisher (Static & Kinematic TFs from URDF)
@@ -95,20 +110,26 @@ def generate_launch_description():
         parameters=[{
             'wheel_radius': 0.035,
             'wheel_separation': 0.240,
-            'ticks_per_rev': 4713,
+            # Dec 7 calibration: hardware odometry under-read by ~1.11x linearly (1.1202x angularly).
+            # Adjusted ticks_per_rev = 4713 / 1.11 = 4246 while keeping wheel_radius=0.035 aligned with URDF.
+            # Recommend verifying physical displacement with a 2 m tape-measure straight run.
+            'ticks_per_rev': 4246,
             'max_wheel_speed': 0.65,
             'min_pwm': 18.0,
             'max_pwm': 100.0,
             'max_pwm_cap': 35.0,
             'min_pivot_pwm': 16.0,
             'max_pivot_pwm': 22.0,
-            'ff_offset': 1.5,
+            'ff_offset': 0.0,
             'ff_slope': 110.0,
             'breakaway_pwm': 14.5,
             'pid_kp': 85.0,
             'pid_ki': 160.0,
             'odom_rate': 50.0,
             'cmd_vel_timeout': 1.5,
+            'nav_cmd_vel_timeout': 0.45,
+            'stall_duty_threshold': 20.0,
+            'stall_timeout': 0.6,
             'publish_tf': False,  # EKF publishes odom -> base_link
             'odom_frame': 'odom',
             'base_frame': 'base_link',
@@ -117,6 +138,12 @@ def generate_launch_description():
             'invert_odom_linear': True,
             'use_ml_feedforward': ParameterValue(use_ml_feedforward, value_type=bool),
             'ff_model_path': ParameterValue(ff_model_path, value_type=str),
+            'enable_imu_wz_trim': ParameterValue(enable_imu_wz_trim, value_type=bool),
+            'enable_cross_wheel_coupling': ParameterValue(enable_cross_wheel_coupling, value_type=bool),
+            'enable_saturation_coupling': ParameterValue(enable_saturation_coupling, value_type=bool),
+            'imu_wz_kp': 0.35,
+            'imu_wz_ki': 0.80,
+            'imu_wz_max_trim': 0.18,
             'use_sim_time': False
         }]
     )
@@ -192,6 +219,9 @@ def generate_launch_description():
         declare_slam,
         declare_use_ml_ff,
         declare_ff_model,
+        declare_imu_wz_trim,
+        declare_cross_wheel,
+        declare_sat_coupling,
         LogInfo(msg="=== Launching AMR Physical Hardware Stack (Pi 5) ==="),
         robot_state_publisher_node,
         motor_drive_node,
