@@ -1,0 +1,919 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[a4paper, top=0.80in, bottom=0.80in, left=0.72in, right=0.72in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb}
+\usepackage{longtable,array,tabularx}
+\usepackage{color}
+\usepackage{fancyhdr}
+\usepackage{url}
+
+% Portable table rule macros (without requiring booktabs.sty)
+\newcommand{\toprule}{\hline\noalign{\smallskip}}
+\newcommand{\midrule}{\noalign{\smallskip}\hline\noalign{\smallskip}}
+\newcommand{\bottomrule}{\noalign{\smallskip}\hline}
+
+% Palette definition
+\definecolor{primary}{rgb}{0.07, 0.24, 0.48}
+\definecolor{secondary}{rgb}{0.14, 0.38, 0.62}
+\definecolor{darkgray}{rgb}{0.25, 0.25, 0.25}
+\definecolor{lightgray}{rgb}{0.94, 0.95, 0.97}
+\definecolor{accent}{rgb}{0.76, 0.14, 0.14}
+\definecolor{tealnote}{rgb}{0.06, 0.42, 0.38}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\textcolor{darkgray}{\footnotesize \textbf{Autonomous Mobile Robot (AMR)} $|$ Unified Engineering \& Mathematical Report}}
+\rhead{\textcolor{darkgray}{\footnotesize Classical Architecture, Sim-to-Real \& Future Scope}}
+\cfoot{\textcolor{darkgray}{\footnotesize Page \thepage}}
+
+\renewcommand{\headrulewidth}{0.5pt}
+\renewcommand{\footrulewidth}{0.5pt}
+\setlength{\headheight}{14pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.42em}
+
+\newcommand{\wrap}[1]{\operatorname{wrap2pi}\!\left(#1\right)}
+\newcommand{\clamp}[3]{\operatorname{clamp}\!\left(#1,\,#2,\,#3\right)}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\begin{document}
+\sloppy
+\emergencystretch=2.5em
+
+% =========================================================================
+% Title Banner & Metadata
+% =========================================================================
+\begin{center}
+    {\Huge \textcolor{primary}{\textbf{Autonomous Mobile Robot (AMR)}}}\\[0.22cm]
+    {\LARGE \textcolor{secondary}{\textbf{Unified Technical Architecture, Mathematical Formulations,}}}\\[0.10cm]
+    {\LARGE \textcolor{secondary}{\textbf{Simulation \& Hardware Realization, and Empirical Evaluation}}}\\[0.32cm]
+    {\large \textbf{End-to-End Classical Stack Verification (SLAM, Exploration, Dual-Stage Localization,}}\\[0.08cm]
+    {\large \textbf{Topological Routing, Vectorized MPPI, 3-Tier Evasion) and Adaptive ML/RL Future Scope}}\\[0.24cm]
+    {\footnotesize\begin{tabular}{@{}p{3.6cm}l@{}}
+        \textbf{Middleware \& Simulation:} & ROS 2 Jazzy Jalisco $|$ Gazebo Harmonic 8.x $|$ CycloneDDS (\code{rmw\_cyclonedds\_cpp}, Domain 7) \\
+        \textbf{Compute Topology:} & Raspberry Pi 5 (RP1 \code{lgpio}) + Offboard WSL2 Workstation (Ubuntu 24.04 LTS) \\
+        \textbf{Languages \& HMI:} & Python 3.12 $|$ C++17 $|$ FastAPI + WebSocket $|$ React 18 Canvas $|$ Flutter Mobile Client \\
+        \textbf{Scope Discipline:} & Classical Baseline (Sections 1--6) $|$ Undocumented HW Audit (Sec.~4.4) $|$ Future ML/RL (Sec.~7)
+    \end{tabular}}
+\end{center}
+
+\vspace{0.20cm}
+\hrule height 1pt
+\vspace{0.25cm}
+
+\begin{abstract}
+\noindent This unified technical report consolidates the complete systems engineering specification, standalone mathematical derivations, Gazebo Harmonic simulation infrastructure, physical Raspberry Pi 5 hardware realization, empirical field and simulation benchmarks, and sim-to-real comparative analysis of the Autonomous Mobile Robot (\textbf{AMR}) platform. In its validated production configuration, the classical autonomy stack enforces a strict \emph{single-velocity-authority} invariant in which \code{route\_runner.py} holds exclusive publish rights to \code{/cmd\_vel} while decoupling global topological pathfinding from reactive predictive control. Onboard the Raspberry Pi 5, direct register-backed \code{lgpio} (\code{/dev/gpiochip4}) drives dual RMCS-2305 DC motor channels ($1\text{ kHz}$ PWM) with closed-loop velocity PI, friction feedforward, and $50\text{ Hz}$ IMU yaw-rate trim from quadrature Hall encoders ($4{,}713\text{ ticks/rev}$), a GY-91 MPU-6500 IMU ($0\text{x}68$), and a pure-Python YDLIDAR X2 driver (\code{/dev/ttyUSB0}). Offboard over CycloneDDS Domain 7 unicast, the workstation executes online asynchronous \code{slam\_toolbox} mapping, wavefront frontier exploration (\code{explore\_lite}), continuous-discrete Extended Kalman Filtering (\code{robot\_localization}) coupled with KLD-adaptive AMCL and a zero-prior correlative auto-localizer (\code{amr\_auto\_localizer.py}), Euclidean Distance Transform topological graph extraction (\code{graph\_extractor.py}), $O(\log N)$ KD-Tree Dijkstra routing, a $10\text{ Hz}$ vectorized Model Predictive Path Integral (MPPI) controller ($K=80$), 3-tier dynamic obstacle avoidance with multi-scan ghost rejection, \code{py\_trees} mission orchestration (\code{bt\_manager.py}), and a FastAPI + HTML5 Canvas / Flutter HMI (\code{bridge\_server.py}). Empirical analysis spans standardized literature benchmarks ($0.311\text{ \%/s}$ exploration coverage rate, $50\text{ ms}$ Dijkstra latency, $0.1055\text{ m}$ nominal tracking RMSE, $0.0\%$ collision rate), a complete $7$-waypoint simulation patrol ($23.195\text{ m}$ in $82.70\text{ s}$), and $52$ hardware navigation logs totaling $61$ verified goal arrivals ($0.0953\text{ m}$ mean arrival error), $38$ zero-prior localization solves ($0.957$ mean post-tuning score in $217.3\text{ ms}$), and $167.08\text{ m}$ of logged EKF hardware traversal. Experimental zero-dependency \code{.npz} machine learning perception, feedforward, drift diagnostics, and RL-adaptive MPPI controllers are preserved separately in Section~7 as future scope, reflecting their default-disabled state (\code{false}) in validated hardware launch configurations.
+\end{abstract}
+
+\vspace{0.15cm}
+\hrule
+\vspace{0.25cm}
+\tableofcontents
+\vspace{0.35cm}
+\hrule height 1pt
+\vspace{0.40cm}
+
+% =========================================================================
+% SECTION 1
+% =========================================================================
+\section{Technical Aspects \& System Architecture}
+
+The AMR navigation stack is architected to cleanly separate high-level facility topology management from real-time stochastic local trajectory generation and bare-metal electro-mechanical actuation. Across both simulation and physical hardware deployments, the software topology obeys deterministic transform hierarchy conventions (REP-105), bounded computational domains, and an invariant single-authority command pipeline.
+
+\subsection{Computational Partitioning \& Single Velocity Command Authority}
+
+Execution across the robotic platform is partitioned into four logical layers, mapped onto two physical compute hosts during hardware operation and co-located in localhost IPC during simulation:
+
+\begin{enumerate}
+    \item \textbf{Electro-Mechanical Simulation or Hardware I/O Domain:}
+    \begin{itemize}
+        \item \emph{Simulation (\code{gazebo.launch.py}):} Gazebo Harmonic 8.x integrates rigid-body dynamics, wheel-ground contact mechanics, a $360^\circ$ GPU LiDAR ($10\text{ Hz}$), a $6$-DOF IMU ($50\text{ Hz}$), differential-drive encoders ($50\text{ Hz}$), and moving pedestrian/cart agents, bridged into ROS~2 via \code{ros\_gz\_bridge}.
+        \item \emph{Physical Hardware (Raspberry Pi 5, \code{hardware\_bringup.launch.py}):} Runs onboard real-time sensor and motor nodes directly on RP1 Southbridge GPIO (\code{lgpio}), I$^2$C Bus~1, and USB serial without an external microcontroller, alongside \code{robot\_state\_publisher} and the $50\text{ Hz}$ \code{ekf\_filter\_node}.
+    \end{itemize}
+    \item \textbf{State Estimation \& Global Localization Domain:} The continuous-discrete \code{robot\_localization} EKF estimates locally smooth odometry (\code{/odometry/filtered} and \code{odom -> base\_link}) at $50\text{ Hz}$. During mapping, \code{slam\_toolbox} supplies \code{map -> odom}; during autonomous navigation, \code{nav2\_amcl} ($2\text{ Hz}$ TF) fuses planar scans against the persistent occupancy grid, seeded either at spawn (simulation) or by \code{amr\_auto\_localizer.py} (hardware).
+    \item \textbf{Autonomous Navigation \& Evasion Domain (\code{route\_runner.py}):} Operates offboard on the workstation during physical runs (via CycloneDDS Domain~7 unicast) or locally in simulation. It performs KD-Tree roadmap snapping, dynamic Dijkstra routing, path densification, $10\text{ Hz}$ vectorized MPPI rollout optimization, 3-tier dynamic obstacle avoidance, wheel-slip monitoring, and recovery execution.
+    \item \textbf{Mission Orchestration \& Full-Stack HMI Domain:} \code{bt\_manager.py} orchestrates multi-waypoint patrol and recovery trees via \code{py\_trees}, while \code{bridge\_server.py} hosts an asynchronous FastAPI/Uvicorn server (port \code{8000}) bridging telemetry ($5\text{ Hz}$ WebSocket) and dispatch commands ($52$ REST endpoints) to React~18 and Flutter client interfaces.
+\end{enumerate}
+
+\paragraph{Single Velocity Command Authority.}
+Conventional Nav2 deployments running concurrent DWB/TEB controllers, behavior servers, and external teleoperation scripts risk twist interleaving and heading oscillation on \code{/cmd\_vel}. In this architecture, \code{route\_runner.py} retains exclusive publish authority over \code{/cmd\_vel} during autonomous navigation. External triggers---behavior tree leaves, REST/WebSocket teleoperation, pause/resume signals, map-mismatch halts, wheel-slip faults, and emergency stop commands---route through \code{route\_runner}'s internal state machine (\code{IDLE}, \code{NAVIGATING}, \code{YIELDING}, \code{PAUSED}, \code{FAULT}), guaranteeing monotonic slew-rate limiting and zero race conditions on downstream wheel actuators. Note that during standalone Stage-1 frontier exploration (\code{mapping\_session.launch.py} or \code{hardware\_mapping.launch.py} with \code{run\_explore:=true}), \code{route\_runner.py} is inactive and Nav2's \code{controller\_server} / \code{collision\_monitor} assumes temporary \code{/cmd\_vel} authority.
+
+\subsection{Coordinate Transform Tree (TF2 REP-105 Hierarchy)}
+
+All geometric reasoning conforms strictly to ROS~2 REP-105 coordinate semantics:
+\begin{equation}
+\begin{aligned}
+\text{map} \xrightarrow[\text{slam\_toolbox / AMCL (2 Hz)}]{} \text{odom} &\xrightarrow[\text{EKF (50 Hz)}]{} \text{base\_link} \\
+&\xrightarrow[\text{URDF / Joints}]{} \{\text{lidar\_link}\!\to\!\text{laser\_frame},\, \text{imu\_link},\, \text{wheels},\, \text{casters}\}
+\end{aligned}
+\end{equation}
+Note on hardware TF naming: in \code{warehouse\_agv.urdf}, the LiDAR chassis cylinder is \code{lidar\_link} at $(0, 0, 0.145)\text{ m}$ and the emitter optical plane is the child static link \code{laser\_frame} at $+0.015\text{ m}$ ($z=0.160\text{ m}$ above ground), while \code{imu\_link} is rigidly mounted at $(0.050, 0, 0.1225)\text{ m}$. On hardware, \code{ydlidar\_x2.yaml} declares \code{frame\_id: laser\_frame} (\code{amr\_lidar\_node.py}) and \code{amr\_imu\_node.py} stamps \code{frame\_id: imu\_link}; in Gazebo Harmonic, the GPU LiDAR plugin publishes \code{gz\_frame\_id: lidar\_link}.
+
+\subsection{Differential-Drive Kinematics \& Rigid-Body Spatial Modeling}
+
+The AMR is modeled as a symmetric non-holonomic two-wheel differential-drive ground platform supported fore and aft by passive spherical casters. In the verified active URDF (\code{warehouse\_agv.urdf}) and calibrated physical drive controller (\code{amr\_hardware\_drive\_node.py}), the geometric constants are drive wheel radius $r = 0.035\text{ m}$ (diameter $70\text{ mm}$, width $0.030\text{ m}$), wheel track baseline $L = 0.240\text{ m}$ ($y = \pm 0.120\text{ m}$), cylindrical chassis radius $R_{\text{base}} = 0.11\text{ m}$ (height $0.10\text{ m}$ at $z_{\text{center}}=0.070\text{ m}$ providing $0.020\text{ m}$ bottom clearance above $z=0$ ground), and rigid URDF link mass sum $M = 9.75\text{ kg}$ ($8.0\text{ kg}$ chassis, $2 \times 0.50\text{ kg}$ wheels, $2 \times 0.10\text{ kg}$ casters, $0.50\text{ kg}$ LiDAR, $0.05\text{ kg}$ IMU).
+
+\emph{Transparency Note on Pre-Calibration Geometry:} Earlier technical documentation (\code{AMR\_\allowbreak Comprehensive\_\allowbreak Technical\_\allowbreak Report.tex} and \code{AMR\_\allowbreak Mathematical\_\allowbreak Formulations\_\allowbreak Report.tex}) retained pre-calibration simulation values ($r = 0.025\text{ m}$, $L = 0.260\text{ m}$, chassis height $H = 0.08\text{ m}$, total mass $10.0\text{ kg}$ or $10.4\text{ kg}$). Both the calibrated live URDF/hardware values and historical values are cross-referenced explicitly in Sections~1.5 and~2.1.
+
+In planar $SE(2)$ with configuration $\mathbf{q} = [x, y, \theta]^\top$, right/left wheel angular velocities $\omega_R, \omega_L$ map to body twist $(v, \omega)^\top$ via:
+\begin{equation}
+\begin{bmatrix} v \\ \omega \end{bmatrix} = \begin{bmatrix} \frac{r}{2} & \frac{r}{2} \\ \frac{r}{L} & -\frac{r}{L} \end{bmatrix} \begin{bmatrix} \omega_R \\ \omega_L \end{bmatrix}, \qquad
+\omega_R = \frac{2v + L\omega}{2r}, \quad \omega_L = \frac{2v - L\omega}{2r},
+\end{equation}
+governing continuous pose evolution $\dot{\mathbf{q}} = [v\cos\theta,\, v\sin\theta,\, \omega]^\top$ under the zero-lateral-slip constraint $-\dot{x}\sin\theta + \dot{y}\cos\theta = 0$, integrated over discrete steps using exact circular arc dead-reckoning ($\Delta s = \frac{\Delta s_R + \Delta s_L}{2}$, $\Delta\theta = \frac{\Delta s_R - \Delta s_L}{L}$) with a third-order Taylor guard when $|\Delta\theta| < 10^{-6}\text{ rad}$.
+
+\subsection{Phase-by-Phase Classical Algorithmic Stack}
+
+\subsubsection*{Phase 1: Simultaneous Localization and Mapping (\code{slam\_toolbox})}
+Online asynchronous graph SLAM operates via \code{mapper\_params.yaml} (simulation) and \code{mapper\_params\_hardware.yaml} (hardware). Each incoming planar LiDAR scan $P = \{\mathbf{p}_i\}$ is aligned against the local occupancy likelihood grid $\mathcal{M}$ via correlative scan matching,
+\begin{equation}
+\hat{\boldsymbol{\xi}} = \arg\max_{\boldsymbol{\xi} \in SE(2)} \sum_{i=1}^{|P|} \mathcal{M}\!\left(\mathbf{T}(\boldsymbol{\xi})\mathbf{p}_i\right),
+\end{equation}
+within a search window of $0.80\text{ m}$ (sim) or $0.50\text{ m}$ (hardware) at $0.01\text{ m}$ resolution. High-density motion update triggers (\code{minimum\_travel\_distance}: $0.05\text{ m}$ sim / $0.10\text{ m}$ HW; \code{minimum\_travel\_heading}: $0.05\text{ rad}$ sim / $0.09\text{ rad}$ HW) prevent scan starvation during pivot turns in narrow aisles. Global trajectory consistency is solved by Ceres Solver using \code{SPARSE\_NORMAL\_CHOLESKY} + \code{SCHUR\_JACOBI} and Levenberg--Marquardt / traditional dogleg iterations minimizing a Huber-robustified pose-graph objective:
+\begin{equation}
+F(\mathbf{x}) = \sum_{(i,j) \in \mathcal{E}_{\text{odom}} \cup \mathcal{E}_{\text{loop}}} \rho_{\text{Huber}}\!\left(\mathbf{e}_{ij}^\top \mathbf{\Omega}_{ij} \mathbf{e}_{ij}\right).
+\end{equation}
+To eliminate false loop closures caused by repetitive warehouse shelving or apartment door frames, an anti-false loop closure gate enforces \code{loop\_match\_minimum\_response\_coarse: 0.65}, \code{loop\_match\_minimum\_response\_fine: 0.80}, \code{loop\_search\_maximum\_distance: 4.0 m}, and \code{loop\_match\_minimum\_chain\_size: 15} (sim) or \code{10} (hardware). Converged maps serialize at $0.05\text{ m/pixel}$ into \code{.pgm} ($254$ free, $0$ occupied, $205$ unknown), \code{.yaml}, and high-contrast Web Canvas \code{.png} assets.
+
+\subsubsection*{Phase 2: Autonomous Frontier Exploration (\code{explore\_lite} / \code{m-explore-ros2})}
+Autonomous exploration detects frontier cells $\mathbf{x}_f$ satisfying $M(\mathbf{x}_f)=\text{Free} \;\wedge\; \exists \mathbf{x}_{\text{nbr}}\in\mathcal{N}_8(\mathbf{x}_f): M(\mathbf{x}_{\text{nbr}})=\text{Unknown}$, filtering clusters below $0.30\text{ m}$ (\code{min\_frontier\_size}). Candidate clusters $\{F_k\}$ with centroid $\mathbf{c}_k$ at metric distance $d_k$ are ranked for room-first exploration by adding a strong local-section bonus ($+100.0$, entered as \code{-100.0} in \code{explore\_lite}'s cost-minimization sort) within $R_{\text{local}} = 3.5\text{ m}$:
+\begin{equation}
+\text{Cost}(F_k) = w_{\text{pot}} \cdot \phi(d_k) - w_{\text{gain}} \cdot \text{Length}(F_k) - B_{\text{local}}(d_k), \qquad B_{\text{local}}(d_k) = \begin{cases} 100.0 & d_k \le 3.5\text{ m}, \\ 0.0 & d_k > 3.5\text{ m}. \end{cases}
+\end{equation}
+\emph{Code-vs-Documentation Transparency Note:} While architectural summaries and YAML comments describe a $d^{1.25}$ homogeneous distance penalty paired with \code{SmacPlanner2D}, direct inspection of \code{frontier\_search.cpp} (lines 252--274) confirms the compiled implementation evaluates $\phi(d_k) = 2.0\,d_k + d_k^{1.4}$, projects each selected target safely backward toward free space by $\text{step} = \min(0.25,\, d_k - 0.38)\text{ m}$ when the robot stands $>0.40\text{ m}$ away (\code{min\_obstacle\_dist = 0.38 m}), and both \code{nav2\_params\_explore.yaml} and \code{nav2\_\allowbreak params\_\allowbreak hardware\_\allowbreak explore.yaml} pair \code{explore\_lite} with \code{NavfnPlanner} (\code{allow\_unknown: true}) and Nav2's \code{MPPIController} ($20\text{ Hz}$, $800$ samples sim; $10\text{ Hz}$, $400$ samples + \code{collision\_monitor} HW). Additionally, \code{explore.cpp} enforces a $20.0\text{ s}$ physical stall constraint ($\le 0.08\text{ m}$ net translation) and blacklists persistent unreachable targets.
+
+\subsubsection*{Phase 3: Dual-Stage State Estimation, AMCL \& Zero-Prior Auto-Localization}
+\begin{enumerate}
+    \item \textbf{Continuous-Discrete EKF (\code{robot\_localization}):} Fuses wheel odometry and IMU \code{vyaw} (with gravitational acceleration removal) at $50.0\text{ Hz}$ in \code{two\_d\_mode: true} ($\mathbf{x}_{2D} \in \mathbb{R}^8$). In simulation (\code{ekf.yaml}), \code{odom0} fuses $[x, y, \psi, \dot{x}, \dot{\psi}]$; on physical hardware (\code{ekf\_hardware.yaml}), \code{odom0} fuses velocities $[\dot{x}, \dot{\psi}]$ exclusively while IMU fuses $\dot{\psi}$, preventing raw encoder pose slip jumps from corrupting local TF integration.
+    \item \textbf{KLD-Adaptive AMCL (\code{nav2\_amcl}):} Uses \code{DifferentialMotionModel} ($\alpha_{1..5}=0.2$), a likelihood-field sensor model ($z_{\text{hit}}=0.5$, $z_{\text{rand}}=0.5$, $\sigma_{\text{hit}}=0.20\text{ m}$, $60$ beams), and KLD-adaptive resampling bounded over $[500, 2000]$ particles ($\epsilon = 0.05$, $1-\delta=0.99$), broadcasting \code{map -> odom} at $2.0\text{ Hz}$.
+    \item \textbf{Zero-Prior Auto-Localizer (\code{amr\_auto\_localizer.py}):} Eliminates manual RViz \code{2D Pose Estimate} clicks at physical startup. It precomputes an EDT and Gaussian likelihood field ($\sigma_{\text{hit}} = 0.15\text{ m}$) over map free space with wall clearance $\ge 0.25\text{ m}$ on a $10\text{ cm}$ grid, subsamples up to $120$ valid LiDAR beams ($[0.16, 6.5]\text{ m}$), executes vectorized coarse correlation across $72$ yaw hypotheses ($5^\circ$ increments), re-ranks the top-$8$ candidates using a raycast wall-pass-through penalty ($16$ samples per beam $>0.36\text{ m}$), and refines on a $7\times 7 \times 13$ fine grid ($\pm 0.10\text{ m}$, $\pm 10^\circ$, $\sim 0.033\text{ m} / 1.67^\circ$ steps). A pose is accepted only if \code{score >= 0.74}, \code{net\_score >= 0.70}, \code{hit\_ratio >= 0.55}, \code{pass\_through <= 0.14}, and \code{oob\_ratio <= 0.15}; otherwise it emits \code{MAP\_MISMATCH} on \code{/agv\_localization\_status}. Valid solves stamp \code{/initialpose} with the Pi's \code{odom -> base\_link} TF clock to prevent future-TF extrapolation across hosts, confirm AMCL lock-on via handshake, and cancel startup timers.
+\end{enumerate}
+
+\subsubsection*{Phase 4: Distance-Transform Topological Graph Extraction (\code{graph\_extractor.py})}
+Static occupancy grids convert offline into compact topological roadmaps without heavy global grid inflation at runtime. Binary obstacle masks yield the Euclidean Distance Transform $D(u,v) = \min_{(u',v'):M(u',v')=1}\|(u,v)-(u',v')\|_2 \cdot \text{resolution}$. Pixels below $D(u,v) < 0.20\text{ m}$ ($R_{\text{base}} = 0.11\text{ m}$ plus $0.09\text{ m}$ margin) are masked out. Candidate vertices are seeded across three clearance-adaptive grid resolutions: narrow corridors ($D < 1.0\text{ m}$) at $\Delta s = 0.40\text{ m}$, medium aisles ($1.0 \le D \le 2.0\text{ m}$) at $\Delta s = 0.55\text{ m}$, and open halls ($D > 2.0\text{ m}$) at $\Delta s = 0.85\text{ m}$. Pairs within $R_{\text{search}} = 2.5\text{ m}$ are connected by bidirectional Euclidean-weighted edges iff Bresenham raster inspection maintains $\min_{\mathbf{p}} D(\mathbf{p}) \ge 0.20\text{ m}$. Isolated degree-$0$ nodes are pruned and Breadth-First Search extracts strictly the largest connected component ($\arg\max_i |C_i|$), producing \code{warehouse\_map\_graph.json} ($752$ nodes, $34{,}714$ directed edges; legacy $756 / 39{,}650$) and \code{hospital\_map\_graph.json} ($710$ nodes, $22{,}712$ directed edges).
+
+\subsubsection*{Phase 5: Global Topological Planning \& Waypoint Synthesis}
+Runtime global planning in \code{route\_runner.py} indexes graph coordinates into \code{scipy.spatial.KDTree} for $O(\log N)$ snapping ($<0.05\text{ ms}$). For a target $(x_g, y_g, \theta_g)$, the start-node selector evaluates nearby candidate vertices $s$ and selects the path minimizing approach travel plus $0.15 \cdot |\Delta\theta_{\text{init}}|$ plus Dijkstra path cost:
+\begin{equation}
+\text{dist}[v] = \min_{(u,v) \in E} \left(\text{dist}[u] + w_{\text{base}}(u,v) + C_{\text{blocked}}(u,v)\right),
+\end{equation}
+where $C_{\text{blocked}}(u,v) = +10{,}000.0$ when dynamically penalized. Node chains are pruned via line-of-sight EDT shortcutting when permitted and densely interpolated at \code{step\_m} ($0.30\text{ m}$ method default; $0.10\text{--}0.30\text{ m}$ densification modes) with continuous tangent headings $\theta_k = \operatorname{atan2}(y_{k+1}-y_k,\, x_{k+1}-x_k)$ smoothly transitioning into terminal $\theta_{\text{goal}}$ on \code{/agv\_dense\_path}.
+
+\subsubsection*{Phase 6: Vectorized MPPI Local Controller}
+At $10\text{ Hz}$ ($\Delta t = 0.10\text{ s}$), \code{route\_runner.py} executes vectorized NumPy MPPI over $K = 80$ perturbed velocity rollouts across prediction horizon $T$ ($T = 20$ steps / $2.0\text{ s}$ in current \code{route\_runner.py} defaults; $T = 15$ steps / $1.5\text{ s}$ in earlier baseline runs). Control perturbations incorporate first-order temporal smoothing ($\rho_v, \rho_\omega$) plus any locked swerve angular bias $\omega_{\text{bias}}$, and each unicycle trajectory is scored over six objective terms: terminal lookahead distance ($w_{\text{dist}}=4.0$), horizon-averaged heading alignment ($w_{\text{heading}}=4.5$ live / $3.0$ legacy), mean cross-track error ($w_{\text{cross\_track}}=3.5 \to 1.2$ live or $6.0 \to 2.0$ legacy during close evasion), graduated static wall repulsion + hard collision penalty ($w_{\text{coll}} = 5000.0$), dynamic obstacle social repulsion + lethal collision, and uncertainty-weighted Gaussian proximity risk. Optimal commands are extracted via min-shifted softmax ($\lambda = 0.50$), passed through EMA smoothing ($\alpha_v = 0.70$, $\alpha_\omega = 0.65$), asymmetric slew limiting ($a_{\text{accel}}$, $a_{\text{decel}}$, $\alpha_{\text{accel}}$), and hardware-safe motor deadband snapping ($|\omega| \ge 0.22\text{ rad/s}$ pivot floor; $v \ge v_{\min}$ forward floor). Below $0.22\text{ m}$ goal distance in clear space, obstacle-gated proportional docking replaces stochastic sampling to guarantee sub-$0.08\text{ m}$ arrival precision. Furthermore, two deterministic safety watchdogs run concurrently: a KD-Tree LiDAR-vs-EKF wheel-slip guard (flagging wheel spin when EKF claims $\ge 0.25\text{ m}$ travel while median static scan alignment error remains $<0.045\text{ m}$) and a $0.5\text{ Hz}$ runtime map-consistency check (halting on \code{MAP\_MISMATCH} if wall agreement stays $<0.16$ for $6.0\text{ s}$).
+
+\subsubsection*{Phase 7: 3-Tier Dynamic Obstacle Avoidance \& Ghost Rejection}
+Planners reject transient scan artifacts before issuing evasive maneuvers through a four-stage perception pipeline:
+\begin{enumerate}
+    \item \emph{Euclidean Scan Clustering:} Groups planar endpoints with jump radius $d_{\text{cluster}} = 0.35\text{ m}$.
+    \item \emph{Static Wall Dilation Masking:} Strips clusters within a dilated static map mask ($0.28\text{ m}$ dilation radius in live \code{route\_runner.py}; $0.22\text{ m}$ in legacy baseline) to eliminate wall-grazing false positives.
+    \item \emph{Multi-Scan Age Filter:} Requires $\ge 2$ consecutive detections (\code{age >= 2}) before promoting a cluster to tracked status.
+    \item \emph{Velocity Bounds Gating:} Finite-difference velocities outside $[0.22,\, 2.0]\text{ m/s}$ are rejected to filter stationary sensor jitter and association teleports.
+\end{enumerate}
+Confirmed obstacles drive a 3-tier avoidance state machine:
+\begin{itemize}
+    \item \textbf{Tier 1 (Predictive MPPI Evasion \& Swerve Commitment):} Projects obstacles forward $\hat{\mathbf{p}}_m(t) = \mathbf{p}_m + \mathbf{v}_m(t\Delta t)$, relaxes $w_{\text{cross\_track}}$ strictly within evasion range ($1.20\text{ m}$ sim / $0.80\text{ m}$ HW), and injects a signed cross-product swerve bias $\omega_{\text{bias}} = \pm \clamp{s_0 / d}{0.25}{0.80}\text{ rad/s}$ ($s_0 = 0.35$ sim / $0.15$ HW) held locked for $8\text{ ticks}$ ($0.8\text{ s}$) to suppress left/right oscillation. When free lateral clearance exists in a blocked corridor, a smoothed local bypass arc is stitched into the active path without banning the graph edge.
+    \item \textbf{Tier 2 (Constrained Aisle Yield):} When no collision-free MPPI rollout exists and an obstacle physically blocks the path inside narrow aisles (clearance $<0.35\text{ m}$), the AMR halts ($v=0, \omega=0$) in state \code{YIELDING} for up to $4.0\text{ s}$ (dynamic) or $1.0\text{ s}$ (static).
+    \item \textbf{Tier 3 (Dynamic Dijkstra Reroute \& Active Reverse Escape):} Exceeding the yield timeout penalizes obstructing graph edges ($+10{,}000.0$, restored after an $8.0\text{ s}$ cooldown) and triggers Dijkstra re-routing. If alternative routes fail or two yield-reroute cycles exhaust (\code{stuck\_threshold\_ticks} $= 45$ live / $20$ legacy, or critical proximity $<0.17\text{ m}$--$0.20\text{ m}$), active reverse escape backs out at $-0.15\text{ m/s}$ (for up to $2.2\text{ s}$, guarded by rear $360^\circ$ LiDAR check $<0.22\text{ m}$) to restore standoff clearance before replanning.
+\end{itemize}
+
+\subsubsection*{Phase 8: Behavior Tree Mission Orchestration (\code{bt\_manager.py})}
+Optional multi-goal patrolling and structured failure handling run under \code{py\_trees} at $2.0\text{ Hz}$ (\code{bt\_manager.py}): condition leaves (\code{CheckLocalization} inspecting TF \code{map -> base\_link}, \code{CheckGoalQueue}), action leaves (\code{PlanTopologicalPath}, \code{ExecuteMPPINavigation}), and fallback recovery leaves (\code{BackUpRecovery} commanding $-0.30\text{ m}$ translation and \code{SpinRecovery} commanding $60^\circ$ yaw clearing).
+
+\subsubsection*{Phase 9: Operator Bridge \& Full-Stack HMI Ecosystem}
+\code{bridge\_server.py} embeds a ROS~2 \code{MultiThreadedExecutor} (upgraded from early \code{SingleThreadedExecutor} to avoid HTTP/TF callback blocking, cleanly tearing down TF buffers prior to \code{rclpy.shutdown()}) alongside FastAPI/Uvicorn on port \code{8000}. It exposes $53$ FastAPI routes ($52$ REST endpoints covering \code{/api/goal}, \code{/api/goal\_sequence}, \code{/api/cmd\_vel}, \code{/api/stop}, \code{/api/mapping/*}, \code{/api/graphs/*}, \code{/api/maps/*}, and hardware diagnostics, plus $1$ WebSocket \code{/ws/telemetry} pushing $5\text{ Hz}$ JSON snapshots). Downstream clients include a \textbf{React~18 + Vite Web Dashboard} (\code{MapView.jsx} HTML5 Canvas renderer, Nipple.js joystick, 6-stage mapping workflow, $360^\circ$ LiDAR ring, E-Stop) and a \textbf{Flutter Client} for native mobile dispatch and E-Stop control.
+
+\subsection{Master Numerical Parameter \& Constants Matrix}
+
+Table~\ref{tab:master_params} consolidates every numerical constant across Gazebo simulation, live Python/C++ defaults, calibrated Raspberry Pi 5 physical hardware, and earlier historical baseline reports so no sim-vs-hardware or code-vs-doc drift is obscured.
+
+{\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\begin{longtable}{@{}p{1.25cm}p{2.70cm}p{2.50cm}p{2.50cm}p{2.30cm}p{3.95cm}@{}}
+\caption{Master Numerical Parameter \& Constants Matrix (Verified Across Codebase, Configs, and Legacy Baselines).}
+\label{tab:master_params}\\
+\toprule
+\textbf{Subsystem} & \textbf{Parameter / Variable} & \textbf{Sim / Live Code} & \textbf{Physical Hardware} & \textbf{Legacy Report} & \textbf{Source File} \\
+\midrule
+\endfirsthead
+\multicolumn{6}{c}{\tablename\ \thetable{} -- \textit{Continued from previous page}}\\
+\toprule
+\textbf{Subsystem} & \textbf{Parameter / Variable} & \textbf{Sim / Live Code} & \textbf{Physical Hardware} & \textbf{Legacy Report} & \textbf{Source File} \\
+\midrule
+\endhead
+\midrule
+\multicolumn{6}{r}{\textit{Continued on next page}}\\
+\endfoot
+\bottomrule
+\endlastfoot
+Kinematics & Chassis radius ($R_{\text{base}}$) & $0.11\text{ m}$ & $0.11\text{ m}$ & $0.11\text{ m}$ & \code{warehouse\_agv.urdf} \\
+Kinematics & Wheel radius ($r$) & $0.035\text{ m}$ & $0.035\text{ m}$ & $0.025\text{ m}$ & \code{warehouse\_agv.urdf} \\
+Kinematics & Wheel track ($L$) & $0.240\text{ m}$ & $0.240\text{ m}$ & $0.260\text{ m}$ & \code{warehouse\_agv.urdf} \\
+Kinematics & Chassis height ($H$) & $0.10\text{ m}$ & $\approx 0.10\text{ m}$ & $0.08\text{ m}$ & \code{warehouse\_agv.urdf} \\
+Kinematics & Total mass ($M$) & $9.75\text{ kg}$ (URDF sum) & Undocumented (weighed) & $10.0 / 10.4\text{ kg}$ & \code{warehouse\_agv.urdf} \\
+Safety & Collision radius & $0.145\text{ m}$ & $0.145\text{ m}$ & $0.15\text{ m}$ & \code{route\_runner.py} \\
+Safety & Min passable gap & $0.35\text{ m}$ & $0.35\text{ m}$ & $0.35\text{ m}$ & \code{route\_runner.py} \\
+\midrule
+EKF & Update rate (\code{frequency}) & $50.0\text{ Hz}$ & $50.0\text{ Hz}$ & $50.0\text{ Hz}$ & \code{ekf.yaml}, \code{ekf\_hardware.yaml} \\
+EKF & \code{odom0} fused states & $x, y, \psi, \dot{x}, \dot{\psi}$ & $\dot{x}, \dot{\psi}$ only & $x, y, \psi, \dot{x}, \dot{\psi}$ & \code{ekf.yaml}, \code{ekf\_hardware.yaml} \\
+EKF & \code{imu0} fused states & $\dot{\psi}$ (grav. comp.) & $\dot{\psi}$ (grav. comp.) & $\dot{\psi}$ (grav. comp.) & \code{ekf.yaml}, \code{ekf\_hardware.yaml} \\
+AMCL & Particle bounds & $500 / 2000$ & $500 / 2000$ & $500 / 2000$ & \code{nav2\_params*.yaml} \\
+AMCL & \code{max\_beams} / \code{sigma\_hit} & $60$ / $0.20\text{ m}$ & $60$ / $0.20\text{ m}$ & $60$ / $0.20\text{ m}$ & \code{nav2\_params*.yaml} \\
+AMCL & Init mode & Known $(0,0,0)$ & Zero-prior solver & Known $(0,0,0)$ & \code{amr\_auto\_localizer.py} \\
+Auto-Loc. & Coarse / fine grid & N/A & $72$ yaws, $10\text{ cm}$ / $2\text{ cm}$ & N/A & \code{amr\_auto\_localizer.py} \\
+Auto-Loc. & Score / net / hit gates & N/A & $\ge 0.74 / 0.70 / 0.55$ & N/A & \code{amr\_auto\_localizer.py} \\
+\midrule
+SLAM & Map \code{resolution} & $0.05\text{ m/px}$ & $0.05\text{ m/px}$ & $0.05\text{ m/px}$ & \code{mapper\_params*.yaml} \\
+SLAM & LiDAR range bounds & $[0.15, 12.0]\text{ m}$ & $[0.12, 8.0]\text{ m}$ & $[0.15, 12.0]\text{ m}$ & \code{mapper\_params*.yaml} \\
+SLAM & Min travel / heading & $0.05\text{ m}$ / $0.05\text{ rad}$ & $0.10\text{ m}$ / $0.09\text{ rad}$ & $0.05\text{ m}$ / $0.05\text{ rad}$ & \code{mapper\_params*.yaml} \\
+SLAM & Loop chain / fine score & $15$ / $0.80$ & $10$ / $0.80$ & $15$ / $0.80$ & \code{mapper\_params*.yaml} \\
+\midrule
+Explore & Local radius / bonus & $3.5\text{ m}$ / $+100.0$ & $3.5\text{ m}$ / $+100.0$ & $3.5\text{ m}$ / $+100.0$ & \code{frontier\_search.cpp} \\
+Explore & Distance scaling exp. & $d^{1.4}$ (in code) & $d^{1.4}$ (in code) & $d^{1.25}$ (in docs) & \code{frontier\_search.cpp} \\
+Explore & Target projection / stall & $0.25\text{ m}$ / $20.0\text{ s}$ & $0.25\text{ m}$ / $20.0\text{ s}$ & $0.25\text{ m}$ & \code{frontier\_search.cpp}, \code{explore.cpp} \\
+Explore & Global planner plugin & \code{NavfnPlanner} & \code{NavfnPlanner} & \code{SmacPlanner2D} & \code{nav2\_params*explore.yaml} \\
+\midrule
+Graph & Clearance threshold & $0.20\text{ m}$ & $0.20\text{ m}$ & $0.20\text{ m}$ & \code{graph\_extractor.py} \\
+Graph & Grid steps (cor/med/open) & $0.40/0.55/0.85\text{ m}$ & $0.40/0.55/0.85\text{ m}$ & $0.40/0.55/0.85\text{ m}$ & \code{graph\_extractor.py} \\
+Densifier & \code{step\_m} & $0.30\text{ m}$ (def.) & $0.30\text{ m}$ (def.) & $0.30\text{ m}$ & \code{route\_runner.py} \\
+\midrule
+MPPI & Control rate / $\Delta t$ & $10.0\text{ Hz}$ ($0.10\text{ s}$) & $10.0\text{ Hz}$ ($0.10\text{ s}$) & $10.0\text{ Hz}$ & \code{route\_runner.py} \\
+MPPI & Rollouts ($K$) / horizon ($T$) & $80$ / $20$ ($2.0\text{ s}$) & $80$ / $20$ ($2.0\text{ s}$) & $80$ / $15$ ($1.5\text{ s}$) & \code{route\_runner.py} \\
+MPPI & $v_{\max}$ / $v_{\text{cruise}}$ / $v_{\min}$ & $0.75/0.45/0.08\text{ m/s}$ & $0.13/0.10/0.04\text{ m/s}$ & $0.75\text{ m/s}$ & \code{route\_runner.py}, \code{hw\_nav.launch.py} \\
+MPPI & $\omega_{\max}$ / lookahead & $1.80\text{ rad/s}$ / $0.75\text{ m}$ & $0.40\text{ rad/s}$ / $0.25\text{ m}$ & $1.80\text{ rad/s}$ / $1.2\text{ m}$ & \code{route\_runner.py}, \code{hw\_nav.launch.py} \\
+MPPI & Accel / decel / ang slew & $0.60/0.90/1.60$ & $0.35/0.50/1.20$ & $0.60/0.90/1.60$ & \code{route\_runner.py}, \code{hw\_nav.launch.py} \\
+MPPI & $w_{\text{dist}}$ / $w_{\text{heading}}$ / $w_{\text{cte}}$ & $4.0 / 4.5 / 3.5\to 1.2$ & $4.0 / 4.5 / 3.5\to 1.2$ & $4.0 / 3.0 / 6.0\to 2.0$ & \code{route\_runner.py} \\
+MPPI & Static rep. dist / weight & $0.18\text{ m}$ / $50.0$ & $0.18\text{ m}$ / $50.0$ & $0.26\text{ m}$ / $50.0$ & \code{route\_runner.py} \\
+MPPI & Temp. ($\lambda$) / EMA ($\alpha_{v,\omega}$) & $0.50$ / $0.70, 0.65$ & $0.50$ / $0.70, 0.65$ & $0.50$ / $0.70, 0.65$ & \code{route\_runner.py} \\
+\midrule
+Evasion & Cluster / wall dilation & $0.35\text{ m}$ / $0.28\text{ m}$ & $0.35\text{ m}$ / $0.28\text{ m}$ & $0.35\text{ m}$ / $0.22\text{ m}$ & \code{route\_runner.py} \\
+Evasion & Min age / speed bounds & $2$ / $[0.22, 2.0]\text{ m/s}$ & $2$ / $[0.22, 2.0]\text{ m/s}$ & $2$ / $[0.22, 2.0]\text{ m/s}$ & \code{route\_runner.py} \\
+Evasion & Swerve str. / lock ticks & $0.35$ / $8$ ($0.8\text{ s}$) & $0.15$ / $8$ ($0.8\text{ s}$) & $0.35$ / $8$ & \code{route\_runner.py} \\
+Evasion & Yield dyn/stat / reroute pen. & $4.0/1.0\text{ s}$ / $10^4$ & $4.0/1.0\text{ s}$ / $10^4$ & $4.0/1.0\text{ s}$ / $10^4$ & \code{route\_runner.py} \\
+Evasion & Stuck ticks / reverse speed & $45$ ($4.5\text{ s}$) / $-0.15\text{ m/s}$ & $45$ / $-0.15\text{ m/s}$ & $20$ ($2.0\text{ s}$) / $-0.15$ & \code{route\_runner.py} \\
+\midrule
+HW Drive & PWM freq / \code{max\_pwm\_cap} & N/A & $1000\text{ Hz}$ / $35.0\%$ & N/A & \code{amr\_hardware\_drive\_node.py} \\
+HW Drive & Enc. ticks/rev / step & N/A & $4713$ / $0.04666\text{ mm}$ & N/A & \code{amr\_hardware\_drive\_node.py} \\
+HW Drive & FF offset / slope / breakaway & N/A & $1.5 / 110.0 / 14.5\%$ & ($10.5 / 55.0 / 17.5\%$) & \code{amr\_hardware\_drive\_node.py} \\
+HW Drive & Wheel PI $K_p$ / $K_i$ & N/A & $85.0$ / $160.0$ & ($75.0$ / $150.0$) & \code{amr\_hardware\_drive\_node.py} \\
+HW Drive & IMU yaw trim $K_p / K_i / \max$ & N/A & $0.35 / 0.80 / 0.18\text{ rad/s}$ & N/A & \code{amr\_hardware\_drive\_node.py} \\
+\midrule
+HMI & Bridge executor / WS rate & \code{MultiThreaded} / $5\text{ Hz}$ & \code{MultiThreaded} / $5\text{ Hz}$ & \code{SingleThreaded} / $5\text{ Hz}$ & \code{bridge\_server.py} \\
+HMI & Web Canvas LERP ($\gamma$) & $0.18$ ($60\text{ FPS}$) & $0.18$ ($60\text{ FPS}$) & $0.25$ ($60\text{ FPS}$) & \code{MapView.jsx} \\
+\end{longtable}
+}
+
+% =========================================================================
+% SECTION 2
+% =========================================================================
+\section{Mathematical Formulations \& Implementation}
+
+This section provides the complete standalone mathematical specification of the AMR platform, consolidating every derivation, probabilistic sensor model, optimization objective, and low-level control law across the classical navigation stack and hardware firmware.
+
+\subsection{Non-Holonomic $SE(2)$ Kinematics, Circular Arc Odometry \& Rigid-Body Inertia Tensors}
+
+Let $\mathbf{q} = [x, y, \theta]^\top \in SE(2)$ denote the planar pose of \code{base\_link} relative to the inertial frame, with drive wheel radius $r$, track separation $L$, and wheel angular rates $\omega_R, \omega_L \in \mathbb{R}$. Forward body velocity $v$ and angular yaw rate $\omega$ obey:
+\begin{equation}
+v = \frac{r}{2}(\omega_R + \omega_L), \qquad \omega = \frac{r}{L}(\omega_R - \omega_L), \qquad \begin{bmatrix} v \\ \omega \end{bmatrix} = \begin{bmatrix} \frac{r}{2} & \frac{r}{2} \\ \frac{r}{L} & -\frac{r}{L} \end{bmatrix} \begin{bmatrix} \omega_R \\ \omega_L \end{bmatrix},
+\end{equation}
+with exact inverse kinematics yielding commanded wheel speeds:
+\begin{equation}
+\omega_R = \frac{v + \frac{L}{2}\omega}{r} = \frac{2v + L\omega}{2r}, \qquad \omega_L = \frac{v - \frac{L}{2}\omega}{r} = \frac{2v - L\omega}{2r}.
+\end{equation}
+In continuous time, $\mathbf{q}(t)$ evolves under the non-holonomic pure-rolling, zero-lateral-slip Pfaffian constraint:
+\begin{equation}
+\dot{\mathbf{q}}(t) = \begin{bmatrix} \dot{x}(t) \\ \dot{y}(t) \\ \dot{\theta}(t) \end{bmatrix} = \begin{bmatrix} \cos\theta(t) & 0 \\ \sin\theta(t) & 0 \\ 0 & 1 \end{bmatrix} \begin{bmatrix} v(t) \\ \omega(t) \end{bmatrix}, \qquad -\dot{x}(t)\sin\theta(t) + \dot{y}(t)\cos\theta(t) = 0.
+\end{equation}
+
+Over discrete interval $\Delta t$ (e.g., $20\text{ ms}$ at $50\text{ Hz}$), quadrature encoder ticks $\Delta n_R, \Delta n_L$ yield angular steps $\Delta\theta_{R,L} = \frac{2\pi}{N_{\text{tpr}}}\Delta n_{R,L}$ and linear wheel arcs $\Delta s_R = r\Delta\theta_R$, $\Delta s_L = r\Delta\theta_L$. With chord displacement $\Delta s = \frac{\Delta s_R + \Delta s_L}{2}$ and heading increment $\Delta\theta = \frac{\Delta s_R - \Delta s_L}{L}$, exact circular arc integration along curvature radius $R_{\text{arc}} = \Delta s / \Delta\theta$ ($\Delta\theta \neq 0$) gives:
+\begin{equation}
+x_{k+1} = x_k + \Delta s \cdot \frac{\sin(\Delta\theta)}{\Delta\theta}\cos\!\left(\theta_k + \frac{\Delta\theta}{2}\right), \qquad
+y_{k+1} = y_k + \Delta s \cdot \frac{\sin(\Delta\theta)}{\Delta\theta}\sin\!\left(\theta_k + \frac{\Delta\theta}{2}\right),
+\end{equation}
+\begin{equation}
+\theta_{k+1} = \wrap{\theta_k + \Delta\theta}.
+\end{equation}
+When $|\Delta\theta| < 10^{-6}\text{ rad}$, singular division is bypassed by a third-order Taylor expansion:
+\begin{equation}
+\frac{\sin(\Delta\theta)}{\Delta\theta} = 1 - \frac{(\Delta\theta)^2}{6} + \mathcal{O}\!\left((\Delta\theta)^4\right) \implies x_{k+1} \approx x_k + \Delta s\cos\!\left(\theta_k + \frac{\Delta\theta}{2}\right), \quad y_{k+1} \approx y_k + \Delta s\sin\!\left(\theta_k + \frac{\Delta\theta}{2}\right).
+\end{equation}
+
+\paragraph{Rigid-Body 3D Inertia Tensors.}
+Gazebo rigid-body dynamics use analytical cylindrical and spherical principal moments of inertia about each link's center of mass:
+\begin{enumerate}
+    \item \emph{Cylindrical Chassis:} $I_{xx} = I_{yy} = \frac{1}{12}M_{\text{base}}(3R^2 + H^2)$, $I_{zz} = \frac{1}{2}M_{\text{base}} R^2$. With active URDF constants ($M_{\text{base}}=8.0\text{ kg}$, $R=0.11\text{ m}$, $H=0.10\text{ m}$), $I_{xx}=I_{yy}=0.0309\text{ kg}\cdot\text{m}^2$ and $I_{zz}=0.0484\text{ kg}\cdot\text{m}^2$. (Legacy pre-calibration specs used $H=0.08\text{ m}$, $M_{\text{base}}=8.0\text{ kg} \implies 0.02847 / 0.04840\text{ kg}\cdot\text{m}^2$ or $M_{\text{base}}=10.0\text{ kg} \implies 0.03558 / 0.06050\text{ kg}\cdot\text{m}^2$.)
+    \item \emph{Cylindrical Drive Wheels (axis along local $y$):} $I_{yy} = \frac{1}{2}m_w r^2$, $I_{xx}=I_{zz}=\frac{1}{12}m_w(3r^2 + w^2)$. Active URDF ($m_w=0.5\text{ kg}, r=0.035\text{ m}, w=0.030\text{ m}$) specifies $I_{yy}=3.1 \times 10^{-4}\text{ kg}\cdot\text{m}^2$ and $I_{xx}=I_{zz}=1.9 \times 10^{-4}\text{ kg}\cdot\text{m}^2$. (Legacy pre-calibration $r=0.025\text{ m}, w=0.020\text{ m}$ yielded $2.50 \times 10^{-4} / 1.517 \times 10^{-4}\text{ kg}\cdot\text{m}^2$ at $m_w=0.8\text{ kg}$ and $1.5625 \times 10^{-4} / 9.479 \times 10^{-5}\text{ kg}\cdot\text{m}^2$ at $m_w=0.5\text{ kg}$.)
+    \item \emph{Passive Caster Spheres:} $I_{xx}=I_{yy}=I_{zz}=\frac{2}{5}m_c r_c^2$. Active URDF ($m_c=0.1\text{ kg}, r_c=0.015\text{ m}$) gives $I_{xx,yy,zz} = 1.0 \times 10^{-5}\text{ kg}\cdot\text{m}^2$ (exact $0.9 \times 10^{-5}$; legacy $m_c=0.4\text{ kg}$ gave $3.60 \times 10^{-5}\text{ kg}\cdot\text{m}^2$).
+\end{enumerate}
+
+\subsection{Continuous-Discrete EKF, AMCL \& Zero-Prior Auto-Localizer}
+
+\paragraph{15-State / 8-State EKF Sensor Fusion.}
+The full 3D continuous state vector inside \code{robot\_localization} is
+\begin{equation}
+\mathbf{x} = [x, y, z, \phi, \theta, \psi, \dot{x}, \dot{y}, \dot{z}, \dot{\phi}, \dot{\theta}, \dot{\psi}, \ddot{x}, \ddot{y}, \ddot{z}]^\top \in \mathbb{R}^{15},
+\end{equation}
+which contracts under \code{two\_d\_mode: true} to the active 8-state planar estimator $\mathbf{x}_{2D} = [x, y, \psi, \dot{x}, \dot{y}, \dot{\psi}, \ddot{x}, \ddot{y}]^\top \in \mathbb{R}^8$. Given continuous process dynamics $\dot{\mathbf{x}}(t) = \mathbf{f}(\mathbf{x}(t)) + \mathbf{w}(t)$ with $\mathbf{w}(t) \sim \mathcal{N}(\mathbf{0}, \mathbf{Q}_c)$, state prediction over $\Delta t = 0.02\text{ s}$ ($50\text{ Hz}$) computes:
+\begin{equation}
+\hat{\mathbf{x}}_{k|k-1} = \hat{\mathbf{x}}_{k-1|k-1} + \int_{t_{k-1}}^{t_k} \mathbf{f}(\hat{\mathbf{x}}(\tau))\,d\tau, \qquad
+\mathbf{P}_{k|k-1} = \mathbf{\Phi}_k \mathbf{P}_{k-1|k-1} \mathbf{\Phi}_k^\top + \mathbf{Q}_k, \qquad
+\mathbf{\Phi}_k \approx \mathbf{I} + \left.\frac{\partial \mathbf{f}}{\partial \mathbf{x}}\right|_{\hat{\mathbf{x}}_{k-1|k-1}} \!\!\Delta t.
+\end{equation}
+Upon arrival of observation $\mathbf{z}_k$ with measurement covariance $\mathbf{R}_k$ and Jacobian $\mathbf{H}_k$, the discrete measurement update preserves symmetry and positive semi-definiteness via the Joseph-stabilized covariance form:
+\begin{align}
+\mathbf{y}_k &= \mathbf{z}_k - \mathbf{h}(\hat{\mathbf{x}}_{k|k-1}), &
+\mathbf{S}_k &= \mathbf{H}_k \mathbf{P}_{k|k-1} \mathbf{H}_k^\top + \mathbf{R}_k, &
+\mathbf{K}_k &= \mathbf{P}_{k|k-1} \mathbf{H}_k^\top \mathbf{S}_k^{-1}, \\
+\hat{\mathbf{x}}_{k|k} &= \hat{\mathbf{x}}_{k|k-1} + \mathbf{K}_k \mathbf{y}_k, &
+\mathbf{P}_{k|k} &= (\mathbf{I} - \mathbf{K}_k \mathbf{H}_k)\mathbf{P}_{k|k-1}(\mathbf{I} - \mathbf{K}_k \mathbf{H}_k)^\top + \mathbf{K}_k \mathbf{R}_k \mathbf{K}_k^\top.
+\end{align}
+
+\paragraph{Adaptive Monte Carlo Localization (AMCL).}
+Given odometry increment $\bar{x}_{t-1}=(\bar{x},\bar{y},\bar{\theta})^\top \to \bar{x}_t=(\bar{x}',\bar{y}',\bar{\theta}')^\top$, the \code{DifferentialMotionModel} decomposes motion into first rotation, translation, and residual rotation:
+\begin{equation}
+\delta_{\text{rot1}} = \operatorname{atan2}(\bar{y}'-\bar{y}, \bar{x}'-\bar{x}) - \bar{\theta}, \qquad
+\delta_{\text{trans}} = \sqrt{(\bar{x}'-\bar{x})^2 + (\bar{y}'-\bar{y})^2}, \qquad
+\delta_{\text{rot2}} = \bar{\theta}' - \bar{\theta} - \delta_{\text{rot1}},
+\end{equation}
+and perturbs particles with noise variances parametrized by $\alpha_1=\alpha_2=\alpha_3=\alpha_4=0.2$:
+\begin{align}
+\hat{\delta}_{\text{rot1}} &= \delta_{\text{rot1}} - \operatorname{sample}\!\left(\alpha_1 \delta_{\text{rot1}}^2 + \alpha_2 \delta_{\text{trans}}^2\right), \\
+\hat{\delta}_{\text{trans}} &= \delta_{\text{trans}} - \operatorname{sample}\!\left(\alpha_3 \delta_{\text{trans}}^2 + \alpha_4(\delta_{\text{rot1}}^2 + \delta_{\text{rot2}}^2)\right), \\
+\hat{\delta}_{\text{rot2}} &= \delta_{\text{rot2}} - \operatorname{sample}\!\left(\alpha_1 \delta_{\text{rot2}}^2 + \alpha_2 \delta_{\text{trans}}^2\right).
+\end{align}
+Projected beam endpoints $(x_{z_t^k}, y_{z_t^k})$ in map $m$ obey:
+\begin{align}
+x_{z_t^k} &= x + x_{\text{laser}}\cos\theta - y_{\text{laser}}\sin\theta + z_t^k \cos(\theta + \theta_{\text{laser}} + \phi_k), \\
+y_{z_t^k} &= y + x_{\text{laser}}\sin\theta + y_{\text{laser}}\cos\theta + z_t^k \sin(\theta + \theta_{\text{laser}} + \phi_k),
+\end{align}
+evaluated under the Likelihood Field mixture model ($z_{\text{hit}}=0.5$, $z_{\text{rand}}=0.5$, $\sigma_{\text{hit}}=0.20\text{ m}$):
+\begin{equation}
+p(z_t^k \mid S_t, m) = z_{\text{hit}} \cdot \frac{1}{\sqrt{2\pi\sigma_{\text{hit}}^2}} \exp\!\left(-\frac{\operatorname{dist}(x_{z_t^k}, y_{z_t^k}, m)^2}{2\sigma_{\text{hit}}^2}\right) + \frac{z_{\text{rand}}}{z_{\max}}.
+\end{equation}
+Resampling adapts particle count $M$ via the Kullback--Leibler Divergence (KLD) bound over $k$ occupied spatial histogram bins ($\epsilon = 0.05$, $1-\delta = 0.99$, clamped to $[M_{\min}, M_{\max}] = [500, 2000]$):
+\begin{equation}
+M \approx \frac{k-1}{2\epsilon}\left(1 - \frac{2}{9(k-1)} + \sqrt{\frac{2}{9(k-1)}}\,z_{1-\delta}\right)^3.
+\end{equation}
+
+\paragraph{Zero-Prior Scan-Matching Auto-Localizer (\code{amr\_auto\_localizer.py}).}
+On map load, obstacle EDT distance $D_{\text{wall}}(u,v)$ generates a normalized Gaussian likelihood field $L(u,v) = \exp\!\left(-\frac{1}{2}(D_{\text{wall}}(u,v)/\sigma_{\text{auto}})^2\right)$ ($\sigma_{\text{auto}}=0.15\text{ m}$, $L=1.0$ on occupied cells). For subsampled local endpoints $\mathbf{p}_i^{\text{loc}}$ ($N \le 120$) weighted by $w_i = \clamp{r_i / 1.5}{0.6}{1.4}$, candidate pose $\boldsymbol{\xi}=(p_x, p_y, \psi)$ achieves weighted endpoint score, wall-hit fraction, raycast wall pass-through fraction (over $16$ interior samples along beams $r_i > 0.36\text{ m}$), and penalized net confidence:
+\begin{equation}
+S(\boldsymbol{\xi}) = \frac{\sum_{i=1}^N w_i\, L_{\text{in}}\!\left(\mathbf{T}(\boldsymbol{\xi})\mathbf{p}_i^{\text{loc}}\right)}{\sum_{i=1}^N w_i}, \qquad
+S_{\text{net}}(\boldsymbol{\xi}) = S(\boldsymbol{\xi})\cdot \max\!\left(0,\, 1 - \rho_{\text{pass}}(\boldsymbol{\xi})\right).
+\end{equation}
+
+\subsection{Graph-Based SLAM Optimization}
+
+\code{slam\_toolbox} matches live scans $P$ via correlative maximization $\hat{\boldsymbol{\xi}} = \arg\max_{\boldsymbol{\xi}} \sum_i \mathcal{M}(T(\boldsymbol{\xi})\mathbf{p}_i)$ and solves global pose-graph bundle adjustment across odometry and loop-closure constraints $\mathcal{E} = \mathcal{E}_{\text{odom}} \cup \mathcal{E}_{\text{loop}}$:
+\begin{equation}
+F(\mathbf{x}) = \sum_{(i,j)\in\mathcal{E}} \rho\!\left(\mathbf{e}_{ij}(\mathbf{x}_i,\mathbf{x}_j)^\top \mathbf{\Omega}_{ij} \mathbf{e}_{ij}(\mathbf{x}_i,\mathbf{x}_j)\right), \qquad
+\mathbf{e}_{ij}(\mathbf{x}_i, \mathbf{x}_j) = \begin{bmatrix} \mathbf{R}_i^\top(\mathbf{t}_j - \mathbf{t}_i) - \Delta\mathbf{t}_{ij}^{\text{meas}} \\ \wrap{\theta_j - \theta_i - \Delta\theta_{ij}^{\text{meas}}} \end{bmatrix},
+\end{equation}
+where $\rho(\cdot)$ denotes Huber loss and Ceres iterates the damped Gauss--Newton / Levenberg--Marquardt normal equations:
+\begin{equation}
+\left(\mathbf{J}^\top \mathbf{\Omega}\mathbf{J} + \lambda \operatorname{diag}(\mathbf{J}^\top \mathbf{\Omega}\mathbf{J})\right)\Delta \mathbf{x} = -\mathbf{J}^\top \mathbf{\Omega}\mathbf{e}.
+\end{equation}
+
+\subsection{Nav2 Costmap Exponential Inflation Potential Field}
+
+Within Nav2 local and global costmaps (and exploration planners), Euclidean obstacle clearance $d$ maps onto continuous traversal costs $C(d) \in \{0, \dots, 254\}$ via:
+\begin{equation}
+C(d) = \begin{cases}
+254 & d = 0 \quad (\text{Lethal Obstacle}), \\
+253 & 0 < d \le R_{\text{inscribed}} \quad (\text{Inscribed Collision Zone}), \\
+\left\lfloor 252 \cdot \exp\!\left(-k_{\text{inf}}(d - R_{\text{inscribed}})\right) \right\rfloor & R_{\text{inscribed}} < d \le R_{\text{inflation}}, \\
+0 & d > R_{\text{inflation}} \quad (\text{Free Space}),
+\end{cases}
+\end{equation}
+where active exploration configs (\code{nav2\_params\_explore.yaml} / \code{nav2\_\allowbreak params\_\allowbreak hardware\_\allowbreak explore.yaml}) inflate with \code{robot\_radius: 0.145 m} (sim) / \code{0.16 m} (HW), legacy Nav2 inflation parameters used $R_{\text{inscribed}} = 0.13\text{ m}$ ($R_{\text{base}} + 20\text{ mm}$), $R_{\text{inflation}} = 0.25\text{ m}$ (or $0.30\text{ m}$ HW explore / $0.35\text{ m}$ sim explore), and decay rate $k_{\text{inf}} = 3.0\text{ m}^{-1}$.
+
+\subsection{Wavefront Frontier Exploration, Projection \& Multi-Robot Map Merging}
+
+Wavefront Frontier Detection defines active frontier cells $\mathbf{x}_f$ by:
+\begin{equation}
+M(\mathbf{x}_f) = \text{Free} \;\wedge\; \exists\,\mathbf{x}_{\text{nbr}} \in \mathcal{N}_8(\mathbf{x}_f) \text{ s.t. } M(\mathbf{x}_{\text{nbr}}) = \text{Unknown}.
+\end{equation}
+In the general formulation, frontier utility scores expected area/length against traversal cost:
+\begin{equation}
+U(F_k) = w_{\text{gain}} \cdot \text{Length}(F_k) - w_{\text{dist}} \cdot d(\mathbf{p}_{\text{robot}}, \mathbf{c}_k)^\eta + B_{\text{local}}(F_k),
+\end{equation}
+where historical documentation specifies $\eta = 1.25$ and \code{frontier\_search.cpp} implements cost-minimization $\text{Cost}(F_k) = w_{\text{pot}}(2 d_k + d_k^{1.4}) - w_{\text{gain}}\,\text{Length}(F_k) - B_{\text{local}}$ with $B_{\text{local}} = 100.0$ for $d_k \le 3.5\text{ m}$ ($0$ otherwise). Safe target projection shifts the goal back toward the robot along the line-of-sight vector:
+\begin{equation}
+\mathbf{p}_{\text{goal}} = \mathbf{c}_k + \delta_{\text{proj}} \cdot \frac{\mathbf{p}_{\text{robot}} - \mathbf{c}_k}{\|\mathbf{p}_{\text{robot}} - \mathbf{c}_k\|_2}, \qquad \delta_{\text{proj}} = \min(0.25,\, d_k - 0.38)\text{ m}.
+\end{equation}
+For multi-robot SLAM expansion, pairwise map alignment aligns maps $\mathcal{M}_A, \mathcal{M}_B$ via RANSAC-estimated rigid $SE(2)$ transformation $(\mathbf{R}, \mathbf{t})$ and fuses occupancy probabilities in additive log-odds space:
+\begin{equation}
+\mathbf{p}_i^A \approx \mathbf{R}\mathbf{p}_i^B + \mathbf{t}, \qquad
+L(m_{x,y}) = \ln\!\left(\frac{P(m_{x,y})}{1 - P(m_{x,y})}\right), \qquad
+L_{\text{merged}} = L_A(x,y) + L_B(T(x,y)) - L_0.
+\end{equation}
+
+\subsection{Distance Transform, Swept-Circle Clearance, Dijkstra \& Waypoint Synthesis}
+
+From the binary occupancy grid $M(u,v) \in \{0,1\}$, exact pixel distance $D(u,v)$ yields traversable nodes $(D \ge 0.20\text{ m})$. Candidate edges between nodes $\mathbf{p}_u, \mathbf{p}_v$ within $2.5\text{ m}$ satisfy continuous swept-circle clearance (evaluated pixel-wise along Bresenham rasterization):
+\begin{equation}
+\mathbf{p}(s) = (1-s)\mathbf{p}_u + s\mathbf{p}_v,\; s \in [0,1], \qquad \min_{s \in [0,1]} D(\mathbf{p}(s)) \ge R_{\text{clearance}} = 0.20\text{ m} \;\; (0.18\text{ m} \text{ legacy}).
+\end{equation}
+Dijkstra pathfinding updates minimum node potentials using Euclidean edge weights $w(u,v) = \|\mathbf{p}_u - \mathbf{p}_v\|_2$ plus dynamic block penalties ($+10{,}000.0$):
+\begin{equation}
+\text{dist}[v] = \min_{(u,v)\in E}\left(\text{dist}[u] + w(u,v) + C_{\text{blocked}}(u,v)\right).
+\end{equation}
+Sequential path edges are interpolated into waypoints separated by $\Delta s_{\text{step}}$ ($0.10\text{--}0.30\text{ m}$) with tangent headings $\theta_k = \operatorname{atan2}(y_{k+1}-y_k,\, x_{k+1}-x_k)$ smoothly aligning to $\theta_{\text{goal}}$ at termination.
+
+\subsection{Vectorized MPPI Control, Cost Functional, Softmax \& Filtering}
+
+At cycle $k$ ($\Delta t = 0.10\text{ s}$), $K = 80$ control trajectories across horizon $T \in \{15, 20\}$ are perturbed about shifted nominal controls $(\bar{v}_t, \bar{\omega}_t)$ with temporal correlation $(\rho_v, \rho_\omega)$ and signed swerve bias $\omega_{\text{bias}}$:
+\begin{equation}
+v_t^{(i)} = \clamp{\bar{v}_t + \epsilon_{v,t}^{(i)}}{v_{\min}}{v_{\max}}, \qquad
+\omega_t^{(i)} = \clamp{\bar{\omega}_t + \omega_{\text{bias}} + \epsilon_{\omega,t}^{(i)}}{-\omega_{\max}}{\omega_{\max}},
+\end{equation}
+where $\epsilon_v \sim \mathcal{N}(0, \sigma_v^2)$, $\epsilon_\omega \sim \mathcal{N}(0, \sigma_\omega^2)$ ($\sigma_v=0.30\text{ m/s}, \sigma_\omega=0.50\text{ rad/s}$ sim defaults; $\sigma_v=0.04\text{ m/s}, \sigma_\omega=0.24\text{ rad/s}$ HW; $\sigma_v=0.08, \sigma_\omega=0.35$ in legacy reference). Each candidate rolls forward under discrete unicycle kinematics:
+\begin{equation}
+x_{t+1}^{(i)} = x_t^{(i)} + v_t^{(i)} \cos(\theta_t^{(i)})\Delta t, \qquad
+y_{t+1}^{(i)} = y_t^{(i)} + v_t^{(i)} \sin(\theta_t^{(i)})\Delta t, \qquad
+\theta_{t+1}^{(i)} = \theta_t^{(i)} + \omega_t^{(i)} \Delta t.
+\end{equation}
+Total rollout cost $S(\tau^{(i)})$ aggregates six objective criteria:
+\begin{equation}
+S(\tau^{(i)}) = J_{\text{term}} + J_{\text{heading}} + J_{\text{cte}} + J_{\text{static\_rep}} + J_{\text{dyn\_rep}} + J_{\text{dyn\_coll}},
+\end{equation}
+expanded explicitly as:
+\begin{align}
+J_{\text{term}}^{(i)} &= w_{\text{dist}} \left\|\mathbf{p}_T^{(i)} - \mathbf{p}_{\text{target}}\right\|_2, \\
+J_{\text{heading}}^{(i)} &= \frac{w_{\text{heading}}}{T} \sum_{t=0}^{T-1} \left|\wrap{\theta_{\text{target}} - \theta_t^{(i)}}\right|, \\
+J_{\text{cte}}^{(i)} &= w_{\text{cte}} \cdot \frac{1}{T} \sum_{t=0}^{T-1} \min_{\mathbf{p}_{\text{ref}} \in \mathcal{P}_{\text{loc}}} \left\|\mathbf{p}_t^{(i)} - \mathbf{p}_{\text{ref}}\right\|_2, \\
+J_{\text{static\_rep}}^{(i)} &= \sum_{t=1}^{T-1} \left[ w_{\text{coll}}\,\mathbb{I}\!\left(d_{\text{obs}}(\mathbf{p}_t^{(i)}) < R_{\text{coll}}^{\text{stat}}\right) + w_{\text{stat}}\,\max\!\left(0,\, d_{\text{safe}} - d_{\text{obs}}(\mathbf{p}_t^{(i)})\right)^2 \right], \\
+J_{\text{dyn\_coll}}^{(i)} &= w_{\text{coll}} \sum_{m=1}^{M_{\text{dyn}}} \mathbb{I}\!\left(\exists\, t : \left\|\mathbf{p}_t^{(i)} - \hat{\mathbf{p}}_{m,t}\right\|_2 < R_{\text{coll},m,t}^{\text{eff}}\right), \\
+J_{\text{dyn\_rep}}^{(i)} &= \sum_{m=1}^{M_{\text{dyn}}} \sum_{t=1}^{T} \left[ w_{\text{dyn}}\left(p_{m,t} + 0.75\,p_{m,t}^2\right) + 18.0\exp\!\left(-\frac{1}{2}\min(m_{m,t}^2, 20.0)\right) \right],
+\end{align}
+where $p_{m,t} = \max(0,\, d_{\text{bubble},m,t} - \|\mathbf{p}_t^{(i)} - \hat{\mathbf{p}}_{m,t}\|_2)$ and $m_{m,t}^2$ denotes axis-aligned Mahalanobis squared distance over uncertainty standard deviations $(\sigma_{x,t}, \sigma_{y,t})$. Min-shifted softmax ($\lambda = 0.50$) computes optimal commands:
+\begin{equation}
+\beta = \min_{i=1,\dots,K} S(\tau^{(i)}), \qquad
+w^{(i)} = \frac{\exp\!\left(-\frac{1}{\lambda}(S(\tau^{(i)}) - \beta)\right)}{\sum_{j=1}^K \exp\!\left(-\frac{1}{\lambda}(S(\tau^{(j)}) - \beta)\right)}, \qquad
+\mathbf{u}^* = \begin{bmatrix} v^* \\ \omega^* \end{bmatrix} = \sum_{i=1}^K w^{(i)} \mathbf{u}_0^{(i)}.
+\end{equation}
+In live \code{route\_runner.py}, EMA smoothing precedes asymmetric slew-rate limiting and actuator deadband protection (note: earlier reference documentation ordered slew-limiting before EMA; both formulations yield identical steady-state bandwidth):
+\begin{equation}
+v_{\text{ema}} = \alpha_v v^* + (1-\alpha_v) v_{\text{prev\_ema}}, \qquad \omega_{\text{ema}} = \alpha_\omega \omega^* + (1-\alpha_\omega) \omega_{\text{prev\_ema}}, \qquad (\alpha_v = 0.70,\; \alpha_\omega = 0.65),
+\end{equation}
+\begin{equation}
+v_{\text{slew}} = \begin{cases}
+\min(v_{\text{ema}},\, v_{\text{prev}} + a_{\text{accel}}\Delta t) & v_{\text{ema}} \ge v_{\text{prev}}, \\
+\max(v_{\text{ema}},\, v_{\text{prev}} - a_{\text{decel}}\Delta t) & v_{\text{ema}} < v_{\text{prev}},
+\end{cases} \quad
+\omega_{\text{slew}} = \clamp{\omega_{\text{ema}}}{\omega_{\text{prev}} - \alpha_{\text{accel}}\Delta t}{\omega_{\text{prev}} + \alpha_{\text{accel}}\Delta t}.
+\end{equation}
+
+\subsection{Dynamic Obstacle Tracking, Swerve Commitment, Detour Curves \& Slip Guard}
+
+LiDAR clusters within Euclidean threshold $d_{\text{cluster}} = 0.35\text{ m}$ form centroids $\bar{\mathbf{p}}_k = \frac{1}{|C|}\sum_{\mathbf{p}_i \in C}\mathbf{p}_i$ and finite-difference velocities $\mathbf{v}_{\text{obs}} = (\bar{\mathbf{p}}_k - \bar{\mathbf{p}}_{k-1})/\Delta t$, gated to $[0.22, 2.0]\text{ m/s}$. Swerve side selection uses the 2D cross-product between relative approach velocity $\mathbf{v}_{\text{rel}} = \mathbf{v}_{\text{robot}} - \mathbf{v}_{\text{obs}}$ and obstacle vector $\mathbf{r}_{\text{obs}} = \mathbf{p}_{\text{obs}} - \mathbf{p}_{\text{robot}}$:
+\begin{equation}
+\zeta = v_{\text{rel},x}\, r_{\text{obs},y} - v_{\text{rel},y}\, r_{\text{obs},x}, \qquad
+\omega_{\text{bias}} = \begin{cases} -b_{\text{mag}} & \text{if } \zeta > 0 \text{ (obstacle left} \to \text{swerve right)}, \\ +b_{\text{mag}} & \text{if } \zeta \le 0 \text{ (obstacle right} \to \text{swerve left)}, \end{cases}
+\end{equation}
+with $b_{\text{mag}} = \clamp{s_0 / d}{0.25}{0.80}\text{ rad/s}$ locked for $8\text{ ticks}$ ($0.8\text{ s}$).
+
+Smooth bypass trajectories admit two parametric representations documented across the project:
+\begin{enumerate}
+    \item \textbf{$C^1$-Continuous Cubic B\'{e}zier Detour} (documented formulation):
+    \begin{equation}
+    \mathbf{B}(u) = (1-u)^3 \mathbf{P}_0 + 3(1-u)^2 u \mathbf{P}_1 + 3(1-u)u^2 \mathbf{P}_2 + u^3 \mathbf{P}_3, \quad u \in [0,1],
+    \end{equation}
+    anchored at $\mathbf{P}_0=\mathbf{p}_{\text{start}}$, $\mathbf{P}_1 = \mathbf{P}_0 + \kappa\,\mathbf{t}_{\text{start}}$, $\mathbf{P}_2 = \mathbf{P}_3 - \kappa\,\mathbf{t}_{\text{end}}$, $\mathbf{P}_3 = \mathbf{p}_{\text{rejoin}}$ (ensuring $\mathbf{B}'(0) = 3(\mathbf{P}_1-\mathbf{P}_0)$).
+    \item \textbf{Skewed Half-Sine Lateral Bypass Bell} (active \code{apply\_lateral\_bypass()} in live \code{route\_runner.py}): along chord $(\mathbf{p}_s \to \mathbf{p}_r)$ with unit left normal $\mathbf{n}_L$ and bounded offset $\Delta_{\text{lat}} \in [-0.48, 0.48]\text{ m}$, intermediate waypoints shift as
+    \begin{equation}
+    \mathbf{p}_{\text{shift}}(u) = \mathbf{p}_{\text{ref}}(u) + \Delta_{\text{lat}}\sin(\pi\varphi(u))\,\mathbf{n}_L, \qquad
+    \varphi(u) = \begin{cases} \frac{u}{2u_{\text{obs}}} & u \le u_{\text{obs}}, \\ \frac{1}{2} + \frac{u - u_{\text{obs}}}{2(1-u_{\text{obs}})} & u > u_{\text{obs}}, \end{cases}
+    \end{equation}
+    accepted only if EDT wall clearance satisfies $D_{\text{wall}}(\mathbf{p}_{\text{shift}}) \ge 0.16\text{ m}$ at every shifted sample.
+\end{enumerate}
+
+\paragraph{Dual-Source KD-Tree Wheel-Slip Detection.}
+Between anchor pose $(\mathbf{x}_a, \text{scan}_a)$ and current pose $(\mathbf{x}_c, \text{scan}_c)$ once claimed odometry delta $\Delta s_{\text{odom}} \ge 0.25\text{ m}$ or $|\Delta\psi_{\text{odom}}| \ge 0.85\text{ rad}$, two median point-cloud distances are evaluated against $\text{KDTree}(\text{scan}_a)$: stationary hypothesis $e_{\text{stat}} = \operatorname{med}_j \min_i \|\mathbf{p}_{c,j}^{\text{loc}} - \mathbf{p}_{a,i}^{\text{loc}}\|$ and odometry-transformed hypothesis $e_{\text{pred}} = \operatorname{med}_j \min_i \|\mathbf{T}(\Delta\mathbf{x}_{\text{odom}})\mathbf{p}_{c,j}^{\text{loc}} - \mathbf{p}_{a,i}^{\text{loc}}\|$. A slip fault triggers if $e_{\text{stat}} < 0.045\text{ m}$ while $e_{\text{pred}} > \max(0.11,\, 2.2\,e_{\text{stat}})$ for $2$ consecutive windows (or single-shot $\Delta s_{\text{odom}} \ge 0.45\text{ m}$ with $e_{\text{stat}} < 0.040\text{ m}$).
+
+\subsection{Hardware Motor Feedforward, Closed-Loop PI \& Yaw-Rate Trim Control}
+
+On the Raspberry Pi~5 (\code{amr\_hardware\_drive\_node.py}), \code{/cmd\_vel} inputs undergo magnitude-increase rate limiting ($0.8\text{ m/s}^2$ linear, $2.0\text{ rad/s}^2$ angular; immediate drop on zero/reversal), followed by $50\text{ Hz}$ coupled yaw-rate PI trim using live IMU $\dot{\psi}_{\text{meas}}$ (or encoder differential fallback) bounded to $\pm\Delta\omega_{\max} = \pm 0.18\text{ rad/s}$:
+\begin{equation}
+\begin{aligned}
+\omega_{\text{trim}} &= \clamp{K_{p,\omega}(\omega_{\text{ramp}} - \dot{\psi}_{\text{meas}}) + K_{i,\omega} \int (\omega_{\text{ramp}} - \dot{\psi}_{\text{meas}})\,dt}{-\Delta\omega_{\max}}{\Delta\omega_{\max}}, \\
+&\hspace{4.5cm} K_{p,\omega} = 0.35,\quad K_{i,\omega} = 0.80,\quad \Delta\omega_{\max} = 0.18\text{ rad/s}.
+\end{aligned}
+\end{equation}
+Effective command $(v_{\text{eff}}, \omega_{\text{eff}} = \omega_{\text{ramp}} + \omega_{\text{trim}})$ passes through turn-priority kinematic saturation against \code{max\_wheel\_speed} ($0.65\text{ m/s}$) before wheel decomposition $v_{L,R} = v_{\text{eff}} \mp \frac{L}{2}\omega_{\text{eff}}$. Each wheel computes classical linear kinetic feedforward plus stationary breakaway kick ($|v_{\text{filt}}| < 0.008\text{ m/s}$) and conditional anti-windup PI duty cycle ($\text{PWM}_{\text{cap}} = 35.0\%$):
+\begin{equation}
+u_{\text{ff}} = c_0 + c_1 |v_{\text{tgt}}| + \max\!\left(0,\, \min(5.5,\, \text{PWM}_{\text{brk}} - (c_0 + c_1|v_{\text{tgt}}|))\right)\mathbb{I}(|v_{\text{filt}}|<0.008),
+\end{equation}
+\begin{equation}
+u_{\text{unsat}} = u_{\text{ff}} + K_p\, e_v + K_i \int e_v\,dt, \qquad D_{\text{pwm}} = \clamp{u_{\text{unsat}}}{0}{\text{PWM}_{\text{cap}}},
+\end{equation}
+with calibrated launch parameters $c_0 = 1.5\%$, $c_1 = 110.0\%/(\text{m/s})$, $\text{PWM}_{\text{brk}} = 14.5\%$, $K_p = 85.0$, $K_i = 160.0$ (with integrator clamped to $\pm 0.20\text{ m}$). Whenever one wheel saturates above $\text{PWM}_{\text{cap}}$ during same-direction turns, actuator saturation coupling trims the opposite wheel's duty by the excess and freezes its integrator to preserve arc curvature.
+
+\subsection{Pinhole Camera Projection \& Web Dashboard Coordinate Transforms}
+
+\paragraph{Pinhole Camera Geometry.}
+For perception extensions utilizing monocular camera projection matrices $\mathbf{K}$, 3D camera-frame landmarks $\mathbf{P}_c = [X_c, Y_c, Z_c]^\top$ project onto image coordinates $(u, v)^\top$ via:
+\begin{equation}
+s \begin{bmatrix} u \\ v \\ 1 \end{bmatrix} = \begin{bmatrix} f_x & 0 & c_x \\ 0 & f_y & c_y \\ 0 & 0 & 1 \end{bmatrix} \begin{bmatrix} X_c \\ Y_c \\ Z_c \end{bmatrix} \implies u = f_x\frac{X_c}{Z_c} + c_x, \quad v = f_y\frac{Y_c}{Z_c} + c_y,
+\end{equation}
+with normalized horizontal offset $\Delta u = \frac{u_{\text{bbox}} - c_x}{W/2} \in [-1,1]$, bearing angle $\psi = \arctan\!\left(\frac{\Delta u(W/2)}{f_x}\right)$, and pinhole height-proxy depth $Z_{\text{est}} = \frac{f_y H_{\text{obj}}}{h_{\text{bbox}}}$.
+
+\paragraph{Web Dashboard Canvas Affine Transforms \& 60 FPS LERP.}
+In \code{app/web\_dashboard/src/components/MapView.jsx}, continuous ROS world coordinates $(x_w, y_w)$ transform into map image pixels $(p_x, p_y)$ and user-panned/zoomed screen pixels $(S_x, S_y)$ via:
+\begin{equation}
+p_x = \frac{x_w - x_0}{\text{resolution}}, \qquad p_y = H_{\text{map}} - \frac{y_w - y_0}{\text{resolution}}, \qquad
+\begin{bmatrix} S_x \\ S_y \\ 1 \end{bmatrix} = \begin{bmatrix} s & 0 & T_x \\ 0 & s & T_y \\ 0 & 0 & 1 \end{bmatrix} \begin{bmatrix} p_x \\ p_y \\ 1 \end{bmatrix}.
+\end{equation}
+To render smooth $60\text{ FPS}$ vehicle animation from $5\text{ Hz}$ WebSocket packets, \code{MapView.jsx} applies angular-wrapped Linear Interpolation (LERP) with active factor $\gamma = 0.18$ (note: $\gamma = 0.25$ in earlier reference documentation):
+\begin{equation}
+x(t) = (1-\gamma)x(t-1) + \gamma x_{\text{new}}, \qquad \theta(t) = \theta(t-1) + \gamma\,\operatorname{atan2}\!\left(\sin(\theta_{\text{new}}-\theta(t-1)),\, \cos(\theta_{\text{new}}-\theta(t-1))\right).
+\end{equation}
+
+% =========================================================================
+% SECTION 3
+% =========================================================================
+\section{Simulation Implementation (Gazebo Harmonic)}
+
+The simulation suite verifies end-to-end mapping, exploration, localization, planning, dynamic obstacle evasion, and HMI visualization in deterministic headless or GUI-attached Gazebo Harmonic environments before field deployment.
+
+\subsection{ROS 2 Workspace Packages}
+
+Source code under \code{/home/rahul/AMR/AMR-main/src} spans three core ROS~2 packages:
+\begin{enumerate}
+    \item \textbf{\code{agv\_description} (\code{ament\_cmake}):} Owns robot URDF (\code{urdf/}), SDF worlds and dynamic models (\code{worlds/}, \code{models/}), YAML/RViz configurations (\code{config/}), launch orchestrators (\code{launch/}), topological map tools and curated assets (\code{maps/}), and physical Raspberry Pi Python hardware nodes (\code{scripts/}: \code{amr\_hardware\_drive\_node.py}, \code{amr\_imu\_node.py}, \code{amr\_lidar\_node.py}, \code{save\_map.sh}).
+    \item \textbf{\code{agv\_navigation} (\code{ament\_python}):} Exposes six ROS~2 console entry points via \code{setup.py}: \code{route\_runner}, \code{dynamic\_obstacle\_manager}, \code{graph\_visualizer}, \code{bt\_manager}, \code{auto\_localizer}, and \code{run\_logger}, alongside \code{ml\_perception/} and \code{ml\_control/} submodules and \code{models/} assets.
+    \item \textbf{\code{m-explore-ros2} (\code{explore\_lite}):} Customized C++17 frontier exploration node (\code{frontier\_search.cpp}, \code{explore.cpp}) incorporating the $+100.0$ room-first local section bonus, $0.25\text{ m}$ free-space projection, and $20.0\text{ s}$ physical stall constraint.
+\end{enumerate}
+
+\subsection{URDF Specification \& Gazebo Harmonic Plugins (\code{warehouse\_agv.urdf})}
+
+All link geometries, joint offsets, contact coefficients, and physics plugins reside in \code{src/agv\_description/urdf/warehouse\_agv.urdf}:
+\begin{itemize}
+    \item \textbf{Links \& Rigid Mass ($9.75\text{ kg}$ URDF Sum):} \code{base\_footprint} $\to$ \code{base\_link} (cylinder $R=0.11\text{ m}$, length $0.10\text{ m}$, origin $z=0.070\text{ m}$, $8.0\text{ kg}$), \code{left\_wheel} / \code{right\_wheel} (cylinders $r=0.035\text{ m}$, width $0.030\text{ m}$, continuous joints at $y=\pm 0.120\text{ m}, z=0.035\text{ m}$, $0.50\text{ kg}$ each, joint damping $0.1$, friction $0.05$), \code{front\_caster} / \code{rear\_caster} (spheres $r_c=0.015\text{ m}$ at $x=\pm 0.090\text{ m}, z=0.015\text{ m}$, $0.10\text{ kg}$ each), \code{lidar\_link} ($R=0.030\text{ m}$, height $0.050\text{ m}$ at $z=0.145\text{ m}$, $0.50\text{ kg}$) $\to$ fixed \code{laser\_frame} ($+0.015\text{ m}$ in $z$), and \code{imu\_link} (box $0.025 \times 0.015 \times 0.005\text{ m}$ at $(0.050, 0, 0.1225)\text{ m}$, $0.05\text{ kg}$).
+    \item \textbf{Contact Surface Mechanics:} Drive wheels specify high traction ($\mu_1 = \mu_2 = 100.0$, $k_p = 1.0 \times 10^7$, $k_d = 1000.0$, $\text{minDepth}=0.001\text{ m}$, $\text{maxVel}=0.1\text{ m/s}$), whereas front and rear caster spheres are modeled near-frictionless ($\mu_1 = \mu_2 = 0.0001$) to avoid scrub resistance during yaw pivots.
+    \item \textbf{Gazebo Systems \& Sensor Plugins:}
+    \begin{enumerate}
+        \item \code{gz-sim-diff-drive-system}: Subscribes to \code{/cmd\_vel}, drives \code{left\_wheel\_joint} / \code{right\_wheel\_joint} with \code{wheel\_separation=0.240}, \code{wheel\_radius=0.035}, max linear/angular accelerations $5.0\text{ m/s}^2$ and $5.0\text{ rad/s}^2$, and publishes \code{/odom} at $50\text{ Hz}$ with \code{publish\_odom\_tf=false} (leaving \code{odom -> base\_link} TF exclusively to EKF).
+        \item \code{gz-sim-joint-state-publisher-system}: Publishes \code{/joint\_states} for RViz wheel rendering.
+        \item \code{gpu\_lidar} (\code{lidar\_link}): $10\text{ Hz}$, $360$ horizontal samples across $[-\pi, \pi]\text{ rad}$, range $[0.15, 12.0]\text{ m}$, resolution $0.01\text{ m}$, publishing to Gazebo topic \code{/scan}.
+        \item \code{imu} (\code{imu\_link}): $50\text{ Hz}$ inertial sensor publishing on Gazebo topic \code{/imu/data}.
+    \end{enumerate}
+\end{itemize}
+
+\subsection{SDF 1.8 Worlds \& Dynamic Obstacle Models}
+
+The simulation package bundles three SDF~1.8 worlds alongside articulated dynamic agents:
+\begin{itemize}
+    \item \textbf{Worlds:} \code{test1.world} (multi-room structural obstacle testbench), \code{warehouse.world} ($15.2\text{ m} \times 11.2\text{ m}$ / $170.2\text{ m}^2$ partitioned industrial shelving and doorways benchmark environment), and \code{hospital.world} (multi-ward corridor floorplan supporting a $710$-node topological roadmap). All worlds configure Gazebo Physics ($0.001\text{ s}$ max step size, $1000\text{ Hz}$, real-time factor $1.0$), Ogre2 sensors (\code{ogre2}), and \code{SceneBroadcaster} / \code{UserCommands} / \code{Imu} systems.
+    \item \textbf{Dynamic Obstacle Models:} \code{models/dynamic\_obstacle/model.sdf} defines an autonomous warehouse rolling cart ($0.40 \times 0.40 \times 0.60\text{ m}$ red box over four wheels, $12\text{ kg}$ chassis), while \code{models/human\_pedestrian/model.sdf} models a $65\text{ kg}$ upright human actor ($1.68\text{ m}$ stature with head, torso, and two lower-limb legs generating realistic dual-cluster LiDAR signatures). Runtime spawning and scripted patrol/intercept trajectories are orchestrated via \code{dynamic\_obstacle.launch.py} and \code{dynamic\_obstacle\_manager.py}.
+\end{itemize}
+
+\subsection{Simulation Launch Pipeline, \code{ros\_gz\_bridge} \& Configurations}
+
+\begin{itemize}
+    \item \textbf{Base Simulation (\code{gazebo.launch.py}):} Starts \code{gz sim} (optionally headless with \code{-s --headless-rendering}) forcing Mesa software OpenGL~3.3 overrides (\code{LIBGL\_ALWAYS\_SOFTWARE=1}, \code{MESA\_GL\_VERSION\_OVERRIDE=3.3}, \code{GZ\_IP=127.0.0.1}) for WSL2 stability, launches \code{ros\_gz\_bridge} (\code{parameter\_bridge} using \code{bridge.yaml}), starts \code{robot\_state\_publisher} and \code{ekf\_node} (\code{ekf.yaml}, \code{use\_sim\_time: true}), and spawns \code{warehouse\_agv} at $z=0.05\text{ m}$ after a $2.0\text{ s}$ timer.
+    \item \textbf{Topic Bridging (\code{bridge.yaml}):} Unidirectionally bridges \code{/clock} (\code{GZ\_TO\_ROS}), \code{/cmd\_vel} (\code{ROS\_TO\_GZ}), \code{/scan}, \code{/odom}, \code{/tf}, \code{/joint\_states}, \code{/imu/data}, plus dynamic model pose/twist services across \code{test1}, \code{warehouse}, and \code{hospital} worlds.
+    \item \textbf{Exploration \& Navigation Pipelines:} \code{mapping\_session.launch.py} integrates \code{online\_async\_launch.py} (\code{mapper\_params.yaml}), \code{nav2\_bringup} + \code{explore\_lite} (\code{nav2\_params\_explore.yaml}), and RViz; \code{navigation\_launch.launch.py} starts \code{map\_server}, \code{amcl} (\code{nav2\_params.yaml}), \code{lifecycle\_manager}, \code{route\_runner}, \code{graph\_visualizer}, and optional \code{bt\_manager}.
+    \item \textbf{Decoupled GUI Helpers:} \code{scripts/sim/view\_gazebo.sh} attaches a standalone \code{gz sim -g} client (\code{ROS\_LOCALHOST\_ONLY=1}, \code{GALLIUM\_DRIVER=llvmpipe}) without disturbing running headless physics, while \code{scripts/sim/view\_rviz.sh} auto-detects simulation vs.\ hardware modes (\code{nav}, \code{explore}, \code{hw\_nav}, \code{hw\_explore}) and attaches the matching \code{.rviz} profile.
+\end{itemize}
+
+% =========================================================================
+% SECTION 4
+% =========================================================================
+\section{Physical Hardware Implementation}
+
+The physical AMR transfers the validated ROS~2 Jazzy stack directly onto a compact differential-drive rover powered by a single onboard \textbf{Raspberry Pi~5}, communicating over Wi-Fi unicast DDS with an offboard Ubuntu/WSL2 workstation. Crucially, the Pi~5 executes motor PWM modulation, quadrature interrupt counting, I$^2$C IMU polling, and USB-serial LiDAR acquisition natively in Linux userspace without an intermediate Arduino/STM32 microcontroller.
+
+\subsection{Compute, Networking \& Power / Safety Chain}
+
+\begin{itemize}
+    \item \textbf{Power \& Safety Architecture (\code{test\_full\_hardware.py}):} Energy is supplied by a $12.8\text{ V}$, $8\text{ Ah}$ $\text{LiFePO}_4$ battery pack wired sequentially through a $20\text{ A}$ inline automotive fuse and a latching physical Emergency Stop (E-Stop) push-button. From the protected $12.8\text{ V}$ bus, power branches directly to the RMCS-2305 motor power stage and into an \textbf{XL4015 DC--DC Buck Converter} regulated to $5.1\text{ V}$ feeding Raspberry Pi~5 GPIO Header Pins~2 and~4, avoiding USB-C PD current throttling while enabling full peripheral current limits via \code{/boot/firmware/config.txt} (\code{PSU\_MAX\_CURRENT=5000} and \code{usb\_max\_current\_enable=1}). Sensors (quadrature Hall encoders and GY-91 IMU) share the Pi's regulated $3.3\text{ V}$ logic rail.
+    \item \textbf{Onboard vs.\ Offboard Compute Split \& Networking:} Rather than relying on lossy Wi-Fi UDP multicast, \code{config/cyclonedds.xml}, \code{start\_hardware.sh}, \code{start\_\allowbreak hardware\_\allowbreak mapping.sh}, and \code{start\_hardware\_nav.sh} dynamically configure \code{rmw\_cyclonedds\_cpp} on \code{ROS\_DOMAIN\_ID=7} with explicit peer IP addresses (\code{127.0.0.1} plus remote host IP). Hardware mapping and navigation scripts also execute best-effort SSH clock synchronization (\code{date -s}) against the Pi to keep sensor timestamps coherent with offboard TF2 lookups.
+\end{itemize}
+
+\subsection{Actuators, Quadrature Encoders \& Sensors}
+
+Onboard hardware nodes interface with all physical peripherals through RP1 Southbridge \code{/dev/gpiochip4} (\code{lgpio}), Linux I$^2$C Bus~1, and USB-UART:
+
+\begin{table}[htbp]
+\centering
+\caption{Physical Actuator, Encoder, and Sensor Interface Allocation (Raspberry Pi 5 RP1).}
+\label{tab:hw_pinout}
+\small
+\begin{tabular}{@{}p{2.5cm}p{2.9cm}p{5.2cm}p{4.8cm}@{}}
+\toprule
+\textbf{Subsystem} & \textbf{Interface / Device} & \textbf{BCM GPIO / Address (Physical Pin)} & \textbf{Electrical / Protocol Spec} \\
+\midrule
+Left Motor Driver & RMCS-2305 Ch.~1 & \code{PWM = GPIO 12} (Pin~32), \code{DIR = GPIO 16} (Pin~36) & $1\text{ kHz}$ PWM; \code{DIR}: $0=\text{Fwd}$, $1=\text{Rev}$ \\
+Right Motor Driver & RMCS-2305 Ch.~2 & \code{PWM = GPIO 13} (Pin~33), \code{DIR = GPIO 26} (Pin~37) & $1\text{ kHz}$ PWM; \code{DIR}: $1=\text{Fwd}$, $0=\text{Rev}$ \\
+Driver Sleep Control & \code{SLP1}, \code{SLP2} & Unconnected / Floating & Default hardware-awake state \\
+Left Hall Encoder & 6-Wire Quadrature & \code{Ch A = GPIO 17} (Pin~11), \code{Ch B = GPIO 27} (Pin~13) & $3.3\text{ V}$ logic, Inverted polarity \\
+Right Hall Encoder & 6-Wire Quadrature & \code{Ch A = GPIO 22} (Pin~15), \code{Ch B = GPIO 23} (Pin~16) & $3.3\text{ V}$ logic, Normal polarity \\
+Inertial Sensor & GY-91 (MPU-6500) & \code{I2C Bus 1} (\code{0x68}), \code{SDA=GPIO 2} (Pin~3), \code{SCL=GPIO 3} (Pin~5) & $50\text{ Hz}$ polling, gyro $\pm 250^\circ\text{/s}$, accel $\pm 2g$ \\
+Planar LiDAR & YDLIDAR X2 & \code{/dev/ttyUSB0} ($115{,}200\text{ baud}$, 8N1) & Pure-Python \code{0xAA55} packet parser \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+    \item \textbf{Motors \& Encoders (\code{amr\_hardware\_drive\_node.py}):} Drives $12\text{ V}$ DC geared motors rated at $\approx 122\text{ RPM}$ no-load (\code{teleop\_wasd.py}). Differential quadrature decoding (\code{QUAD\_TABLE} with edge callbacks on A/B channels via \code{lgpio}) yields $4{,}713\text{ ticks/rev}$ around $70\text{ mm}$ wheels ($r = 0.035\text{ m}$), providing $0.04666\text{ mm/tick}$ linear odometry resolution. Closed-loop control operates at $50\text{ Hz}$ under a safety ceiling \code{max\_pwm\_cap = 35.0\%}, kinematic ceiling \code{max\_wheel\_speed = 0.65 m/s}, \code{cmd\_vel\_timeout = 1.5 s}, feedforward \code{ff\_offset = 1.5\%}, \code{ff\_slope = 110.0\%/(m/s)}, \code{breakaway\_pwm = 14.5\%}, wheel PI ($K_p = 85.0$, $K_i = 160.0$), and $50\text{ Hz}$ IMU yaw-rate trim ($K_{p,\omega}=0.35$, $K_{i,\omega}=0.80$, $\pm 0.18\text{ rad/s}$). (Earlier calibration notes and \code{motor\_feedforward.json} also record an un-rebased anchor set: \code{ff\_offset=10.5}, \code{ff\_slope=55.0}, \code{breakaway=17.5}, $K_p=75.0$, $K_i=150.0$.) The node optionally logs $20\text{ Hz}$ \code{/motor\_telemetry} diagnostics (\code{v\_tgt}, \code{v\_meas}, \code{duty}, \code{ff}, \code{integ}).
+    \item \textbf{6-Axis IMU (\code{amr\_imu\_node.py}):} Pure-Python \code{smbus2} driver for MPU-6500 (\code{WHO\_AM\_I = 0x70} or MPU-9250 variants \code{0x71/0x73}) running a $200$-sample stationary bias calibration on startup, enforcing a $\pm 0.005\text{ rad/s}$ gyro deadband, and publishing \code{/imu/data} at $50.0\text{ Hz}$ in \code{imu\_link}.
+    \item \textbf{Planar LiDAR (\code{amr\_lidar\_node.py}):} Replaces unstable external C++ SDK wrappers with a native \code{pyserial} parser (\code{ydlidar\_x2.yaml}) scanning \code{/dev/ttyUSB0} at $115{,}200\text{ baud}$ across $360$ angular bins over $[0.15, 8.0]\text{ m}$ at $\approx 10\text{ Hz}$ (packet frame \code{0xAA55}, sub-$24\text{ Hz}$ burst packets), zeroing scans behind a $0.13\text{ m}$ minimum chassis reflection filter and applying an external $2\text{ s}$ watchdog on \code{0xA5 0x60} start commands.
+\end{itemize}
+
+\subsection{Hardware ROS 2 Bringup, Calibration \& Field Workflows}
+
+Operational workflows split cleanly between onboard Pi~5 scripts and offboard workstation launchers:
+\begin{enumerate}
+    \item \textbf{Base Robot Bringup (\code{start\_hardware.sh} $\to$ \code{hardware\_bringup.launch.py}):} Executed on the Pi~5 with optional target laptop IP for CycloneDDS unicast. Launches \code{robot\_state\_publisher}, \code{amr\_hardware\_drive\_node.py} (with \code{use\_ml\_feedforward:=false}), \code{amr\_imu\_node.py}, \code{amr\_lidar\_node.py}, and \code{ekf\_node} using \code{ekf\_hardware.yaml} (\code{odom0} velocity-only fusion + IMU \code{vyaw}).
+    \item \textbf{Hardware Mapping (\code{start\_\allowbreak hardware\_\allowbreak mapping.sh} $\to$ \code{hardware\_mapping.launch.py}):} Executed on the workstation after SSH clock sync and stale \code{slam\_toolbox} cleanup on the Pi. Runs online asynchronous \code{slam\_toolbox} (\code{mapper\_params\_hardware.yaml}: $0.5\text{ s}$ map updates, \code{max\_laser\_range: 8.0 m}, $30\text{ s}$ TF buffer, \code{occupancy\_threshold: 0.25}). Supports manual teleoperation (\code{teleop\_wasd.py}) or speed-capped autonomous frontier exploration (\code{run\_explore:=true} via \code{nav2\_\allowbreak params\_\allowbreak hardware\_\allowbreak explore.yaml} with $v_{\max}=0.14\text{ m/s}$, $\omega_{\max}=0.45\text{ rad/s}$, \code{velocity\_smoother}, and \code{collision\_monitor}).
+    \item \textbf{Map Persistence \& Graph Extraction:} \code{save\_hardware\_map.sh} invokes \code{map\_saver\_cli} (\code{--occ 0.65 --free 0.25}), cleans speckle clusters, generates Web Dashboard PNG assets under \code{maps/}, and \code{generate\_hardware\_graph.py} invokes \code{graph\_extractor.py} to output \code{maps/json/<map>\_graph.json}.
+    \item \textbf{Hardware Navigation (\code{start\_hardware\_nav.sh} $\to$ \code{hardware\_\allowbreak navigation.launch.py}):} Launches \code{nav2\_map\_server}, \code{nav2\_amcl} (\code{nav2\_params\_hardware.yaml}), \code{amr\_auto\_localizer.py} (zero-prior global startup solver), \code{route\_runner} (crawling conservatively at $v_{\max}=0.13\text{ m/s}$, $v_{\text{cruise}}=0.10\text{ m/s}$, $\omega_{\max}=0.40\text{ rad/s}$, \code{lookahead=0.25 m}, all four \code{enable\_ml\_*} / \code{enable\_rl\_*} / \code{enable\_congestion\_*} parameters explicitly defaulting to \code{false}), \code{graph\_visualizer}, \code{run\_logger}, and RViz2.
+\end{enumerate}
+
+\subsection{Undocumented Physical Specifications (Repository Audit)}
+
+Strict verification of all repository source files, hardware guides (\code{Hardware\_\allowbreak Integration\_\allowbreak Guide.md}, \code{Hardware\_\allowbreak Integration\_\allowbreak Troubleshooting\_\allowbreak Report.md}), launch scripts, and logs reveals eight physical hardware attributes that are \textbf{not documented anywhere in the workspace} and are therefore flagged transparently rather than extrapolated:
+\begin{enumerate}
+    \item \textbf{DC Motor Datasheet Details:} While free angular speed is noted as $\approx 122\text{ RPM}$ in \code{teleop\_wasd.py} and maximum calibrated linear speed as $0.65\text{ m/s}$, the exact DC motor manufacturer part number, gearbox reduction ratio, rated stall torque, and continuous current draw are undocumented.
+    \item \textbf{Raspberry Pi 5 Memory \& Storage Capacity:} Board identity (Raspberry Pi~5, RP1 \code{lgpio}, Ubuntu 24.04 + ROS~2 Jazzy) is verified, but onboard RAM capacity (e.g., $4\text{ GB}$ vs.\ $8\text{ GB}$) and storage medium/size (microSD vs.\ NVMe) are not recorded.
+    \item \textbf{Physical Chassis Structural Material \& Deck Fabrication:} Cylindrical URDF envelope ($R_{\text{base}}=0.11\text{ m}$) is specified, whereas actual physical material (acrylic, aluminum, PVC, or 3D-printed filament), plate thickness, and deck layout are omitted.
+    \item \textbf{Battery BMS Specifications \& Live Voltage/Current Telemetry:} The pack rating ($12.8\text{ V}$, $8\text{ Ah}$ $\text{LiFePO}_4$) is recorded, but internal BMS cut-off thresholds are absent and no ADC/INA219 voltage-current sensor feeds ROS telemetry.
+    \item \textbf{GY-91 Sub-Sensor Utilization \& PCB Revision:} Only the MPU-6500 6-axis register interface at \code{0x68} is utilized; the onboard BMP280 barometer is unused and PCB hardware revision/vendor metadata are unrecorded.
+    \item \textbf{E-Stop Switch Rating \& USB-UART Bridge IC:} The $20\text{ A}$ inline fuse and latching E-Stop switch topology are documented, but E-Stop contact amperage rating and the YDLIDAR X2 USB-to-UART bridge IC (e.g., CP2102 vs.\ CH340) are not stated.
+    \item \textbf{Weighed Total Physical Mass:} URDF inertial tags sum to $9.75\text{ kg}$ while earlier documentation references $10.0\text{ kg}$ and $10.4\text{ kg}$ in simulation; a physical bench scale weight measurement of the assembled hardware rover does not exist in the repository.
+    \item \textbf{Raspberry Pi Onboard Console Logs:} Offboard navigation CSVs and \code{hardware\_nav\_*.log} files reside in \code{logs/}, whereas raw Pi-side \code{hardware\_bringup} runtime console logs (\code{logs/pi/}) are not persisted in the repository.
+\end{enumerate}
+
+% =========================================================================
+% SECTION 5
+% =========================================================================
+\section{Empirical Metrics (Simulation \& Hardware)}
+
+\subsection{Classical Simulation Metrics}
+
+\subsubsection*{Standardized Literature Benchmarks (\code{docs/Metric\_Comparison\_Report.md})}
+Rosbag telemetry (\code{logs/extracted\_metrics.json}, \code{logs/amcl\_metrics.json}) and warehouse exploration logs benchmark the classical AMR architecture against published baselines using shared physical denominators (rate per second, seconds/metres per coverage percent, latency/memory per network metre, controller period $\Delta t$). Because experimental floorplans and platform constraints differ across papers, exploration and routing ratios are marked \emph{conditional}.
+
+\begin{table}[htbp]
+\centering
+\caption{Normalized Literature Comparison Summary (Classical Simulation Stack, \code{docs/Metric\_Comparison\_Report.md}).}
+\label{tab:lit_benchmarks}
+\footnotesize
+\begin{tabular}{@{}p{3.0cm}p{2.9cm}p{3.8cm}p{3.0cm}p{2.6cm}@{}}
+\toprule
+\textbf{Performance Indicator} & \textbf{AMR Stack} & \textbf{Literature Baseline} & \textbf{Normalized Comparison} & \textbf{Basis / Caveat} \\
+\midrule
+Exploration Coverage Rate & $98.2\%$ in $315\text{ s}$ ($0.311\text{ \%/s}$) & STGPlanner ($0.185\text{ \%/s}$); TARE ($0.136\text{ \%/s}$) & $1.68\times$ faster vs.\ STGPlanner & Conditional (map layout) \\
+Time per Coverage Point & $3.21\text{ s/\%}$ & STGPlanner ($5.41\text{ s/\%}$); TARE ($7.34\text{ s/\%}$) & $-40.7\%$ exploration time & Conditional \\
+Path per Coverage Point & $592\text{ m}$ ($6.04\text{ m/\%}$) & STGPlanner ($8.76\text{ m/\%}$); TARE ($11.19\text{ m/\%}$) & $-31.1\%$ driven distance & Conditional \\
+Global Planning Latency & $50\text{ ms}$ ($0.084\text{ ms/m}$) & NavTopo ($0.040$); RRT ($0.324$); PRM ($18.24\text{ ms/m}$) & $2.11\times$ NavTopo / $3.8\times$ vs RRT & Dense $4.44\text{ nodes/m}^2$ graph \\
+Resident Memory Footprint & $180\text{ MB}$ ($0.304\text{ MB/m}$) & NavTopo ($0.380\text{ MB/m}$); RTAB-Map ($352\text{ MB}$) & $-19.9\%$ lower RAM/m & Weak Conditional \\
+Local MPPI Cycle Period & $10.0\text{ Hz}$ ($\Delta t=100\text{ ms}$, $20\text{ ms}$ calc) & Urrea C++ ($50+\text{ Hz}$, $\le 20\text{ ms}$); EXACT ($66\text{ ms}$) & $5.0\times$ longer cycle & Direct Implementation \\
+Nominal Path Tracking RMSE & $0.1055\text{ m}$ (\code{bag\_085907}) & Urrea 2026 ($0.094\text{ m}$ best) & $1.12\times$ SOTA parity & Conditional (straight aisle) \\
+Tight / Multi-Seg RMSE & $0.2937\text{ m}$ -- $0.5087\text{ m}$ & Urrea 2026 ($0.200$ -- $0.468\text{ m}$) & $0.84\times$ -- $1.46\times$ & Multi-room \& $90^\circ$ turns \\
+Active Swerve Evasion RMSE & $1.5971\text{ m}$ (\code{bag\_084133}) & Urrea 2026 ($0.468\text{ m}$ max) & Deliberate swerve deviation & Cross-track relaxation \\
+AMCL Sim Pose Error (APE) & Mean $0.000\text{ m}$, Std $0.000\text{ m}$ & de Silva 2025 ($1.79 \pm 1.09\text{ m}$) & Indoor Sim vs Outdoor Vineyard & Incomparable \\
+Mission Collision Rate & $\mathbf{0.0\%}$ ($0$ collisions) & $0.0\%$ (STGPlanner) / $4.2$--$12.5\%$ & Zero collisions & Direct \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection*{Representative Classical Closed-Loop Patrol Run (\code{navigation\_\allowbreak run\_\allowbreak 20261129\_\allowbreak 180541.csv})}
+To isolate pure classical routing and MPPI control performance under zero-ML conditions (\code{enable\_rl\_mppi\_tuner: false}), Table~\ref{tab:sim_patrol} summarizes the $7$-waypoint closed-loop Gazebo Harmonic \code{warehouse\_map} patrol logged in \code{navigation\_\allowbreak run\_\allowbreak 20261129\_\allowbreak 180541.csv} ($852$ total rows at $10\text{ Hz}$) and recorded in \code{logs/rl\_benchmark\_summary.json}. The robot traversed doorways, alcoves, and main aisles for $82.70\text{ s}$ of active \code{NAVIGATING} time ($85.1\text{ s}$ total span), covering $23.195\text{ m}$ ($22.772\text{ m}$ EKF path length) at $0.2762\text{ m/s}$ mean linear speed ($0.565\text{ m/s}$ peak linear speed, $1.645\text{ rad/s}$ peak angular command from CSV logs, $0.2322\text{ rad/s}$ mean $|\omega|$), maintaining a $0.201\text{ m}$ minimum LiDAR scan clearance ($0.2909\text{ m}$ $P_{05}$ clearance), zero collisions, zero yield ticks, and zero recovery interventions across all $7$ destinations.
+
+\begin{table}[htbp]
+\centering
+\caption{Per-Waypoint Classical Patrol Performance in Gazebo Harmonic (\code{navigation\_\allowbreak run\_\allowbreak 20261129\_\allowbreak 180541.csv}).}
+\label{tab:sim_patrol}
+\footnotesize
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+\textbf{Idx} & \textbf{Target $(x, y)$ [m]} & \textbf{Status} & \textbf{Elapsed [s]} & \textbf{Final $(x, y)$ [m]} & \textbf{Err.\ [m]} \\
+\midrule
+1 & $(1.80, 2.70)$ & \code{ARRIVED} & $15.21$ & $(1.772, 2.640)$ & $0.066$ \\
+2 & $(4.10, 2.60)$ & \code{ARRIVED} & $9.44$ & $(4.026, 2.585)$ & $0.075$ \\
+3 & $(5.60, -0.90)$ & \code{ARRIVED} & $16.50$ & $(5.565, -0.838)$ & $0.071$ \\
+4 & $(4.10, 2.60)$ & \code{ARRIVED} & $16.42$ & $(4.122, 2.529)$ & $0.074$ \\
+5 & $(1.80, 2.70)$ & \code{ARRIVED} & $10.44$ & $(1.871, 2.699)$ & $0.071$ \\
+6 & $(-2.60, 1.90)$ & \code{ARRIVED} & $17.04$ & $(-2.528, 1.890)$ & $0.072$ \\
+7 & $(0.10, 0.10)$ & \code{ARRIVED} & $15.79$ & $(0.039, 0.149)$ & $0.078$ \\
+\midrule
+\multicolumn{2}{@{}l}{\textbf{Aggregate Active Telemetry:}} & $7/7$ ($100\%$) & $82.70\text{ s}$ & $23.195\text{ m}$ & Mean $0.0724\text{ m}$ ($0.080$ final) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection*{Classical Pathological Edge-Case Resolutions}
+Five classical control and perception failure modes diagnosed during stress testing were eliminated deterministically at code level:
+
+\begin{table}[htbp]
+\centering
+\caption{Diagnosed Classical Failure Modes and Deterministic Code Resolutions.}
+\label{tab:edge_cases}
+\footnotesize
+\begin{tabular}{@{}p{3.1cm}p{4.3cm}p{5.2cm}p{2.4cm}@{}}
+\toprule
+\textbf{Failure Mode} & \textbf{Root Cause} & \textbf{Engineered Resolution} & \textbf{Log Tag} \\
+\midrule
+Spin-in-place freezes ($\le 12.4\text{ s}$) & $\cos^2(\Delta\theta)$ coupling collapsed linear mean $v \to 0$ when $|\Delta\theta| > 60^\circ$. & Enforced minimum forward speed floor ($v_{\min}$) + active reverse escape recovery. & \code{[BRAIN: STUCK]}, \code{[RECOVERY]} \\
+Rapid L/R swerve churn & Symmetric cost landscape flipped angular mean every $100\text{ ms}$. & Signed 2D cross-product swerve commitment locked for $8\text{ ticks}$ ($0.8\text{ s}$). & \code{[BRAIN: SWERVE]} \\
+$5$--$29$ ghost obstacles & Single-frame LiDAR jitter and wall grazing during turning acceleration. & Consecutive scan age filter ($\ge 2$), velocity bounds $[0.22, 2.0]\text{ m/s}$, static wall mask dilation ($0.22\text{--}0.28\text{ m}$). & \code{[MAP\_MASK]}, \code{[TRACKER]} \\
+Premature path de-weighting & Global relaxation of $w_{\text{cte}}$ regardless of obstacle distance. & Distance-gated trigger relaxing $w_{\text{cte}}$ ($3.5 \to 1.2$; legacy $6.0 \to 2.0$) strictly within evasion range. & \code{[BRAIN: MPPI]} \\
+Narrow aisle deadlocks & Wide static repulsion ($0.45\text{ m}$) overlapped across $1.0\text{ m}$ aisles. & Reduced repulsion threshold ($0.26\text{ m}$ legacy $\to$ $0.18\text{ m}$ live), preserving clear corridor margin. & \code{[CORRIDOR]} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Physical Hardware Metrics (Aggregated from Field Logs)}
+
+Empirical physical validation was aggregated directly across all field artifacts stored in \code{logs/}:
+\begin{enumerate}
+    \item \textbf{Goal Convergence \& Zero-Prior Auto-Localization ($52$ \code{hardware\_nav\_*.log} files):}
+    \begin{itemize}
+        \item \emph{Goal Arrivals:} $61$ logged \code{ARRIVED} goal completions achieved a global mean terminal error of $0.0953\text{ m}$ ($\min = 0.0500\text{ m}$, $\max = 0.2980\text{ m}$ in early Nov~24 uncalibrated tests; consistently $0.050\text{--}0.080\text{ m}$ in tuned runs).
+        \item \emph{Zero-Prior Startup Solving:} Across all $38$ recorded \code{auto\_localizer} startup solves, match confidence averaged $0.919$ ($0.613\text{--}0.987$) in $214.4\text{ ms}$ mean compute time. Over the $28$ post-tuning solves since \code{hardware\_nav\_20261125\_153334.log}, confidence averaged $\mathbf{0.957}$ ($\min 0.898$, $\max 0.987$) with $\mathbf{217.3\text{ ms}}$ mean solve latency ($\max 673.6\text{ ms}$).
+    \end{itemize}
+    \item \textbf{Hardware Trajectory Telemetry ($58$ \code{navigation\_run\_*.csv} files):} Filtering by hardware wall-clock timestamps (\code{ros\_time\_sec} $> 10^8$) separates $51$ hardware runs from $2$ Gazebo simulation A/B logs (plus $5$ aborted $<2$-row files). Exactly $34$ hardware logs exhibit $>0.3\text{ m}$ EKF travel, totaling $\mathbf{167.08\text{ m}}$ cumulative physical displacement (equivalently $32$ commanded runs with $v_{\max} > 0$ totaling $165.40\text{ m}$, or $31$ map-localized runs totaling $162.73\text{ m}$). Across active \code{NAVIGATING} samples in these $34$ runs, mean commanded speed was $0.0545\text{ m/s}$ ($0.0825\text{ m/s}$ on non-zero velocity ticks; global peak $0.260\text{ m/s}$, Nov~28 exploratory cap $0.240\text{ m/s}$, tuned patrol cap $0.130\text{ m/s}$), peak angular command was $1.300\text{ rad/s}$ ($0.800\text{ rad/s}$ in Nov~28--30 runs; $\le 0.40\text{ rad/s}$ in latest patrol runs), and minimum LiDAR scan clearance per run averaged $0.175\text{ m}$ (global minimum $0.120\text{ m}$).
+    \item \textbf{Closed-Loop Motor Velocity Tracking ($8$ Hardware CSVs with $20\text{ Hz}$ \code{/motor\_telemetry}):} Real-time \code{/motor\_telemetry} recording during Nov~30--Dec~01 field runs (Table~\ref{tab:hw_motor}) demonstrates the effectiveness of \code{amr\_hardware\_drive\_node.py}'s feedforward + PI + IMU yaw trim loop: in tuned run \code{navigation\_run\_20261201\_032100.csv} ($729$ active ticks), mean wheel velocity tracking errors dropped to $\mathbf{0.0038\text{ m/s}}$ (left) and $\mathbf{0.0045\text{ m/s}}$ (right) at $\mathbf{8.66\%}$ mean PWM duty cycle.
+    \item \textbf{Physical Autonomous Frontier Mapping (\code{hardware\_\allowbreak mapping\_\allowbreak 20261128\_\allowbreak 061305.log}):} Launched the speed-capped hardware Nav2 stack ($v_x \le 0.15\text{ m/s}$, $\omega_z \le 0.45\text{ rad/s}$) with \code{collision\_monitor} (\code{FootprintApproach}) and \code{explore\_lite}. The first autonomous target $(-0.84, 0.04)$ triggered the $20.0\text{ s}$ physical \code{STALL CONSTRAINT} safeguard and blacklisted cleanly; after blacklist reset, the second target $(-0.79, 0.34)$ executed to \code{SUCCEEDED}, exhausting all remaining frontiers and terminating autonomous room mapping cleanly.
+\end{enumerate}
+
+\begin{table}[htbp]
+\centering
+\caption{Physical Hardware $20\text{ Hz}$ Closed-Loop Motor Tracking Telemetry (Nov~30 -- Dec~01 Field Runs).}
+\label{tab:hw_motor}
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Hardware Telemetry Log} & \textbf{Samples} & \textbf{Mean $|e_{v,L}|$ [m/s]} & \textbf{Mean $|e_{v,R}|$ [m/s]} & \textbf{Mean Duty [\%]} \\
+\midrule
+\code{navigation\_run\_20261130\_172411.csv} & $2{,}169$ & $0.0179$ & $0.0190$ & $9.67$ \\
+\code{navigation\_run\_20261130\_175155.csv} & $593$ & $0.0516$ & $0.0177$ & $19.77$ \\
+\code{navigation\_run\_20261130\_180055.csv} & $1{,}166$ & $0.0105$ & $0.0110$ & $9.63$ \\
+\code{navigation\_run\_20261130\_180828.csv} & $851$ & $0.0133$ & $0.0131$ & $7.28$ \\
+\code{navigation\_run\_20261130\_184506.csv} & $1{,}498$ & $0.0136$ & $0.0132$ & $9.35$ \\
+\code{navigation\_run\_20261130\_184948.csv} & $824$ & $0.0152$ & $0.0165$ & $7.54$ \\
+\code{navigation\_run\_20261201\_021406.csv} & $640$ & $0.0135$ & $0.0102$ & $7.55$ \\
+\code{navigation\_run\_20261201\_032100.csv} & $729$ & $\mathbf{0.0038}$ & $\mathbf{0.0045}$ & $8.66$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =========================================================================
+% SECTION 6
+% =========================================================================
+\section{Simulation vs.\ Hardware Comparison (Sim-to-Real Analysis)}
+
+Bridging simulation into physical reality exposed concrete physical nonlinearities, networking constraints, and timing asymmetries absent in idealized Gazebo Harmonic runs. Table~\ref{tab:sim_vs_hw} contrasts every subsystem across the two domains.
+
+\begin{table}[htbp]
+\centering
+\caption{Side-by-Side Architectural and Empirical Comparison: Gazebo Harmonic Simulation vs.\ Physical Hardware.}
+\label{tab:sim_vs_hw}
+\footnotesize
+\begin{tabular}{@{}p{3.0cm}p{5.5cm}p{6.5cm}@{}}
+\toprule
+\textbf{Dimension} & \textbf{Gazebo Harmonic Simulation} & \textbf{Physical Raspberry Pi 5 + Offboard Laptop} \\
+\midrule
+\textbf{Clock \& Timing} & \code{use\_sim\_time:=true} driven monotonically over \code{/clock} from physics steps ($1000\text{ Hz}$). & \code{use\_sim\_time:=false}; wall clocks synchronized via SSH \code{date -s}; \code{auto\_localizer} stamps \code{/initialpose} with Pi TF time. \\
+\textbf{DDS Networking} & \code{ROS\_LOCALHOST\_ONLY=1} loopback IPC; effectively zero packet loss or jitter. & Wi-Fi CycloneDDS Domain~7 unicast XML; \code{transform\_timeout: 0.50 s} and $30\text{ s}$ TF buffers absorb wireless jitter. \\
+\textbf{Actuation \& Slip} & Ideal DiffDrive plugin ($5.0\text{ m/s}^2$, zero stiction/deadband, deterministic caster friction). & RMCS-2305 deadband + static stiction ($14.5\%$ breakaway), $35.0\%$ PWM cap, asymmetric wheel drag corrected by PI + $50\text{ Hz}$ IMU yaw trim. \\
+\textbf{Sensor Fidelity} & Noise-free $360^\circ$ \code{gpu\_lidar} ($[0.15, 12.0]\text{ m}$, $10\text{ Hz}$) \& ideal IMU. & YDLIDAR X2 ($[0.15, 8.0]\text{ m}$, \code{0.13 m} self-filter, $\approx 34.4\%$ empirical beam dropout) + MPU-6500 ($50\text{ Hz}$, bias calib. + $0.005\text{ rad/s}$ deadband). \\
+\textbf{EKF Measurement Model} & Fuses \code{odom0} $[x, y, \psi, \dot{x}, \dot{\psi}]$ + \code{imu0} $\dot{\psi}$. & Fuses \code{odom0} $[\dot{x}, \dot{\psi}]$ velocities only + \code{imu0} $\dot{\psi}$ to isolate wheel slip from pose dead-reckoning. \\
+\textbf{Localization Init.} & Known deterministic spawn pose $(0,0,0)$. & Arbitrary placement solved in $217.3\text{ ms}$ mean by zero-prior \code{auto\_localizer} ($0.957$ tuned score) with \code{MAP\_MISMATCH} gate. \\
+\textbf{Speed \& Safety Envelope} & $v_{\max}=0.75\text{ m/s}$, $v_{\text{cruise}}=0.45\text{ m/s}$, $\omega_{\max}=1.80\text{ rad/s}$, lookahead $0.75\text{ m}$. & $v_{\max}=0.13\text{ m/s}$, $v_{\text{cruise}}=0.10\text{ m/s}$, $\omega_{\max}=0.40\text{ rad/s}$, lookahead $0.25\text{ m}$; explore \code{collision\_monitor}. \\
+\textbf{Empirical Patrol Speed} & $0.2762\text{ m/s}$ mean ($0.565\text{ m/s}$ peak) across $23.195\text{ m}$. & $0.0545\text{ m/s}$ mean ($0.0825\text{ m/s}$ non-zero; $0.13\text{--}0.26\text{ m/s}$ peak) across $167.08\text{ m}$ logged EKF travel. \\
+\textbf{Terminal Accuracy} & $0.066\text{--}0.080\text{ m}$ across all $7$ patrol goals ($0.0724\text{ m}$ mean). & $0.0953\text{ m}$ overall mean across $61$ arrivals ($0.050\text{--}0.080\text{ m}$ once calibrated; $0.298\text{ m}$ early max). \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Key Sim-to-Real Engineering Insights.}
+\begin{enumerate}
+    \item \emph{Hardware Deadband vs.\ Simulation Fluidity:} Gazebo's DiffDrive plugin responds cleanly down to $0.01\text{ m/s}$, whereas physical RMCS-2305 gearboxes stall below $\sim 14.5\%$ PWM duty. Without explicit breakaway boost, deadband minimum-speed snapping ($|\omega| \ge 0.22\text{ rad/s}$ pivot floor), and $50\text{ Hz}$ closed-loop PI, slow MPPI commands induce start-stop stick-slip chatter.
+    \item \emph{Cross-Host Clock Skew \& Future-TF Extrapolation:} Stamping \code{/initialpose} with workstation clock ticks caused AMCL and \code{route\_runner} to reject Pi-stamped scans/odometry. Synchronizing host clocks and binding \code{/initialpose} timestamps directly to Pi \code{odom -> base\_link} TF headers resolved cross-host TF dropouts cleanly.
+    \item \emph{Safe Crawling Velocity Ratios:} Clamping hardware velocities by $\approx 5.8\times$ linearly ($0.75 \to 0.13\text{ m/s}$) and $4.5\times$ angularly ($1.80 \to 0.40\text{ rad/s}$) paired with shorter lookahead ($0.25\text{ m}$) keeps stopping distances inside indoor room clearance and allows conservative YDLIDAR X2 dropout tolerance without degrading terminal arrival accuracy ($0.050\text{--}0.080\text{ m}$ matched to simulation's $0.066\text{--}0.080\text{ m}$).
+\end{enumerate}
+
+% =========================================================================
+% SECTION 7
+% =========================================================================
+\section{Future Scope --- Machine Learning \& Adaptive Control}
+
+All machine learning and reinforcement learning modules in the repository operate strictly via zero-dependency NumPy/JSON \code{.npz} artifacts at inference time and remain \textbf{disabled by default} (\code{false}) in validated hardware launch files (\code{hardware\_\allowbreak navigation.launch.py} and \code{hardware\_bringup.launch.py}). They form an integrated experimental autonomy layer ready for incremental field activation.
+
+\subsection{Zero-Dependency \code{.npz} / JSON Runtime ML Suite}
+
+Six specialized lightweight runtime models reside under \code{src/agv\_navigation/models/} and \code{src/agv\_description/config/}:
+
+\begin{table}[htbp]
+\centering
+\caption{Trained Pure-NumPy / JSON ML Models Evaluated for Experimental AMR Autonomy (\code{model\_metadata.json} \& Metric Files).}
+\label{tab:ml_suite}
+\footnotesize
+\begin{tabular}{@{}p{2.9cm}p{3.9cm}p{5.4cm}p{3.1cm}@{}}
+\toprule
+\textbf{Module / Task} & \textbf{Selected Model \& Artifact} & \textbf{Key Validation Benchmarks} & \textbf{Parity / Latency} \\
+\midrule
+Dynamic Obstacle Classifier & \code{RandomForest\_80} (\code{obstacle\_classifier.npz}) & Macro-F1 $0.8523$; Wall F1 $0.9816$; Person F1 $0.7224$; Wall$\to$Person FP $0.0043$ & Composite $1.0604$; $23.861\text{ ms}/10\text{ cl.}$ \\
+Trajectory Predictor ($1$--$2\text{ s}$) & \code{KalmanResidualGRU\_32} (\code{trajectory\_predictor.npz}) & ADE/FDE@$1\text{ s}$: $0.2132/0.2815\text{ m}$; @$2\text{ s}$: $0.2981/0.4677\text{ m}$ ($-25.17\%$ vs CV-KF) & $95\%$ CI axis cov.\ $0.8959$ \\
+Odometry Drift / Slip Autoencoder & \code{CompactAutoencoder\_16\_5} (\code{drift\_detector.npz}) & Val Warn/Fault FPR $0.0087/0.0011$; HardNeg $0.0167/0.0010$; Fault AUROC $0.9950$ ($1.000$ hist.) & $0.02334\text{ ms}$; $0.0$ parity diff \\
+Motor Feedforward Residual & \code{CompactFF\_MLP\_24\_12} (\code{motor\_feedforward.json}) & Bootstrap RMSE $0.0270\%$ PWM; Synth.\ Asymmetric RMSE $0.0659\%$ PWM ($-98.4\%$ vs linear) & $0.03135\text{ ms}$; $1.91\times 10^{-6}$ diff \\
+Floorplan Semantic Segmenter & \code{TinyUNet} ($45{,}796$ params, \code{map\_segmenter.npz}) & $4$-class (Non-Trav, Corridor, Doorway, Open): Pixel Acc.\ $0.9330$, mIoU $0.8027$, Macro-F1 $0.8822$ & NumPy parity $2.593 \times 10^{-6}$ \\
+Topological Edge Congestion & \code{GradientBoostingRegressor} (\code{edge\_cost\_model.npz}) & $5$-fold CV: $R^2=0.745$, Spearman $\rho = 0.86457$, RMSE $0.23134$, Top-$20\%$ recall $0.8622$ & $6.86\text{ ms}/1\text{k}$ edges; parity $2.38\times 10^{-7}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Domain-Randomized Datasets (\code{ml\_datasets/}) \& Automated 3-Agent Pipeline}
+
+Training artifacts are synthesized and refreshed by an automated orchestration script (\code{scripts/ml/run\_automated\_ml\_pipeline.sh}) coordinating data extraction, training, evaluation, and hot-reload publication without touching the classical core:
+\begin{itemize}
+    \item \code{synthetic\_lidar\_dataset.npz}: $82{,}656$ labeled scan clusters and $4{,}301$ dynamic agent trajectory sequences generated with domain-randomized wall clutter and human motion patterns.
+    \item \code{gazebo\_live\_dataset.npz}: $2{,}727$ live Gazebo scan clusters and $11$ recorded dynamic obstacle sequences.
+    \item \code{combined\_80\_20\_dataset.npz}: Hybrid $80\% / 20\%$ sim-to-real blend ($21{,}818$ clusters: $17{,}454$ simulation + $4{,}364$ hardware samples spanning $5$ real maps capturing empirical $\mathbf{34.44\%}$ YDLIDAR X2 beam dropout, across $3{,}063$ trajectory sequences).
+    \item \code{map\_segmentation\_dataset.npz}: $1{,}662$ $128 \times 128$ pixel occupancy patches for \code{TinyUNet} semantic floorplan segmentation.
+    \item \code{edge\_congestion\_dataset.npz}: $7{,}510$ graph edge traversals ($3{,}995$ empirically observed + $3{,}515$ structural samples) paired with \code{congestion\_priors.json}.
+    \item \code{rl\_tuner\_scenarios.npz}: $500$-scenario parametric bank spanning \code{tight\_doorway}, \code{narrow\_aisle\_turn}, \code{open\_aisle}, \code{dynamic\_corridor}, and \code{real\_map\_route} tracks.
+\end{itemize}
+
+\subsection{RL-Adaptive MPPI Meta-Controller (\code{PPO\_MPPI\_Tuner\_64\_64})}
+
+To overcome fixed-weight compromises between tight doorway passage and smooth open-aisle cruising, a Proximal Policy Optimization (PPO) meta-controller (\code{mppi\_tuner\_policy.npz}) adapts six classical MPPI parameters at $10\text{ Hz}$ atop the invariant Dijkstra global planner. At each tick, a $36$-dimensional normalized observation vector $\mathbf{o}_t \in \mathbb{R}^{36}$ fuses local geometry and tracking state:
+\begin{equation}
+\mathbf{o}_t = \Big[\, \underbrace{\tilde{r}_0, \dots, \tilde{r}_{23}}_{\text{24-sector min LiDAR}},\; \underbrace{\tilde{c}_L, \tilde{c}_R, \tilde{g}_F}_{\text{corridor clearance}},\; \underbrace{\sin e_\psi, \cos e_\psi, \tilde{\kappa}, \tilde{d}_g, \tilde{e}_{\text{ct}}}_{\text{path geometry}},\; \underbrace{\tilde{v}, \tilde{\omega}}_{\text{ego twist}},\; \underbrace{\tilde{d}_{\text{dyn}}, \tilde{d}_{\text{CPA}}}_{\text{dynamic risk}} \,\Big]^\top.
+\end{equation}
+Evaluated through a $3$-layer $\tanh$ MLP ($36 \to 64 \to 64 \to 6$, trained for $122{,}880$ steps across $8$ domain-randomized workers under both \code{sim} and \code{pi5} dynamics), the exported NumPy actor achieves $\mathbf{0.03279\text{ ms}}$ inference latency and $1.192 \times 10^{-7}$ PyTorch parity, applies action EMA ($\alpha = 0.50$), and scales (\code{cruise\_linear\_speed}, \code{lookahead\_dist}, \code{w\_cross\_track}, \code{w\_heading}, \code{static\_repulsive\_dist}, \code{static\_w\_repulsive}) over bounded multipliers:
+\begin{equation}
+\mathbf{s}_t = \mathbf{s}_{\text{low}} + \frac{1}{2}(\bar{\mathbf{a}}_t + \mathbf{1}) \odot (\mathbf{s}_{\text{high}} - \mathbf{s}_{\text{low}}), \qquad
+\begin{cases}
+\mathbf{s}_{\text{low}} = [0.45,\; 0.65,\; 0.25,\; 0.60,\; 0.65,\; 0.40]^\top, \\
+\mathbf{s}_{\text{high}} = [1.15,\; 1.45,\; 1.60,\; 1.60,\; 1.35,\; 1.60]^\top.
+\end{cases}
+\end{equation}
+
+\begin{table}[htbp]
+\centering
+\caption{Offline $500$-Scenario Bank Validation (\code{model\_metadata.json}): Classical Fixed MPPI vs.\ RL-Adaptive MPPI.}
+\label{tab:rl_offline}
+\footnotesize
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+\textbf{Regime / Subset} & \textbf{Policy} & \textbf{Success} & \textbf{Collision} & \textbf{Timeout} & \textbf{Mean Return} & \textbf{Min Scan} \\
+\midrule
+\code{sim} All ($35$ ep.) & Classical Fixed MPPI & $77.14\%$ & $11.43\%$ & $11.43\%$ & $19.362$ & $0.257\text{ m}$ \\
+\code{sim} All ($35$ ep.) & RL-Adaptive MPPI & $77.14\%$ & $\mathbf{8.57\%}$ & $14.29\%$ & $\mathbf{19.540}$ & $\mathbf{0.260\text{ m}}$ \\
+\midrule
+\code{sim} \code{dynamic\_corridor} ($7$ ep.) & Classical Fixed MPPI & $14.29\%$ & $28.57\%$ & $57.14\%$ & $4.987$ & $0.237\text{ m}$ \\
+\code{sim} \code{dynamic\_corridor} ($7$ ep.) & RL-Adaptive MPPI & $14.29\%$ & $\mathbf{14.29\%}$ & $71.43\%$ & $\mathbf{6.286}$ & $\mathbf{0.249\text{ m}}$ \\
+\midrule
+\code{pi5} All ($20$ ep.) & Classical Fixed MPPI & $80.00\%$ & $20.00\%$ & $0.00\%$ & $24.957$ & $0.227\text{ m}$ \\
+\code{pi5} All ($20$ ep.) & RL-Adaptive MPPI & $80.00\%$ & $20.00\%$ & $0.00\%$ & $24.938$ & $0.226\text{ m}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+In \code{sim} validation, RL-Adaptive MPPI reduced collision rates by $25.0\%$ relative ($11.43\% \to 8.57\%$) by halving \code{dynamic\_corridor} collisions ($28.57\% \to 14.29\%$), while both policies scored $100.0\%$ success with $0.0\%$ collisions across \code{tight\_doorway}, \code{narrow\_aisle\_turn}, and \code{real\_map\_route}. Live headless Gazebo Harmonic closed-loop A/B benchmarking over the identical $7$-waypoint patrol (\code{rl\_benchmark\_summary.json}; baseline \code{navigation\_\allowbreak run\_\allowbreak 20261129\_\allowbreak 180541.csv} vs.\ adaptive \code{navigation\_\allowbreak run\_\allowbreak 20261129\_\allowbreak 180732.csv}) is summarized in Table~\ref{tab:rl_live}.
+
+\begin{table}[htbp]
+\centering
+\caption{Live Headless Gazebo Harmonic $7$-Waypoint Patrol A/B Benchmark (\code{logs/rl\_benchmark\_summary.json}).}
+\label{tab:rl_live}
+\footnotesize
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Closed-Loop Telemetry Metric} & \textbf{Classical Fixed MPPI} & \textbf{RL-Adaptive MPPI} & \textbf{Delta / Relative Change} \\
+\midrule
+Waypoints Completed & $7 / 7$ (\code{ARRIVED}) & $7 / 7$ (\code{ARRIVED}) & Parity \\
+Active Navigation Duration & $82.70\text{ s}$ & $83.50\text{ s}$ & $+0.80\text{ s}$ ($+0.97\%$) \\
+Total Path Distance & $23.195\text{ m}$ & $23.280\text{ m}$ & $+0.085\text{ m}$ ($+0.37\%$) \\
+Mean / Peak Linear Speed & $0.2762 / 0.565\text{ m/s}$ & $0.2741 / 0.597\text{ m/s}$ & $-0.76\%$ mean / $\mathbf{+5.66\%}$ peak \\
+Mean Angular Rate ($|\omega|$) & $0.2322\text{ rad/s}$ & $0.2243\text{ rad/s}$ & $\mathbf{-3.40\%}$ \\
+Smoothness ($\Delta v$ / $\Delta\omega$) & $0.05357$ / $0.11977$ & $0.05292$ / $0.11764$ & $\mathbf{-1.21\%}$ / $\mathbf{-1.78\%}$ \\
+Minimum / $P_{05}$ Scan Clearance & $0.201\text{ m}$ / $0.2909\text{ m}$ & $0.202\text{ m}$ / $0.3139\text{ m}$ & $+0.50\%$ / $\mathbf{+7.91\%}$ \\
+Near-Collision / Yield / Recovery Ticks & $0 / 0 / 0$ & $0 / 0 / 0$ & Zero Incidents \\
+Mean / Final Goal Distance & $1.865\text{ m}$ / $0.080\text{ m}$ & $1.766\text{ m}$ / $0.071\text{ m}$ & $\mathbf{-5.31\%}$ / $\mathbf{-11.25\%}$ \\
+Mean Drift Score & $0.5224$ & $0.4830$ & $\mathbf{-7.54\%}$ \\
+Mean ML Pipeline Inference Time & $11.197\text{ ms}$ & $11.563\text{ ms}$ & $+0.366\text{ ms}$ ($+3.27\%$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Across $163$ active tuner ticks ($0.1828\text{ ms}$ mean RL policy latency), the agent differentiated between doorways ($n=46$) and open floors ($n=117$): inside doorways it tightened \code{static\_repulsive\_dist} ($0.2156\text{ m}$ vs.\ $0.2221\text{ m}$) while increasing tracking stiffness (\code{w\_cross\_track} $= 8.5952$ vs.\ $8.4971$) and doorway transit speed ($0.4271\text{ m/s}$ vs.\ $0.3890\text{ m/s}$), whereas on open floors it raised repulsion buffers to expand $P_{05}$ clearance by $+7.91\%$ and achieve $-11.25\%$ tighter terminal convergence.
+
+\subsection{Roadmap to Physical Hardware ML Deployment}
+
+\begin{enumerate}
+    \item \textbf{Feedforward Fine-Tuning on Logged \code{/motor\_telemetry}:} Train \code{CompactFF\_MLP\_24\_12} directly on the $8$ collected Nov~30--Dec~01 real motor CSV datasets (replacing the synthetic bootstrap anchor, note \code{real\_telemetry\_rows\_found: 0} in \code{model\_metadata.json}) before setting \code{use\_ml\_feedforward:=true} in \code{hardware\_bringup.launch.py}.
+    \item \textbf{Physical Floor Validation of \code{CompactAutoencoder\_16\_5}:} Collect labeled tile, carpet, and wet-floor slip sequences on physical runs to calibrate \code{threshold\_warn}/\code{threshold\_fault} before enabling \code{enable\_ml\_drift:=true}.
+    \item \textbf{Hardware Envelope Guarding for \code{enable\_rl\_mppi\_tuner}:} Constrain PPO speed multipliers under the Pi's $0.13\text{ m/s}$ velocity ceiling and profile full offboard/onboard cycle budgets ($<25\text{ ms}$ total) to guarantee $10\text{ Hz}$ determinism alongside classical \code{route\_runner} safety watchdogs.
+\end{enumerate}
+
+\vspace{0.35cm}
+\begin{center}
+\footnotesize \textcolor{darkgray}{\textit{--- End of AMR Unified Technical Report ---}}
+\end{center}
+
+\end{document}
