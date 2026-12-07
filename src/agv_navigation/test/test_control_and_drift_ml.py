@@ -758,13 +758,16 @@ def test_ros2_topic_qos_compatibility():
         hw_node.destroy_node()
 
 
-# ── 5. BTManager Safe Abort on WHEEL_SLIP / MAP_MISMATCH ────────────────────
+# ── 5. BTManager Safe Abort on Safety Faults ────────────────────────────────
 
 
 def test_bt_manager_aborts_safely_without_recovery():
-    """Verify ExecuteMPPINavigation and full Nav_Or_Recovery Selector abort cleanly without BackUp/Spin."""
+    """Verify ExecuteMPPINavigation in a Sequence aborts cleanly without /cmd_vel or BackUp/Spin."""
     import py_trees
     from agv_navigation import bt_manager as bt_mod
+
+    assert not hasattr(bt_mod, "BackUpRecovery")
+    assert not hasattr(bt_mod, "SpinRecovery")
 
     class _FakeClock:
         def now(self):
@@ -779,31 +782,90 @@ def test_bt_manager_aborts_safely_without_recovery():
         def get_clock(self): return _FakeClock()
         def get_logger(self): return _FakeLogger()
 
-    for fault_status in ("WHEEL_SLIP", "MAP_MISMATCH"):
+    for fault_status in ("WHEEL_SLIP", "MAP_MISMATCH", "OBSTACLE_BLOCKED", "MOTOR_STALL"):
         bb = bt_mod.SimpleBlackboard()
         published_twists = []
+        published_goals = []
         bb.set("cmd_pub", SimpleNamespace(publish=lambda msg: published_twists.append(msg)))
+        bb.set("goal_pub", SimpleNamespace(publish=lambda msg: published_goals.append(msg)))
         bb.set("current_goal", (1.5, 2.5))
         bb.set("goal_queue", [(3.0, 4.0)])
         bb.set("mission_status", fault_status)
 
         fake_node = _FakeNode()
-        nav_sel = py_trees.composites.Selector(name="Nav_Or_Recovery", memory=False)
+        nav_seq = py_trees.composites.Sequence(name="AGV_BT_Root", memory=True)
+        plan_path = bt_mod.PlanTopologicalPath("Plan_Topological_Path", fake_node, bb)
         exec_nav = bt_mod.ExecuteMPPINavigation("Execute_MPPI_Nav", fake_node, bb)
-        rec_seq = py_trees.composites.Sequence(name="Recovery_Sequence", memory=True)
-        backup = bt_mod.BackUpRecovery("Backup_Action", fake_node, bb)
-        spin = bt_mod.SpinRecovery("Spin_Action", fake_node, bb)
-        rec_seq.add_children([backup, spin])
-        nav_sel.add_children([exec_nav, rec_seq])
+        nav_seq.add_children([plan_path, exec_nav])
 
-        nav_sel.tick_once()
+        nav_seq.tick_once()
+        assert nav_seq.status == py_trees.common.Status.SUCCESS
         assert exec_nav.status == py_trees.common.Status.SUCCESS
-        assert backup.status == py_trees.common.Status.INVALID
-        assert spin.status == py_trees.common.Status.INVALID
         assert bb.get("current_goal") is None
         assert bb.get("goal_queue") == []
-        assert len(published_twists) == 1
-        assert published_twists[0].linear.x == 0.0 and published_twists[0].angular.z == 0.0
+        assert len(published_twists) == 0
+        assert len(published_goals) == 0
+
+
+def test_route_runner_motor_fault_latch_and_estop_clear():
+    """Verify RouteRunner latches MOTOR_STALL from /motor_fault, refuses goals, and clears on /agv_estop False."""
+    from agv_navigation import route_runner as rr_mod
+    from geometry_msgs.msg import PoseStamped
+    from std_msgs.msg import Bool
+
+    node = rr_mod.RouteRunner()
+    try:
+        states_pub = []
+        mission_pub = []
+        cmd_pub = []
+        node.agv_state_pub = SimpleNamespace(publish=lambda m: states_pub.append(m.data))
+        node.mission_pub = SimpleNamespace(publish=lambda m: mission_pub.append(json.loads(m.data)))
+        node.cmd_pub = SimpleNamespace(publish=lambda m: cmd_pub.append(m))
+        node.publish_active_path = lambda: None
+
+        node.state = "NAVIGATING"
+        node.odom_ready = True
+        node.goal_queue = [(2.0, 2.0)]
+        node.path_plan = [(0.0, 0.0, 0.0), (1.0, 1.0, 0.0)]
+
+        assert node._motor_stall_active is False
+        fault_payload = {
+            "fault": "MOTOR_STALL",
+            "side": "left",
+            "duty_pct": 45.0,
+            "delta_ticks": 0,
+            "stall_sec": 0.85,
+            "timestamp": 1234.5,
+        }
+        node._motor_fault_callback(String(data=json.dumps(fault_payload)))
+
+        assert node._motor_stall_active is True
+        assert node.state == "IDLE"
+        assert node.goal_queue == []
+        assert node.path_plan == []
+        assert states_pub[-1] == "MOTOR_STALL"
+        assert mission_pub[-1]["state"] == "MOTOR_STALL"
+        assert len(cmd_pub) >= 1 and cmd_pub[-1].linear.x == 0.0 and cmd_pub[-1].angular.z == 0.0
+
+        # Subsequent goal & goal_sequence must be refused while MOTOR_STALL is latched
+        goal_msg = PoseStamped()
+        goal_msg.pose.position.x = 1.0
+        goal_msg.pose.position.y = 1.0
+        node.goal_callback(goal_msg)
+        assert node.state == "IDLE"
+        assert states_pub[-1] == "MOTOR_STALL"
+
+        first_node = next(iter(node.map_data.keys()))
+        node.sequence_callback(String(data=json.dumps([first_node])))
+        assert node.state == "IDLE"
+        assert states_pub[-1] == "MOTOR_STALL"
+
+        # /agv_estop False clears the latch and restores IDLE
+        node._estop_callback(Bool(data=False))
+        assert node._motor_stall_active is False
+        assert states_pub[-1] == "IDLE"
+    finally:
+        node.destroy_node()
 
 
 # ── 6. RunLogger 38-Column CSV Compatibility Tests ──────────────────────────

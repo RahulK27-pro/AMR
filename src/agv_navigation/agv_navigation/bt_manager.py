@@ -1,6 +1,6 @@
 import rclpy
 from rclpy.node import Node
-from geometry_msgs.msg import PoseStamped, Twist
+from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import String
 from nav_msgs.msg import Path
 import tf2_ros
@@ -83,22 +83,19 @@ class ExecuteMPPINavigation(py_trees.behaviour.Behaviour):
     def update(self):
         status = self.blackboard.get("mission_status", "IDLE")
 
-        if status in ["NAVIGATING", "YIELDING", "PLANNING", "DETOURING", "RE_ROUTING", "RECOVERY", "ESTOP"]:
+        if status in ["NAVIGATING", "YIELDING", "PLANNING", "DETOURING", "RE_ROUTING", "RECOVERY"]:
             return py_trees.common.Status.RUNNING
-        elif status in ["WHEEL_SLIP", "MAP_MISMATCH", "OBSTACLE_BLOCKED"]:
+        elif status in ["WHEEL_SLIP", "MAP_MISMATCH", "OBSTACLE_BLOCKED", "MOTOR_STALL", "ESTOP"]:
             self.node.get_logger().error(
                 f"BT Orchestrator: Safety fault '{status}' reported — aborting mission and halting safely (skipping blind recovery)."
             )
             self.blackboard.set("current_goal", None)
             self.blackboard.set("goal_queue", [])
             self.blackboard.set("awaiting_start_until", 0.0)
-            cmd_pub = self.blackboard.get("cmd_pub")
-            if cmd_pub is not None:
-                cmd_pub.publish(Twist())
             return py_trees.common.Status.SUCCESS
-        elif status == "CANCELLED":
+        elif status in ["CANCELLED", "PREEMPTED"]:
             if self.blackboard.get("current_goal") is not None or len(self.blackboard.get("goal_queue", [])) > 0:
-                self.node.get_logger().info("BT Orchestrator: Mission cancelled — clearing active goals.")
+                self.node.get_logger().info(f"BT Orchestrator: Mission {status.lower()} — clearing active goals.")
                 self.blackboard.set("current_goal", None)
                 self.blackboard.set("goal_queue", [])
                 self.blackboard.set("awaiting_start_until", 0.0)
@@ -120,62 +117,6 @@ class ExecuteMPPINavigation(py_trees.behaviour.Behaviour):
         else:
             self.node.get_logger().warn(f"BT Orchestrator: Unexpected navigation status '{status}'.")
             return py_trees.common.Status.FAILURE
-
-
-class BackUpRecovery(py_trees.behaviour.Behaviour):
-    """Recovery behavior: reverses 0.3m if trapped in tight dynamic blockage."""
-    def __init__(self, name, node, blackboard):
-        super().__init__(name=name)
-        self.node = node
-        self.blackboard = blackboard
-        self.start_time = None
-
-    def _now_sec(self):
-        return self.node.get_clock().now().nanoseconds / 1e9
-
-    def initialise(self):
-        self.start_time = self._now_sec()
-        self.node.get_logger().warn("BT Recovery: Executing BackUp behavior (0.3m reverse)...")
-
-    def update(self):
-        elapsed = self._now_sec() - self.start_time
-        if elapsed < 1.5:
-            cmd = Twist()
-            cmd.linear.x = -0.08
-            self.blackboard.get("cmd_pub").publish(cmd)
-            return py_trees.common.Status.RUNNING
-        else:
-            self.blackboard.get("cmd_pub").publish(Twist())
-            self.node.get_logger().info("BT Recovery: BackUp complete.")
-            return py_trees.common.Status.SUCCESS
-
-
-class SpinRecovery(py_trees.behaviour.Behaviour):
-    """Recovery behavior: rotates 60 degrees to clear local sensor view."""
-    def __init__(self, name, node, blackboard):
-        super().__init__(name=name)
-        self.node = node
-        self.blackboard = blackboard
-        self.start_time = None
-
-    def _now_sec(self):
-        return self.node.get_clock().now().nanoseconds / 1e9
-
-    def initialise(self):
-        self.start_time = self._now_sec()
-        self.node.get_logger().warn("BT Recovery: Executing Spin behavior (clear sensor view)...")
-
-    def update(self):
-        elapsed = self._now_sec() - self.start_time
-        if elapsed < 2.0:
-            cmd = Twist()
-            cmd.angular.z = 0.35
-            self.blackboard.get("cmd_pub").publish(cmd)
-            return py_trees.common.Status.RUNNING
-        else:
-            self.blackboard.get("cmd_pub").publish(Twist())
-            self.node.get_logger().info("BT Recovery: Spin complete.")
-            return py_trees.common.Status.SUCCESS
 
 
 class SimpleBlackboard:
@@ -214,12 +155,12 @@ class BTManagerNode(Node):
 
         # Publishers & Subscribers
         self.goal_pub = self.create_publisher(PoseStamped, '/goal_pose', 10)
-        self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.blackboard.set("goal_pub", self.goal_pub)
-        self.blackboard.set("cmd_pub", self.cmd_pub)
 
         self.seq_sub = self.create_subscription(String, '/goal_sequence', self.sequence_cb, 10)
         self.progress_sub = self.create_subscription(String, '/mission_progress', self.progress_cb, 10)
+        self.agv_state_sub = self.create_subscription(String, '/agv_state', self.agv_state_cb, 10)
+        self.motor_fault_sub = self.create_subscription(String, '/motor_fault', self.motor_fault_cb, 10)
 
         # TF Listener
         self.tf_buffer = Buffer()
@@ -245,7 +186,6 @@ class BTManagerNode(Node):
                 self.blackboard.set("current_goal", None)
                 self.blackboard.set("awaiting_start_until", 0.0)
                 self.blackboard.set("mission_status", "CANCELLED")
-                self.cmd_pub.publish(Twist())
                 return
 
             coords = []
@@ -277,12 +217,35 @@ class BTManagerNode(Node):
     def progress_cb(self, msg):
         try:
             data = json.loads(msg.data)
-            state = data.get("state", "IDLE")
+            state = str(data.get("state", "IDLE")).strip().upper()
+            if not state:
+                state = "IDLE"
             self.blackboard.set("mission_status", state)
             if state != "IDLE":
                 self.blackboard.set("awaiting_start_until", 0.0)
         except Exception:
             pass
+
+    def agv_state_cb(self, msg):
+        state = msg.data.strip().upper()
+        if not state:
+            return
+        self.blackboard.set("mission_status", state)
+        if state != "IDLE":
+            self.blackboard.set("awaiting_start_until", 0.0)
+
+    def motor_fault_cb(self, msg):
+        try:
+            data = json.loads(msg.data)
+            if isinstance(data, dict) and data.get("fault") == "MOTOR_STALL":
+                self.blackboard.set("mission_status", "MOTOR_STALL")
+                self.blackboard.set("awaiting_start_until", 0.0)
+                self.get_logger().error(
+                    f"BT Manager: MOTOR_STALL fault received (side={data.get('side', 'unknown')}, "
+                    f"duty_pct={data.get('duty_pct', 0.0)}, stall_sec={data.get('stall_sec', 0.0)})."
+                )
+        except Exception as e:
+            self.get_logger().error(f"BT Manager: Failed to parse /motor_fault: {e}")
 
     def create_tree(self):
         root = py_trees.composites.Sequence(name="AGV_BT_Root", memory=True)
@@ -290,18 +253,9 @@ class BTManagerNode(Node):
         check_loc = CheckLocalization("Check_Localization", self, self.tf_buffer)
         check_goal = CheckGoalQueue("Check_Goal_Queue", self, self.blackboard)
         plan_path = PlanTopologicalPath("Plan_Topological_Path", self, self.blackboard)
-
-        nav_selector = py_trees.composites.Selector(name="Nav_Or_Recovery", memory=False)
         exec_nav = ExecuteMPPINavigation("Execute_MPPI_Nav", self, self.blackboard)
 
-        recovery_seq = py_trees.composites.Sequence(name="Recovery_Sequence", memory=True)
-        backup_act = BackUpRecovery("Backup_Action", self, self.blackboard)
-        spin_act = SpinRecovery("Spin_Action", self, self.blackboard)
-
-        recovery_seq.add_children([backup_act, spin_act])
-        nav_selector.add_children([exec_nav, recovery_seq])
-
-        root.add_children([check_loc, check_goal, plan_path, nav_selector])
+        root.add_children([check_loc, check_goal, plan_path, exec_nav])
         return root
 
     def tick_tree(self):
