@@ -1841,9 +1841,9 @@ class SystemLaunchManager:
         auto_start_pi: bool = False,
         stop_pi_on_stop: bool = False,
         use_bt: bool = False,
-        enable_ml_perception: bool = True,
-        enable_ml_drift: bool = True,
-        enable_rl_mppi_tuner: bool = True,
+        enable_ml_perception: bool = False,
+        enable_ml_drift: bool = False,
+        enable_rl_mppi_tuner: bool = False,
         enable_congestion_aware_routing: bool = False,
     ) -> dict:
         with self.lock:
@@ -2026,12 +2026,12 @@ class SystemLaunchManager:
 
             flags = ml_flags or {}
             bt_flag = 'true' if flags.get('use_bt', False) else 'false'
-            ml_perc_flag = 'true' if flags.get('enable_ml_perception', True) else 'false'
-            ml_drift_flag = 'true' if flags.get('enable_ml_drift', True) else 'false'
-            ml_tuner_flag = 'true' if flags.get('enable_rl_mppi_tuner', True) else 'false'
+            ml_perc_flag = 'true' if flags.get('enable_ml_perception', False) else 'false'
+            ml_drift_flag = 'true' if flags.get('enable_ml_drift', False) else 'false'
+            ml_tuner_flag = 'true' if flags.get('enable_rl_mppi_tuner', False) else 'false'
             ml_cong_flag = 'true' if flags.get('enable_congestion_aware_routing', False) else 'false'
 
-            # Enable ML perception, drift, and RL MPPI tuner by default; keep congestion routing false to preserve LoS geometry
+            # Keep exact hardware navigation speeds & conservative non-ML defaults unless overridden
             hw_cmd = (
                 rviz_env_prefix
                 + f"unset ROS_LOCALHOST_ONLY && "
@@ -2174,9 +2174,9 @@ class SystemLaunchManager:
 
             flags = ml_flags or {}
             use_bt = bool(flags.get('use_bt', False))
-            ml_perc_flag = 'true' if flags.get('enable_ml_perception', True) else 'false'
-            ml_drift_flag = 'true' if flags.get('enable_ml_drift', True) else 'false'
-            ml_tuner_flag = 'true' if flags.get('enable_rl_mppi_tuner', True) else 'false'
+            ml_perc_flag = 'true' if flags.get('enable_ml_perception', False) else 'false'
+            ml_drift_flag = 'true' if flags.get('enable_ml_drift', False) else 'false'
+            ml_tuner_flag = 'true' if flags.get('enable_rl_mppi_tuner', False) else 'false'
             ml_cong_flag = 'true' if flags.get('enable_congestion_aware_routing', False) else 'false'
 
             runner_cmd = (
@@ -3535,9 +3535,9 @@ class SystemStartRequest(BaseModel):
     auto_start_pi: bool = False
     stop_pi_on_stop: bool = False
     use_bt: bool = False
-    enable_ml_perception: bool = True
-    enable_ml_drift: bool = True
-    enable_rl_mppi_tuner: bool = True
+    enable_ml_perception: bool = False
+    enable_ml_drift: bool = False
+    enable_rl_mppi_tuner: bool = False
     enable_congestion_aware_routing: bool = False
 
 

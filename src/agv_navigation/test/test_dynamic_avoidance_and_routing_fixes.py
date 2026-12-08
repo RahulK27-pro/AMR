@@ -1,0 +1,948 @@
+"""Regression tests for Dec 8 dynamic obstacle avoidance and routing efficiency fixes.
+
+Covers:
+1. Longitudinal corridor clearance filtering around detected obstacles & local lateral bypass priority.
+2. Soft graduated edge-cost penalties, persistent obstacle memory, 1.0->1.6m start search expansion,
+   and ~1.0s cooldown on replan failure (no 8s multi-edge graph disconnections or 10 Hz failure spam).
+3. Elevated topological replan turn penalty (~0.65/rad) & smooth moving-arc turns up to 60 deg away
+   from the goal (keeping tight 32 deg alignment within 0.40m of the goal).
+4. MPPI execution of slower collision-free lateral evasion rollouts without false YIELDING, and
+   preserving target_node unless the final goal coordinates themselves are obstructed.
+"""
+
+import json
+import math
+import os
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from scipy.spatial import KDTree
+
+PKG_SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+WS_ROOT = os.path.abspath(os.path.join(PKG_SRC, "..", ".."))
+if PKG_SRC not in sys.path:
+    sys.path.insert(0, PKG_SRC)
+
+import rclpy
+from scipy.ndimage import distance_transform_edt
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _ros_context():
+    inited_here = False
+    if not rclpy.ok():
+        rclpy.init()
+        inited_here = True
+    yield
+    if inited_here and rclpy.ok():
+        rclpy.shutdown()
+
+
+def _make_node(monkeypatch, now_holder):
+    from agv_navigation import route_runner as rr_mod
+
+    monkeypatch.setenv("AMR_WS", WS_ROOT)
+    node = rr_mod.RouteRunner()
+    node.cmd_pub = SimpleNamespace(publish=lambda m: None)
+    node.path_pub = SimpleNamespace(publish=lambda m: None)
+    node.agv_state_pub = SimpleNamespace(publish=lambda m: None)
+    node.mission_pub = SimpleNamespace(publish=lambda m: None)
+    node.obs_marker_pub = SimpleNamespace(publish=lambda m: None)
+    node.obs_alert_pub = SimpleNamespace(publish=lambda m: None)
+    node.ml_obs_pub = SimpleNamespace(publish=lambda m: None)
+    node.health_ml_pub = SimpleNamespace(publish=lambda m: None)
+    node.mppi_tuner_pub = SimpleNamespace(publish=lambda m: None)
+
+    monkeypatch.setattr(node, "update_robot_pose", lambda: True)
+    monkeypatch.setattr(node, "_check_wheel_slip", lambda: False)
+    monkeypatch.setattr(node, "_check_runtime_map_consistency", lambda now: False)
+    monkeypatch.setattr(node, "_check_ml_drift_and_slip", lambda now: False)
+    monkeypatch.setattr(node, "_now_sec", lambda: now_holder[0])
+    node.enable_rl_mppi_tuner = False
+    node.enable_congestion_aware_routing = False
+    return node
+
+
+def _install_graph_dict(node, spec):
+    """Install a custom node-edge dictionary onto RouteRunner."""
+    node.map_data = {}
+    for nid, (x, y, neighbors) in spec.items():
+        edges = []
+        for nb, cost in neighbors:
+            edges.append({
+                "to_node": nb,
+                "base_cost": float(cost),
+                "distance_m": float(cost),
+                "congestion_multiplier": 1.0,
+            })
+        node.map_data[nid] = {"x": float(x), "y": float(y), "edges": edges}
+    node.node_ids = list(node.map_data.keys())
+    node.node_coords = np.array([[node.map_data[nid]["x"], node.map_data[nid]["y"]] for nid in node.node_ids])
+    node.node_kdtree = KDTree(node.node_coords)
+    node.static_wall_mask = None
+    node._static_wall_edt = None
+    node.blocked_edges.clear()
+    node.hazard_zones.clear()
+    node._obstacle_memory.clear()
+
+
+def _install_real_room_graph(node):
+    """Load the untouched my_room_map_graph.json into RouteRunner for offline Dec 8 replay checks."""
+    graph_path = os.path.join(WS_ROOT, "maps", "json", "my_room_map_graph.json")
+    assert os.path.exists(graph_path), f"Missing room graph: {graph_path}"
+    with open(graph_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    node.map_data = {
+        n["id"]: {"x": float(n["x"]), "y": float(n["y"]), "edges": []}
+        for n in data["nodes"]
+    }
+    for e in data["edges"]:
+        u, v, c = e["from"], e["to"], float(e["cost"])
+        if u in node.map_data and v in node.map_data:
+            node.map_data[u]["edges"].append({
+                "to_node": v, "base_cost": c, "distance_m": c, "congestion_multiplier": 1.0,
+            })
+            if not any(ed["to_node"] == u for ed in node.map_data[v]["edges"]):
+                node.map_data[v]["edges"].append({
+                    "to_node": u, "base_cost": c, "distance_m": c, "congestion_multiplier": 1.0,
+                })
+    node.node_ids = list(node.map_data.keys())
+    node.node_coords = np.array([[node.map_data[nid]["x"], node.map_data[nid]["y"]] for nid in node.node_ids])
+    node.node_kdtree = KDTree(node.node_coords)
+    node.static_wall_mask = None
+    node._static_wall_edt = None
+    node.blocked_edges.clear()
+    node.hazard_zones.clear()
+    node._obstacle_memory.clear()
+
+
+# ── Req 1: Longitudinal Corridor Clearance & Local Lateral Bypass ────────────
+
+
+def test_corridor_longitudinal_filtering_enables_local_bypass_in_small_room(monkeypatch):
+    """Distant front/rear walls must not collapse open aisle clearance; genuine side walls must."""
+    now_holder = [100.0]
+    node = _make_node(monkeypatch, now_holder)
+    replan_calls = []
+    try:
+        _install_graph_dict(node, {
+            "N1": (0.0, 0.0, [("N2", 2.0)]),
+            "N2": (2.0, 0.0, [("N1", 2.0)]),
+        })
+        node.odom_ready = True
+        node.state = "NAVIGATING"
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.current_target_index = 0
+        node.target_node = "N2"
+        node.final_goal_x = 2.0
+        node.final_goal_y = 0.0
+        node.path_plan = [(0.1 * k, 0.0, 0.0) for k in range(21)]
+        node.dynamic_obstacles = []
+        monkeypatch.setattr(node, "check_proximity_and_clearance", lambda: (0.65, 2.0))
+        monkeypatch.setattr(node, "replan_around_obstacle", lambda ox, oy, r_safe=0.42: replan_calls.append((ox, oy)) or False)
+
+        # Stationary obstacle at x=0.75, y=0.0 + distant front wall at x=1.70 and rear wall at x=-0.25
+        # (both within 2.2m Euclidean of (0.75, 0.0), but outside the local longitudinal bypass band)
+        obs_pts = [
+            [0.73, -0.05], [0.75, 0.0], [0.73, 0.05], [0.77, 0.0],
+        ]
+        # Distant front wall across path ahead (1.0m ahead of obstacle) and rear wall behind
+        for yw in np.linspace(-0.35, 0.35, 11):
+            obs_pts.append([1.75, float(yw)])
+            obs_pts.append([-0.25, float(yw)])
+        # Wide room side walls at y = +-1.15m
+        for xw in np.linspace(-0.2, 1.7, 15):
+            obs_pts.append([float(xw), 1.15])
+            obs_pts.append([float(xw), -1.15])
+        node.obstacles = np.array(obs_pts, dtype=np.float32)
+
+        analysis = node.get_corridor_obstacle_analysis(lookahead_horizon=1.2)
+        assert analysis is not None
+        assert analysis["passable"] is True
+        assert analysis["clearance_left"] > node.robot_radius + 0.05
+        assert analysis["clearance_right"] > node.robot_radius + 0.05
+
+        # control_loop must apply smooth local lateral bypass instead of calling global replan_around_obstacle
+        node.control_loop()
+        assert node.active_detour is not None
+        assert len(replan_calls) == 0
+
+        # Now place genuine side walls right alongside the obstacle (at y=+-0.43m) on the nominal path -> must report impassable!
+        node.active_detour = None
+        node.path_plan = [(0.1 * k, 0.0, 0.0) for k in range(21)]
+        node.current_target_index = 0
+        tight_pts = [
+            [0.73, -0.05], [0.75, 0.0], [0.73, 0.05], [0.77, 0.0],
+            [0.75, 0.43], [0.70, 0.43], [0.80, 0.43],
+            [0.75, -0.43], [0.70, -0.43], [0.80, -0.43],
+        ]
+        node.obstacles = np.array(tight_pts, dtype=np.float32)
+        tight_analysis = node.get_corridor_obstacle_analysis(lookahead_horizon=1.2)
+        assert tight_analysis is not None
+        assert tight_analysis["passable"] is False
+    finally:
+        node.destroy_node()
+
+
+def test_local_detour_scales_offset_and_uses_alt_side_near_wall_edt(monkeypatch):
+    """_try_local_detour must scale lateral offset or use alternate side when primary hits wall EDT."""
+    now_holder = [120.0]
+    node = _make_node(monkeypatch, now_holder)
+    try:
+        # 4m x 2m grid at 0.05m/px: wall along y=+0.50m (left), open down to y=-0.90m (right)
+        res = 0.05
+        w, h = 80, 40
+        ox_m, oy_m = -1.0, -1.0
+        occ = np.zeros((h, w), dtype=bool)
+        occ[30:, :] = True  # y >= +0.50m is wall
+        occ[:2, :] = True   # y <= -0.90m is wall
+        node.static_map_resolution = res
+        node.static_map_origin_x = ox_m
+        node.static_map_origin_y = oy_m
+        node.static_map_width = w
+        node.static_map_height = h
+        node._static_wall_edt = distance_transform_edt(~occ).astype(np.float32) * np.float32(res)
+        node.static_wall_mask = occ
+
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.current_target_index = 0
+        node.path_plan = [(0.1 * k, 0.0, 0.0) for k in range(21)]
+
+        # Obstacle slightly right (+0.02m? no, -0.05m so best_side=LEFT, but left wall is at y=0.50 ->
+        # full +0.48m offset gets <0.16m from wall at y=0.50, while scaled +0.34m OR right side clears!)
+        corridor_obs = {
+            "obstacle_pos": (0.80, -0.05),
+            "obstacle_radius": 0.20,
+            "safe_radius": 0.36,
+            "passable": True,
+            "best_side": "LEFT",
+            "clearance_left": 0.19,
+            "clearance_right": 0.50,
+            "lateral_offset": 0.45,
+            "d_obs_lat": -0.05,
+            "block_idx": 8,
+            "block_start_idx": 3,
+            "block_rejoin_idx": 13,
+        }
+        ok = node._try_local_detour(corridor_obs, now_holder[0])
+        assert ok is True
+        assert node.active_detour is not None
+        assert len(node._obstacle_memory) == 1
+    finally:
+        node.destroy_node()
+
+
+# ── Req 2: Soft Penalties, Persistent Memory, 1.6m Search & Failure Cooldown ─
+
+
+def test_soft_penalties_and_persistent_memory_on_dec8_room_graph(monkeypatch):
+    """Dec 8 room graph replans cleanly with soft penalties, zero 8s multi-edge bans, and >8s memory."""
+    now_holder = [200.0]
+    node = _make_node(monkeypatch, now_holder)
+    try:
+        _install_real_room_graph(node)
+        node.odom_ready = True
+
+        # Dec 8 line 167 scenario: robot=(-0.58,-0.30), obs=(-0.51,-0.72), target=N49, goal=(0.18,-1.30)
+        node.current_x = -0.58
+        node.current_y = -0.30
+        node.current_yaw = -0.30
+        node.target_node = "N49"
+        node.final_goal_x = 0.18
+        node.final_goal_y = -1.30
+        node.state = "NAVIGATING"
+
+        ok1 = node.replan_around_obstacle(-0.51, -0.72, r_safe=0.36)
+        assert ok1 is True
+        # Must NOT populate self.blocked_edges with 80-150 hard-banned edges
+        assert len(node.blocked_edges) == 0
+        assert len(node._obstacle_memory) == 1
+
+        # Dec 8 line 221 scenario (robot close to obstacle at (-0.42, -0.64), d_robot=0.19m < r_safe)
+        now_holder[0] = 205.0
+        node.current_x = -0.40
+        node.current_y = -0.45
+        node.current_yaw = -0.49
+        ok2 = node.replan_around_obstacle(-0.42, -0.64, r_safe=0.36)
+        assert ok2 is True
+        assert len(node.blocked_edges) == 0
+
+        # Persistent memory test (>8s past old hard-ban expiry, within 30s memory TTL):
+        # On a diamond graph, memory must still divert goal_callback around the remembered obstacle at t+12s!
+        _install_graph_dict(node, {
+            "N1": (0.0, 0.0, [("N2", 1.0), ("N5", 1.8)]),
+            "N2": (1.0, 0.0, [("N1", 1.0), ("N3", 1.0)]),
+            "N3": (2.0, 0.0, [("N2", 1.0), ("N4", 1.0)]),
+            "N4": (3.0, 0.0, [("N3", 1.0), ("N5", 1.8)]),
+            "N5": (1.5, 1.5, [("N1", 1.8), ("N4", 1.8)]),
+        })
+        node.current_x = 0.1
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.target_node = "N4"
+        node.final_goal_x = 3.0
+        node.final_goal_y = 0.0
+        assert node.replan_around_obstacle(1.5, 0.0, r_safe=0.36) is True
+        assert "N5" in node.node_path
+
+        # Advance 12s (past old 8s edge ban, within 30s persistent memory) and dispatch new goal
+        now_holder[0] = 217.0
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.obstacles = np.empty((0, 2), dtype=np.float32)
+        goal_msg = SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(x=3.0, y=0.0)))
+        node.goal_callback(goal_msg)
+        assert "N5" in node.node_path
+
+        # Advance past 30s TTL -> memory expires cleanly and nominal direct path returns
+        now_holder[0] = 240.0
+        node.goal_callback(goal_msg)
+        assert "N5" not in node.node_path
+        assert "N2" in node.node_path
+    finally:
+        node.destroy_node()
+
+
+def test_start_search_expands_to_1_6m_and_failure_cooldown_blocks_10hz_spam(monkeypatch):
+    """Expand start search to 1.6m when <=1.0m starts cannot reach target; cool down 1.0s on replan failure."""
+    now_holder = [300.0]
+    node = _make_node(monkeypatch, now_holder)
+    try:
+        # S_close at (0.5, 0.0) is <=1.0m from robot (0,0) but its only bridge to T is in blocked_edges.
+        # S_far at (0.0, 1.35) is in (1.0, 1.6]m and has a clear path to T.
+        _install_graph_dict(node, {
+            "S_close": (0.5, 0.0, [("Dead", 1.0)]),
+            "Dead": (1.5, 0.0, [("S_close", 1.0), ("T", 1.0)]),
+            "S_far": (0.0, 1.35, [("Mid", 1.2)]),
+            "Mid": (2.0, 1.35, [("S_far", 1.2), ("T", 1.4)]),
+            "T": (3.0, 0.0, [("Dead", 1.0), ("Mid", 1.4)]),
+        })
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.target_node = "T"
+        node.final_goal_x = 3.0
+        node.final_goal_y = 0.0
+        node.blocked_edges = {("Dead", "T"): (1.0, 350.0)}
+
+        path, chosen_start = node._plan_best_node_path(
+            "T", blocked_edges=set(node.blocked_edges.keys()), exclude_same_node=True
+        )
+        assert chosen_start == "S_far"
+        assert path == ["S_far", "Mid", "T"]
+
+        # Unbypassable 1-lane dead-end corridor -> replan failure must enforce ~1.0s cooldown
+        _install_graph_dict(node, {
+            "A": (0.0, 0.0, [("B", 1.0)]),
+            "B": (1.0, 0.0, [("A", 1.0), ("C", 1.0)]),
+            "C": (2.0, 0.0, [("B", 1.0)]),
+        })
+        node.odom_ready = True
+        node.state = "NAVIGATING"
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.target_node = "C"
+        node.final_goal_x = 2.0
+        node.final_goal_y = 0.0
+        node.current_target_index = 0
+        node.path_plan = [(0.1 * k, 0.0, 0.0) for k in range(21)]
+        node.dynamic_obstacles = []
+        # Impassable obstacle blocking B (at x=1.0, y=0.0) with side walls at y=+-0.32
+        node.obstacles = np.array([
+            [0.60, -0.04], [0.60, 0.0], [0.60, 0.04], [0.62, 0.0],
+            [0.60, 0.32], [0.62, 0.32], [0.58, 0.32],
+            [0.60, -0.32], [0.62, -0.32], [0.58, -0.32],
+        ], dtype=np.float32)
+        monkeypatch.setattr(node, "check_proximity_and_clearance", lambda: (0.55, 2.0))
+
+        replan_calls = []
+        orig_replan = node.replan_around_obstacle
+
+        def _spy_replan(ox, oy, r_safe=0.42):
+            replan_calls.append(now_holder[0])
+            return orig_replan(ox, oy, r_safe=r_safe)
+
+        monkeypatch.setattr(node, "replan_around_obstacle", _spy_replan)
+        # Keep robot navigating (do not transition to YIELDING) to stress-test 10 Hz corridor scan loop
+        node._reroute_cooldown_time = 0.0
+        for step in range(15):
+            now_holder[0] = 310.0 + 0.1 * step
+            node.state = "NAVIGATING"
+            node.control_loop()
+
+        # Over 1.5s at 10 Hz, replan_around_obstacle must fire only once per ~1.0s cooldown (<= 2 times, not 15)
+        assert len(replan_calls) <= 2
+        assert replan_calls[0] == pytest.approx(310.0)
+        if len(replan_calls) == 2:
+            assert (replan_calls[1] - replan_calls[0]) >= 1.0
+    finally:
+        node.destroy_node()
+
+
+# ── Req 3: Turn Penalty 0.65/rad & 60 deg Away-From-Goal Moving-Arc Turns ───
+
+
+def test_turn_penalty_avoids_reversal_and_moving_arc_allows_60deg_away_from_goal(monkeypatch):
+    """Turn penalty 0.65/rad prefers forward continuation over 180 deg reversal; pivot enters at 60 deg away / 32 deg near goal."""
+    now_holder = [400.0]
+    node = _make_node(monkeypatch, now_holder)
+    cmds = []
+    try:
+        node.cmd_pub = SimpleNamespace(publish=lambda m: cmds.append((float(m.linear.x), float(m.angular.z))))
+        # Robot at (0,0) facing +x (yaw=0).
+        # N_back is 0.35m behind (-0.35, 0) with 2.0m path to T -> old 0.15/rad score=2.82, new 0.65/rad score=4.39
+        # N_fwd  is 0.65m ahead  (+0.65, 0) with 2.5m path to T -> score=3.15
+        _install_graph_dict(node, {
+            "N_back": (-0.35, 0.0, [("T", 2.0)]),
+            "N_fwd": (0.65, 0.0, [("T", 2.5)]),
+            "T": (3.15, 0.0, [("N_fwd", 2.5), ("N_back", 2.0)]),
+        })
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        path, chosen = node._plan_best_node_path("T", exclude_same_node=True)
+        assert chosen == "N_fwd"
+        assert path == ["N_fwd", "T"]
+
+        # Pivot threshold tests in control_loop
+        node.odom_ready = True
+        node.obstacles = np.empty((0, 2), dtype=np.float32)
+        node.dynamic_obstacles = []
+        monkeypatch.setattr(node, "check_proximity_and_clearance", lambda: (2.0, 2.0))
+        monkeypatch.setattr(node, "get_corridor_obstacle_analysis", lambda lookahead_horizon=1.2: None)
+
+        # 1. Away from goal (dist=1.2m >= 0.40m) with 52 deg heading error (< 60 deg) -> smooth moving arc (v > 0, not pivoting)
+        node.state = "NAVIGATING"
+        node._is_pivoting = False
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.current_target_index = 0
+        h52 = math.radians(52.0)
+        node.path_plan = [
+            (0.0, 0.0, h52),
+            (0.40 * math.cos(h52), 0.40 * math.sin(h52), h52),
+            (1.20 * math.cos(h52), 1.20 * math.sin(h52), h52),
+        ]
+        node.last_cmd_v = 0.04
+        node.last_target_v = 0.04
+        for tick in range(4):
+            now_holder[0] = 400.0 + 0.1 * tick
+            node.control_loop()
+            assert node._is_pivoting is False
+            assert cmds[-1][0] >= node.min_linear_speed - 1e-6
+        assert cmds[-1][1] > 0.15
+
+        # 2. Away from goal (dist=1.2m) with 66 deg heading error (>= 60 deg) -> enters stationary pivot (v == 0)
+        node._is_pivoting = False
+        h66 = math.radians(66.0)
+        node.path_plan = [
+            (0.0, 0.0, h66),
+            (0.40 * math.cos(h66), 0.40 * math.sin(h66), h66),
+            (1.20 * math.cos(h66), 1.20 * math.sin(h66), h66),
+        ]
+        node.control_loop()
+        assert node._is_pivoting is True
+        assert cmds[-1][0] == 0.0
+
+        # 3. Within 0.40m of goal (dist=0.32m < 0.40m) with 36 deg heading error (>= 32 deg) -> tight pivot preserved
+        node._is_pivoting = False
+        h36 = math.radians(36.0)
+        node.path_plan = [
+            (0.0, 0.0, h36),
+            (0.32 * math.cos(h36), 0.32 * math.sin(h36), h36),
+        ]
+        node.control_loop()
+        assert node._is_pivoting is True
+        assert cmds[-1][0] == 0.0
+    finally:
+        node.destroy_node()
+
+
+# ── Req 4: Slow Collision-Free MPPI Evasion & Target Node Non-Blocking ─────
+
+
+def test_mppi_executes_slower_collision_free_evasion_without_false_yield(monkeypatch):
+    """Slower collision-free lateral evasion rollouts (< 0.85 * v_mean) must execute instead of forcing YIELDING."""
+    now_holder = [500.0]
+    node = _make_node(monkeypatch, now_holder)
+    cmds = []
+    try:
+        node.cmd_pub = SimpleNamespace(publish=lambda m: cmds.append((float(m.linear.x), float(m.angular.z))))
+        monkeypatch.setattr(node, "check_proximity_and_clearance", lambda: (0.30, 2.0))
+        monkeypatch.setattr(node, "get_corridor_obstacle_analysis", lambda lookahead_horizon=1.2: None)
+
+        node.odom_ready = True
+        node.state = "NAVIGATING"
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.current_target_index = 0
+        node.path_plan = [(0.1 * k, 0.0, 0.0) for k in range(21)]
+        node.dynamic_obstacles = []
+        # Obstacle directly on nominal straight path (rollout 0 collides at x=0.28)
+        node.obstacles = np.array([[0.28, -0.02], [0.28, 0.0], [0.28, 0.02]], dtype=np.float32)
+
+        # Deterministic sampling: sample 0 goes straight at v_mean (collides),
+        # samples 1..4 steer left and slow down to 0.65 * v_mean (collision-free lateral evasion!),
+        # remaining 75 samples steer straight into collision.
+        def _controlled_normal(loc, scale, size):
+            arr = np.full(size, loc, dtype=np.float64)
+            if abs(loc - 0.0) < 1e-6:
+                # w_eps: steer samples 1..4 smoothly left (+0.38 rad/s equivalent after AR filter)
+                arr[1:5, :] = 0.38
+            else:
+                # v_seq: samples 1..4 slow to 0.65 * v_mean (< 0.85 * v_mean)
+                arr[1:5, :] = 0.65 * loc
+            return arr
+
+        monkeypatch.setattr(np.random, "normal", _controlled_normal)
+        node.control_loop()
+        assert node.state == "NAVIGATING"
+        assert cmds[-1][0] > 0.0
+        assert cmds[-1][1] > 0.05
+    finally:
+        node.destroy_node()
+
+
+def test_target_node_not_blocked_unless_final_goal_obstructed(monkeypatch):
+    """Normal obstacle bypass must not block target_node unless the final goal coordinates themselves are obstructed."""
+    now_holder = [600.0]
+    node = _make_node(monkeypatch, now_holder)
+    states_pub = []
+    try:
+        _install_graph_dict(node, {
+            "N1": (0.0, 0.0, [("N2", 1.0), ("N5", 1.8)]),
+            "N2": (1.0, 0.0, [("N1", 1.0), ("N3", 1.0)]),
+            "N3": (2.0, 0.0, [("N2", 1.0), ("N4", 1.0)]),
+            "N4": (3.0, 0.0, [("N3", 1.0), ("N5", 1.8)]),
+            "N5": (1.5, 1.6, [("N1", 1.8), ("N4", 1.8)]),
+        })
+        node.agv_state_pub = SimpleNamespace(publish=lambda m: states_pub.append(m.data))
+        node.odom_ready = True
+        node.state = "NAVIGATING"
+        node.current_x = 0.2
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.target_node = "N4"
+
+        # 1. Obstacle sits 0.20m from N4 (2.80, 0.0) while final_goal is at (3.45, 0.0) -> 0.65m away!
+        #    N4 must NOT be blocked; planner must route around via N5 -> N4.
+        node.final_goal_x = 3.45
+        node.final_goal_y = 0.0
+        ok = node.replan_around_obstacle(2.80, 0.0, r_safe=0.36)
+        assert ok is True
+        assert "N4" in node.node_path
+        assert "N5" in node.node_path
+
+        # 2. Even if final_goal_x/y are None (unset), an obstacle 1.5m away must NOT block target_node N4
+        node.final_goal_x = None
+        node.final_goal_y = None
+        node.blocked_edges.clear()
+        node._obstacle_memory.clear()
+        ok_unset = node.replan_around_obstacle(1.50, 0.0, r_safe=0.36)
+        assert ok_unset is True
+        assert "N4" in node.node_path
+
+        # 3. When final goal coordinates themselves ARE obstructed (<0.28m), trigger_reroute aborts OBSTACLE_BLOCKED
+        node.final_goal_x = 3.0
+        node.final_goal_y = 0.0
+        node.current_x = 2.6
+        node.current_y = 0.0
+        node.node_path = ["N3", "N4"]
+        node._unpruned_node_path = ["N3", "N4"]
+        node.path_plan = [(2.6 + 0.08 * k, 0.0, 0.0) for k in range(6)]
+        node.obstacles = np.array([[2.98, 0.0], [3.00, 0.02], [3.02, -0.02]], dtype=np.float32)
+        node.state = "YIELDING"
+        node._yield_reroute_attempts = 0
+        node.trigger_reroute()
+        assert node.state == "IDLE"
+        assert states_pub[-1] == "OBSTACLE_BLOCKED"
+    finally:
+        node.destroy_node()
+
+
+def test_unmapped_narrow_corridor_wide_barrier_and_close_disc_escape(monkeypatch):
+    """Verify cluster isolation, local_obs detour collision guard, <0.14m escape, and 1.6m core-free expansion."""
+    now_holder = [700.0]
+    node = _make_node(monkeypatch, now_holder)
+    try:
+        # 1. Narrow 0.76m unmapped corridor (side walls at y=+-0.38m, static_wall_mask=None) -> impassable
+        node.static_wall_mask = None
+        node._static_wall_edt = None
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.current_target_index = 0
+        node.dynamic_obstacles = []
+        node.clutter_obstacles = []
+        node.path_plan = [(0.1 * k, 0.0, 0.0) for k in range(21)]
+        pts_narrow = [[0.73, -0.05], [0.75, 0.0], [0.73, 0.05], [0.77, 0.0]]
+        for xw in (0.70, 0.75, 0.80):
+            pts_narrow.append([xw, 0.38])
+            pts_narrow.append([xw, -0.38])
+        node.obstacles = np.array(pts_narrow, dtype=np.float32)
+        res_narrow = node.get_corridor_obstacle_analysis(lookahead_horizon=1.2)
+        assert res_narrow is not None
+        assert res_narrow["passable"] is False
+
+        # 2. Wide 0.76m solid unmapped barrier -> _try_local_detour must reject colliding detour
+        node.active_detour = None
+        node.path_plan = [(0.1 * k, 0.0, 0.0) for k in range(21)]
+        node.obstacles = np.array([[0.75, float(y)] for y in np.linspace(-0.38, 0.38, 15)], dtype=np.float32)
+        res_barrier = node.get_corridor_obstacle_analysis(lookahead_horizon=1.2)
+        assert res_barrier is not None
+        assert node._try_local_detour(res_barrier, now_holder[0]) is False
+
+        # 3. _segment_clears_disc must allow outward escape even when d_robot < 0.14m
+        assert node._segment_clears_disc(0.12, 0.0, 0.36, 0.0, 0.0, -0.5, 0.0) is True
+        assert node._segment_clears_disc(0.12, 0.0, 0.36, 0.0, 0.0, 0.5, 0.0) is False
+
+        # 4. replan_around_obstacle must expand past core-hitting 1.0m candidate to clear 1.6m candidate
+        _install_graph_dict(node, {
+            "S_close": (0.2, 0.0, [("Mid", 1.3)]),
+            "Mid": (1.5, 0.0, [("S_close", 1.3), ("T", 1.5)]),
+            "S_far": (0.0, 1.3, [("Top", 1.5)]),
+            "Top": (1.5, 1.3, [("S_far", 1.5), ("T", 2.0)]),
+            "T": (3.0, 0.0, [("Mid", 1.5), ("Top", 2.0)]),
+        })
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.target_node = "T"
+        node.final_goal_x = 3.0
+        node.final_goal_y = 0.0
+        assert node.replan_around_obstacle(0.85, 0.0, r_safe=0.36) is True
+        assert node.node_path == ["S_far", "Top", "T"]
+
+        # 5. Close start node followed by 180-deg U-turn must be penalized vs forward start
+        _install_graph_dict(node, {
+            "S_uturn": (0.15, 0.0, [("Back", 0.55)]),
+            "Back": (-0.40, 0.0, [("S_uturn", 0.55), ("T", 2.0)]),
+            "S_fwd": (0.65, 0.0, [("T", 2.5)]),
+            "T": (3.15, 0.0, [("Back", 2.0), ("S_fwd", 2.5)]),
+        })
+        path_u, start_u = node._plan_best_node_path("T", exclude_same_node=True)
+        assert start_u == "S_fwd"
+        assert path_u == ["S_fwd", "T"]
+    finally:
+        node.destroy_node()
+
+
+def test_dec8_real_room_pgm_local_bypass_and_goal_cooldown_reset(monkeypatch):
+    """Replay Dec 8 coordinates with real my_room_map.pgm EDT + graph, and verify goal_callback resets cooldown."""
+    import yaml
+    from PIL import Image
+
+    now_holder = [800.0]
+    node = _make_node(monkeypatch, now_holder)
+    try:
+        _install_real_room_graph(node)
+        yaml_path = os.path.join(WS_ROOT, "maps", "yaml", "my_room_map.yaml")
+        pgm_path = os.path.join(WS_ROOT, "maps", "pgm", "my_room_map.pgm")
+        with open(yaml_path, "r", encoding="utf-8") as f:
+            meta = yaml.safe_load(f)
+        img = np.array(Image.open(pgm_path))
+        occ = np.flipud(img) < int((1.0 - float(meta.get("occupied_thresh", 0.65))) * 255)
+        res = float(meta["resolution"])
+        node.static_map_resolution = res
+        node.static_map_origin_x = float(meta["origin"][0])
+        node.static_map_origin_y = float(meta["origin"][1])
+        node.static_map_height, node.static_map_width = occ.shape
+        node.static_wall_mask = occ
+        node._static_wall_edt = distance_transform_edt(~occ).astype(np.float32) * np.float32(res)
+        node.odom_ready = True
+
+        ys_w, xs_w = np.where(occ)
+        wall_pts = np.column_stack([
+            node.static_map_origin_x + (xs_w + 0.5) * res,
+            node.static_map_origin_y + (ys_w + 0.5) * res,
+        ])
+
+        # Dec 8 log line 167 scenario: (-0.58, -0.30) -> (0.18, -1.30) with obstacle at (-0.51, -0.72)
+        node.current_x = -0.58
+        node.current_y = -0.30
+        node.current_yaw = -0.30
+        node.target_node = "N49"
+        node.final_goal_x = 0.18
+        node.final_goal_y = -1.30
+        node.state = "NAVIGATING"
+        obs_cluster = np.array([[-0.51 + dx, -0.72 + dy] for dx, dy in [(-0.04, 0), (0, 0), (0.04, 0), (0, 0.04), (0, -0.04)]])
+        node.obstacles = np.vstack([wall_pts, obs_cluster]).astype(np.float32)
+        node.node_path = [node.find_closest_node(node.current_x, node.current_y), "N49"]
+        node._set_node_path_plan(node.node_path, node.node_path[0], 0.18, -1.30)
+
+        analysis = node.get_corridor_obstacle_analysis(lookahead_horizon=1.2)
+        assert analysis is not None
+        assert analysis["passable"] is True
+        assert node._try_local_detour(analysis, now_holder[0]) is True
+        assert node.active_detour is not None
+
+        # goal_callback must reset _reroute_cooldown_time for a newly dispatched goal
+        node._reroute_cooldown_time = now_holder[0] + 3.5
+        node.obstacles = np.empty((0, 2), dtype=np.float32)
+        node.goal_callback(SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(x=0.18, y=-1.30))))
+        assert node._reroute_cooldown_time == 0.0
+    finally:
+        node.destroy_node()
+
+
+def test_route_runner_init_preserves_static_wall_edt_without_map_topic(monkeypatch):
+    """Initializing RouteRunner with a valid static map must preserve _static_wall_edt without waiting for /map."""
+    from nav_msgs.msg import OccupancyGrid
+    from rclpy.parameter import Parameter
+    from agv_navigation import route_runner as rr_mod
+
+    monkeypatch.setenv("AMR_WS", WS_ROOT)
+    orig_get_param = rr_mod.RouteRunner.get_parameter
+
+    def _patched_get_param(self, name):
+        if name == "map_name":
+            return Parameter("map_name", Parameter.Type.STRING, "my_room_map")
+        return orig_get_param(self, name)
+
+    monkeypatch.setattr(rr_mod.RouteRunner, "get_parameter", _patched_get_param)
+    node = rr_mod.RouteRunner()
+    try:
+        assert node._static_occ_grid is not None
+        assert node.static_wall_mask is not None
+        assert node._static_wall_edt is not None
+        assert node._static_wall_edt.shape == node._static_occ_grid.shape
+        assert node._static_wall_edt.dtype == np.float32
+
+        # Verify _static_wall_edt actively serves wall queries before /map arrives
+        ys_w, xs_w = np.where(node._static_occ_grid)
+        assert len(xs_w) > 0
+        wall_x = node.static_map_origin_x + (float(xs_w[0]) + 0.5) * node.static_map_resolution
+        wall_y = node.static_map_origin_y + (float(ys_w[0]) + 0.5) * node.static_map_resolution
+        assert node.is_near_static_wall(wall_x, wall_y, margin_m=0.05) is True
+
+        # Cells inside the 0.28m-dilated static_wall_mask but > 0.18m away prove EDT (not mask) is active
+        band_ys, band_xs = np.where(
+            node.static_wall_mask & (node._static_wall_edt > 0.18) & (node._static_wall_edt <= 0.26)
+        )
+        assert len(band_xs) > 0
+        band_x = node.static_map_origin_x + (float(band_xs[0]) + 0.5) * node.static_map_resolution
+        band_y = node.static_map_origin_y + (float(band_ys[0]) + 0.5) * node.static_map_resolution
+        assert node.is_near_static_wall(band_x, band_y, margin_m=0.18) is False
+
+        clear_idx = np.unravel_index(int(np.argmax(node._static_wall_edt)), node._static_wall_edt.shape)
+        assert float(node._static_wall_edt[clear_idx]) > 0.25
+        clear_x = node.static_map_origin_x + (float(clear_idx[1]) + 0.5) * node.static_map_resolution
+        clear_y = node.static_map_origin_y + (float(clear_idx[0]) + 0.5) * node.static_map_resolution
+        assert node.is_near_static_wall(clear_x, clear_y, margin_m=0.18) is False
+    finally:
+        node.destroy_node()
+
+    # Also verify missing static map YAML leaves _static_wall_edt as None cleanly until /map arrives
+    monkeypatch.setattr(rr_mod, "resolve_map_yaml", lambda *args, **kwargs: None)
+    node_missing = rr_mod.RouteRunner()
+    try:
+        assert node_missing._static_wall_edt is None
+        assert node_missing.static_wall_mask is None
+        assert node_missing.is_near_static_wall(0.0, 0.0, margin_m=0.18) is False
+
+        grid_msg = OccupancyGrid()
+        grid_msg.info.width = 20
+        grid_msg.info.height = 20
+        grid_msg.info.resolution = 0.05
+        grid_msg.info.origin.position.x = -0.5
+        grid_msg.info.origin.position.y = -0.5
+        data = [0] * (20 * 20)
+        data[0] = 100
+        grid_msg.data = data
+        node_missing.map_callback(grid_msg)
+
+        assert node_missing._static_wall_edt is not None
+        assert node_missing._static_wall_edt.shape == (20, 20)
+        assert node_missing._static_wall_edt.dtype == np.float32
+        assert node_missing.is_near_static_wall(-0.475, -0.475, margin_m=0.05) is True
+    finally:
+        node_missing.destroy_node()
+
+
+def test_corner_clearance_no_micro_bounce_and_close_corner_pivot(monkeypatch):
+    """Verify 07:03-07:07 corner fixes: wide corner clearance, >=0.50s backup dwell, close-corner pivot, 0.14m scan, and streak abort."""
+    import yaml
+    from PIL import Image
+
+    now_holder = [900.0]
+    node = _make_node(monkeypatch, now_holder)
+    cmds = []
+    states_pub = []
+    try:
+        node.cmd_pub = SimpleNamespace(publish=lambda m: cmds.append((float(m.linear.x), float(m.angular.z))))
+        node.agv_state_pub = SimpleNamespace(publish=lambda m: states_pub.append(m.data))
+        _install_real_room_graph(node)
+        yaml_path = os.path.join(WS_ROOT, "maps", "yaml", "my_room_map.yaml")
+        pgm_path = os.path.join(WS_ROOT, "maps", "pgm", "my_room_map.pgm")
+        with open(yaml_path, "r", encoding="utf-8") as f:
+            meta = yaml.safe_load(f)
+        img = np.array(Image.open(pgm_path))
+        occ = np.flipud(img) < int((1.0 - float(meta.get("occupied_thresh", 0.65))) * 255)
+        res = float(meta["resolution"])
+        node.static_map_resolution = res
+        node.static_map_origin_x = float(meta["origin"][0])
+        node.static_map_origin_y = float(meta["origin"][1])
+        node.static_map_height, node.static_map_width = occ.shape
+        node.static_wall_mask = occ
+        node._static_wall_edt = distance_transform_edt(~occ).astype(np.float32) * np.float32(res)
+        node.odom_ready = True
+
+        ys_w, xs_w = np.where(occ)
+        wall_pts = np.column_stack([
+            node.static_map_origin_x + (xs_w + 0.5) * res,
+            node.static_map_origin_y + (ys_w + 0.5) * res,
+        ]).astype(np.float32)
+
+        # 1. Corner string-pulling guard: Goal (0.06, 0.12) from (0.08, -1.25) skirts 0.20m wall corner at y=-0.34..-0.44,
+        #    so direct_clear (min_clearance_m=0.27) must NOT cut straight through; if forced into recovery near corner wall,
+        #    _execute_recovery must NOT exit in 0.1s and must record obstacle memory to swing wide away from ['N15']!
+        node.current_x = 0.08
+        node.current_y = -1.25
+        node.current_yaw = math.radians(90.0)
+        node.obstacles = wall_pts
+        node.dynamic_obstacles = []
+        node.goal_callback(SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(x=0.06, y=0.12))))
+        assert node.state == "NAVIGATING"
+
+        # Simulate tight corner trigger at (0.09, -0.63) with front wall/corner points (static-wall proximal)
+        node.current_x = 0.09
+        node.current_y = -0.63
+        node.current_yaw = math.radians(92.0)
+        node.obstacles = np.vstack([wall_pts, np.array([[0.09, -0.46], [0.11, -0.46]], dtype=np.float32)])
+
+        front_seq = [(0.17, 0.80), (1.05, 0.80), (1.05, 0.80), (1.05, 0.80)]
+        monkeypatch.setattr(node, "check_proximity_and_clearance", lambda: front_seq[min(len(front_seq) - 1, int(round((now_holder[0] - 900.0) / 0.2)))])
+        node._execute_recovery()
+        assert node._recovery_phase == "BACKUP"
+        assert len(node._obstacle_memory) >= 1
+        assert node._last_recovery_hazard is not None
+
+        # At +0.2s even if d_front jumps to 1.05m, min 0.50s backup dwell prevents 0.1s micro-bounce exit
+        now_holder[0] = 900.2
+        node._execute_recovery()
+        assert node._recovery_phase == "BACKUP"
+
+        # At +0.6s with d_front=1.05m >= 0.36m, exits BACKUP cleanly and detours away from ['N15'] straight line
+        now_holder[0] = 900.6
+        node._execute_recovery()
+        assert node._recovery_phase is None
+        assert node.state == "NAVIGATING"
+        # Plan must avoid cutting back through the recorded corner hazard
+        assert any(pt[0] < -0.05 for pt in node.path_plan)
+
+        # 2. Close-corner pivot gating: when d_front < 0.26m and HeadingErr=40 deg (>= 28 deg), pivot in place (v==0)
+        node.obstacles = np.empty((0, 2), dtype=np.float32)
+        node.static_wall_mask = None
+        node._static_wall_edt = None
+        node.active_detour = None
+        node._is_pivoting = False
+        node.state = "NAVIGATING"
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.current_target_index = 0
+        h40 = math.radians(40.0)
+        node.path_plan = [(0.0, 0.0, h40), (0.6 * math.cos(h40), 0.6 * math.sin(h40), h40), (1.4 * math.cos(h40), 1.4 * math.sin(h40), h40)]
+        monkeypatch.setattr(node, "check_proximity_and_clearance", lambda: (0.20, 1.5))
+        orig_corridor_scan = node.get_corridor_obstacle_analysis
+        monkeypatch.setattr(node, "get_corridor_obstacle_analysis", lambda lookahead_horizon=1.2: None)
+        node.control_loop()
+        assert node._is_pivoting is True
+        assert cmds[-1][0] == 0.0
+
+        # 3. Post-backup short corridor blind-zone fix (arc_dist=0.18m catches obstacle before 0.25m & on 0.48m path)
+        monkeypatch.setattr(node, "get_corridor_obstacle_analysis", orig_corridor_scan)
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.current_target_index = 0
+        node.path_plan = [(0.08 * k, 0.0, 0.0) for k in range(10)]
+        node.obstacles = np.array([[0.18, -0.02], [0.18, 0.0], [0.18, 0.02], [0.20, 0.0]], dtype=np.float32)
+        obs_close = node.get_corridor_obstacle_analysis(lookahead_horizon=1.2)
+        assert obs_close is not None
+
+        # 4. Anti-ping-pong proximity escape streak aborts cleanly at 6 repeated triggers within 0.35m / 15s
+        node._proximity_escape_times = []
+        node._proximity_escape_anchor = None
+        for k in range(6):
+            now_holder[0] = 920.0 + k * 0.5
+            node._recovery_phase = None
+            node.state = "NAVIGATING"
+            monkeypatch.setattr(node, "check_proximity_and_clearance", lambda: (0.15, 1.0))
+            node._execute_recovery()
+        assert node.state == "IDLE"
+        assert states_pub[-1] == "OBSTACLE_BLOCKED"
+    finally:
+        node.destroy_node()
+
+
+def test_static_wall_pinch_does_not_abort_goal_and_skips_tight_target_node(monkeypatch):
+    """Replay 07:50 Goal 2 (-0.00, -1.30): skip wall-hugging N48 and never abort OBSTACLE_BLOCKED on static wall pinch (-0.10, -1.49)."""
+    import yaml
+    from PIL import Image
+
+    now_holder = [1000.0]
+    node = _make_node(monkeypatch, now_holder)
+    states_pub = []
+    try:
+        node.agv_state_pub = SimpleNamespace(publish=lambda m: states_pub.append(m.data))
+        _install_real_room_graph(node)
+        yaml_path = os.path.join(WS_ROOT, "maps", "yaml", "my_room_map.yaml")
+        pgm_path = os.path.join(WS_ROOT, "maps", "pgm", "my_room_map.pgm")
+        with open(yaml_path, "r", encoding="utf-8") as f:
+            meta = yaml.safe_load(f)
+        img = np.array(Image.open(pgm_path))
+        occ = np.flipud(img) < int((1.0 - float(meta.get("occupied_thresh", 0.65))) * 255)
+        res = float(meta["resolution"])
+        node.static_map_resolution = res
+        node.static_map_origin_x = float(meta["origin"][0])
+        node.static_map_origin_y = float(meta["origin"][1])
+        node.static_map_height, node.static_map_width = occ.shape
+        node.static_wall_mask = occ
+        node._static_wall_edt = distance_transform_edt(~occ).astype(np.float32) * np.float32(res)
+        node.odom_ready = True
+
+        ys_w, xs_w = np.where(occ)
+        wall_pts = np.column_stack([
+            node.static_map_origin_x + (xs_w + 0.5) * res,
+            node.static_map_origin_y + (ys_w + 0.5) * res,
+        ]).astype(np.float32)
+
+        # 1. Final-goal string-pulling skips N48 (wall_edt=0.18m < 0.22m, y=-1.368) so physical path_plan stays >= -1.31m
+        node.current_x = -0.18
+        node.current_y = -0.91
+        node.current_yaw = math.radians(-142.0)
+        node.target_node = "N48"
+        node.final_goal_x = 0.0
+        node.final_goal_y = -1.30
+        node.obstacles = wall_pts
+        node._set_node_path_plan(["N42", "N48"], "N42", 0.0, -1.30)
+        assert all(pt[1] >= -1.31 for pt in node.path_plan)
+
+        # 2. Static wall pinch at (-0.10, -1.49) after backing up to (-0.22, -1.27) must NOT trigger OBSTACLE_BLOCKED
+        node.current_x = -0.22
+        node.current_y = -1.27
+        node.current_yaw = math.radians(-21.1)
+        node.node_path = ["N42", "N48"]
+        node._unpruned_node_path = ["N42", "N48"]
+        node.path_plan = [(-0.22, -1.27, -0.35), (0.0, -1.30, -0.35)]
+        node.hazard_zones = []
+        node._yield_reroute_attempts = 0
+        node._last_recovery_hazard = {"pos": (-0.10, -1.49), "time": now_holder[0]}
+        node.trigger_reroute()
+        assert node.state == "NAVIGATING"
+        assert "OBSTACLE_BLOCKED" not in states_pub
+    finally:
+        node.destroy_node()
+
+

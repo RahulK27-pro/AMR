@@ -68,7 +68,7 @@ def generate_launch_description():
         description='Whether to launch SLAM Toolbox onboard the robot'
     )
     declare_use_ml_ff = DeclareLaunchArgument(
-        'use_ml_feedforward', default_value='true',
+        'use_ml_feedforward', default_value='false',
         description='Whether to enable pure-Python ML residual feedforward in motor drive node'
     )
     declare_ff_model = DeclareLaunchArgument(

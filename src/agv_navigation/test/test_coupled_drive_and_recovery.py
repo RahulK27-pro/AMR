@@ -42,12 +42,12 @@ def _load_hw_drive_module():
     return hdn
 
 
-def test_hardware_launch_enables_real_hardware_ml_ff_and_coupled_drive():
-    """Verify real-hardware ML feedforward and coupled drive flags are enabled in launch."""
+def test_hardware_launch_keeps_ml_ff_disabled_and_enables_coupled_drive():
+    """Verify ML feedforward stays disabled in launch while non-ML coupled drive flags are enabled."""
     with open(HW_LAUNCH_PATH, "r") as f:
         src = f.read()
 
-    assert re.search(r"'use_ml_feedforward'\s*,\s*default_value='true'", src)
+    assert re.search(r"'use_ml_feedforward'\s*,\s*default_value='false'", src)
     assert re.search(r"'enable_imu_wz_trim'\s*,\s*default_value='true'", src)
     assert re.search(r"'enable_cross_wheel_coupling'\s*,\s*default_value='true'", src)
     assert re.search(r"'enable_saturation_coupling'\s*,\s*default_value='true'", src)

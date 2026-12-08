@@ -264,10 +264,10 @@ echo "=================================================================="
 echo ""
 
 # 6. Launch Hardware Navigation Stack and tee all output to log file
-# Enable ML perception, drift detection, and RL MPPI tuner by default; keep congestion routing false to preserve LoS string-pulling
-ENABLE_ML_PERCEPTION="${ENABLE_ML_PERCEPTION:-true}"
-ENABLE_ML_DRIFT="${ENABLE_ML_DRIFT:-true}"
-ENABLE_RL_MPPI_TUNER="${ENABLE_RL_MPPI_TUNER:-true}"
+# Keep all ML/RL modules disabled by default unless explicitly overridden via env vars
+ENABLE_ML_PERCEPTION="${ENABLE_ML_PERCEPTION:-false}"
+ENABLE_ML_DRIFT="${ENABLE_ML_DRIFT:-false}"
+ENABLE_RL_MPPI_TUNER="${ENABLE_RL_MPPI_TUNER:-false}"
 ENABLE_CONGESTION_AWARE_ROUTING="${ENABLE_CONGESTION_AWARE_ROUTING:-false}"
 
 ros2 launch agv_description hardware_navigation.launch.py \

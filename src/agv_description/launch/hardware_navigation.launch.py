@@ -371,23 +371,23 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'enable_ml_perception',
-            default_value='true',
+            default_value='false',
             description='Enable ML dynamic obstacle classifier and predictor'
         ),
         DeclareLaunchArgument(
             'enable_ml_drift',
-            default_value='true',
+            default_value='false',
             description='Enable runtime ML drift/slip speed derating'
         ),
         DeclareLaunchArgument(
             'enable_rl_mppi_tuner',
-            default_value='true',
+            default_value='false',
             description='Enable RL MPPI adaptive weight tuner'
         ),
         DeclareLaunchArgument(
             'enable_congestion_aware_routing',
             default_value='false',
-            description='Enable ML/historical congestion edge cost multipliers (kept false to preserve LoS string-pulling)'
+            description='Enable ML/historical congestion edge cost multipliers'
         ),
         DeclareLaunchArgument(
             'initial_pose_x',

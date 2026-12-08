@@ -116,7 +116,7 @@ def test_ticks_per_rev_calibration_and_odometry_displacement():
     with open(HW_BRINGUP_LAUNCH, "r") as f:
         bringup_src = f.read()
 
-    assert re.search(r"'use_ml_feedforward'\s*,\s*default_value='true'", bringup_src)
+    assert re.search(r"'use_ml_feedforward'\s*,\s*default_value='false'", bringup_src)
     assert re.search(r"'wheel_radius'\s*:\s*0\.035", bringup_src)
     assert re.search(r"'ticks_per_rev'\s*:\s*4246\b", bringup_src)
     assert re.search(r"'ff_offset'\s*:\s*0\.0\b", bringup_src)
@@ -145,18 +145,22 @@ def test_ticks_per_rev_calibration_and_odometry_displacement():
 
 
 def test_launch_and_bridge_ml_flags_and_start_script():
-    """Verify ML perception, drift, and RL MPPI tuner default true while congestion routing stays false."""
+    """Verify all ML flags default false across launch, script, and bridge while flags remain wireable."""
     with open(HW_NAV_LAUNCH, "r") as f:
         nav_src = f.read()
 
-    assert re.search(r"'enable_ml_perception'\s*,\s*default_value='true'", nav_src)
-    assert re.search(r"'enable_ml_drift'\s*,\s*default_value='true'", nav_src)
-    assert re.search(r"'enable_rl_mppi_tuner'\s*,\s*default_value='true'", nav_src)
+    assert re.search(r"'enable_ml_perception'\s*,\s*default_value='false'", nav_src)
+    assert re.search(r"'enable_ml_drift'\s*,\s*default_value='false'", nav_src)
+    assert re.search(r"'enable_rl_mppi_tuner'\s*,\s*default_value='false'", nav_src)
     assert re.search(r"'enable_congestion_aware_routing'\s*,\s*default_value='false'", nav_src)
 
     with open(START_NAV_SH, "r") as f:
         sh_src = f.read()
 
+    assert 'ENABLE_ML_PERCEPTION="${ENABLE_ML_PERCEPTION:-false}"' in sh_src
+    assert 'ENABLE_ML_DRIFT="${ENABLE_ML_DRIFT:-false}"' in sh_src
+    assert 'ENABLE_RL_MPPI_TUNER="${ENABLE_RL_MPPI_TUNER:-false}"' in sh_src
+    assert 'ENABLE_CONGESTION_AWARE_ROUTING="${ENABLE_CONGESTION_AWARE_ROUTING:-false}"' in sh_src
     assert "enable_ml_perception:=" in sh_src
     assert "enable_ml_drift:=" in sh_src
     assert "enable_rl_mppi_tuner:=" in sh_src
@@ -168,15 +172,15 @@ def test_launch_and_bridge_ml_flags_and_start_script():
 
     import bridge_server as bs
     req = bs.SystemStartRequest()
-    assert req.enable_ml_perception is True
-    assert req.enable_ml_drift is True
-    assert req.enable_rl_mppi_tuner is True
+    assert req.enable_ml_perception is False
+    assert req.enable_ml_drift is False
+    assert req.enable_rl_mppi_tuner is False
     assert req.enable_congestion_aware_routing is False
 
     sig = inspect.signature(bs.SystemLaunchManager.start)
-    assert sig.parameters["enable_ml_perception"].default is True
-    assert sig.parameters["enable_ml_drift"].default is True
-    assert sig.parameters["enable_rl_mppi_tuner"].default is True
+    assert sig.parameters["enable_ml_perception"].default is False
+    assert sig.parameters["enable_ml_drift"].default is False
+    assert sig.parameters["enable_rl_mppi_tuner"].default is False
     assert sig.parameters["enable_congestion_aware_routing"].default is False
 
 
