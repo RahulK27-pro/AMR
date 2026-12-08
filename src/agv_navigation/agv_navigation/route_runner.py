@@ -7,6 +7,7 @@ from ament_index_python.packages import get_package_share_directory
 from nav_msgs.msg import Odometry, Path, OccupancyGrid
 from geometry_msgs.msg import Twist, PoseStamped, Point, PoseWithCovarianceStamped
 from std_msgs.msg import String, Bool
+from std_srvs.srv import Trigger
 from sensor_msgs.msg import LaserScan
 from visualization_msgs.msg import Marker, MarkerArray
 import tf2_ros
@@ -81,6 +82,8 @@ class RouteRunner(Node):
         # Live ML model hot-reload hook (triggered after dataset_trainer_agent exports better weights)
         self.reload_ml_sub = self.create_subscription(
             String, '/ml_pipeline/reload_models', self._reload_ml_models_cb, 10)
+        # Deterministic AMCL covariance guard auto-relocalization client
+        self._relocalize_client = self.create_client(Trigger, '/trigger_auto_relocalization')
 
         # TF Buffer and Listener for AMCL / SLAM localization (map -> base_link)
         self.tf_buffer = Buffer()
@@ -337,6 +340,11 @@ class RouteRunner(Node):
         self.declare_parameter('drift_model_path', '')
         self.declare_parameter('mppi_tuner_model_path', '')
         self.declare_parameter('person_social_margin', 0.16 if self.use_sim_time else 0.12)
+        self.declare_parameter('amcl_cov_warn_pos_std', 0.22)
+        self.declare_parameter('amcl_cov_warn_yaw_var', 0.12)
+        self.declare_parameter('amcl_cov_crit_pos_std', 0.35)
+        self.declare_parameter('amcl_cov_crit_yaw_var', 0.30)
+        self.declare_parameter('amcl_cov_relocalize_cooldown', 15.0)
 
         self.enable_ml_perception = bool(self.get_parameter('enable_ml_perception').value)
         self.enable_ml_drift = bool(self.get_parameter('enable_ml_drift').value)
@@ -347,6 +355,11 @@ class RouteRunner(Node):
         self.online_penalty_tau_sec = float(self.get_parameter('online_penalty_tau_sec').value)
         self.horizon = max(10, int(self.get_parameter('prediction_horizon_steps').value))
         self.person_social_margin = float(self.get_parameter('person_social_margin').value)
+        self.amcl_cov_warn_pos_std = float(self.get_parameter('amcl_cov_warn_pos_std').value)
+        self.amcl_cov_warn_yaw_var = float(self.get_parameter('amcl_cov_warn_yaw_var').value)
+        self.amcl_cov_crit_pos_std = float(self.get_parameter('amcl_cov_crit_pos_std').value)
+        self.amcl_cov_crit_yaw_var = float(self.get_parameter('amcl_cov_crit_yaw_var').value)
+        self.amcl_cov_relocalize_cooldown = float(self.get_parameter('amcl_cov_relocalize_cooldown').value)
         self.num_samples = 80
 
         clf_path = self._resolve_ml_model_path('classifier_model_path', 'obstacle_classifier.npz')
@@ -493,6 +506,18 @@ class RouteRunner(Node):
         self._active_drift_alert_msg = ""
         self._health_reset_published = True
 
+        # Deterministic AMCL Covariance Guard runtime state
+        self._amcl_cov_warn_ticks = 0
+        self._amcl_cov_crit_ticks = 0
+        self._amcl_cov_ok_since = None
+        self._amcl_cov_derated = False
+        self._amcl_cov_reloc_pending = False
+        self._amcl_cov_reloc_future = None
+        self._amcl_cov_reloc_start_time = 0.0
+        self._last_amcl_reloc_time = -1e9
+        self._amcl_reloc_attempts_goal = 0
+        self._last_amcl_cov_warn_log_time = 0.0
+
         # Control timer
         self.control_timer = self.create_timer(self.dt, self.control_loop)
         self.get_logger().info(f"Route Runner Active with KD-Tree ({len(self.node_ids)} nodes), Proactive Detour & Active Reverse Escape.")
@@ -519,14 +544,9 @@ class RouteRunner(Node):
                 return c
         return None
 
-    def _restore_nominal_mppi_params(self, restore_cross_track: bool = True):
-        """Restore nominal MPPI parameters, preserving drift-derated speed/lookahead caps if active."""
-        self.w_heading = self._base_w_heading
-        if restore_cross_track:
-            self.w_cross_track = self._base_w_cross_track
-        self.static_repulsive_dist = self._base_static_repulsive_dist
-        self.static_w_repulsive = self._base_static_w_repulsive
-        if self._drift_derated:
+    def _sync_speed_derate(self):
+        """Synchronize speed and lookahead limits across ML drift and AMCL covariance derate flags."""
+        if self._drift_derated or self._amcl_cov_derated:
             self.v_max = self._base_v_max * 0.65
             self.cruise_linear_speed = self._base_cruise_v * 0.65
             self.lookahead_dist = min(self._base_lookahead_dist, max(0.18, self._base_lookahead_dist * 0.80))
@@ -534,6 +554,28 @@ class RouteRunner(Node):
             self.v_max = self._base_v_max
             self.cruise_linear_speed = self._base_cruise_v
             self.lookahead_dist = self._base_lookahead_dist
+
+    def _reset_amcl_cov_guard_state(self, restore_limits: bool = True, reset_attempts: bool = False):
+        """Reset AMCL covariance guard ticks/pending state and optionally clear derate & retry count."""
+        self._amcl_cov_warn_ticks = 0
+        self._amcl_cov_crit_ticks = 0
+        self._amcl_cov_ok_since = None
+        self._amcl_cov_reloc_pending = False
+        self._amcl_cov_reloc_future = None
+        if restore_limits and self._amcl_cov_derated:
+            self._amcl_cov_derated = False
+            self._sync_speed_derate()
+        if reset_attempts:
+            self._amcl_reloc_attempts_goal = 0
+
+    def _restore_nominal_mppi_params(self, restore_cross_track: bool = True):
+        """Restore nominal MPPI parameters, preserving drift/covariance-derated speed/lookahead caps if active."""
+        self.w_heading = self._base_w_heading
+        if restore_cross_track:
+            self.w_cross_track = self._base_w_cross_track
+        self.static_repulsive_dist = self._base_static_repulsive_dist
+        self.static_w_repulsive = self._base_static_w_repulsive
+        self._sync_speed_derate()
 
     def _score_edge_multipliers(self, only_missing: bool = True):
         """Score graph edges via EdgeCostRuntime (using static EDT if available, else node clearances)."""
@@ -829,6 +871,7 @@ class RouteRunner(Node):
         self._slip_anchor_scan = None
         self._slip_strikes = 0
         self._reset_ml_drift_state(restore_limits=True, clear_alert=False)
+        self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=False)
         self._restore_nominal_mppi_params()
         self.mppi_tuner.reset()
         self.state = "IDLE"
@@ -862,6 +905,7 @@ class RouteRunner(Node):
         self._prev_heading_err = None
         self._next_plan_node_idx = 0
         self._reset_ml_drift_state(restore_limits=True, clear_alert=False)
+        self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=False)
         self._restore_nominal_mppi_params()
         self.mppi_tuner.reset()
         self.state = "IDLE"
@@ -883,6 +927,7 @@ class RouteRunner(Node):
             self.path_plan = []
             self.goal_queue = []
             self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
+            self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=True)
             self._restore_nominal_mppi_params()
             self.mppi_tuner.reset()
             self._stop_robot()
@@ -893,6 +938,8 @@ class RouteRunner(Node):
             self._motor_stall_active = False
             self._motor_stall_reason = ""
             self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
+            self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=True)
+            self._sync_speed_derate()
             self._restore_nominal_mppi_params()
             self.mppi_tuner.reset()
             self._publish_agv_state("IDLE")
@@ -1477,6 +1524,8 @@ class RouteRunner(Node):
                     self._online_edge_penalties.clear()
                 self.state = "IDLE"
                 self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
+                self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=True)
+                self._sync_speed_derate()
                 self._restore_nominal_mppi_params()
                 self.mppi_tuner.reset()
                 self._stop_robot()
@@ -1500,6 +1549,8 @@ class RouteRunner(Node):
                 return
 
             # Build queue from node world positions
+            self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=True)
+            self._sync_speed_derate()
             self.goal_queue = [
                 (self.map_data[n]["x"], self.map_data[n]["y"]) for n in node_ids
             ]
@@ -1881,6 +1932,8 @@ class RouteRunner(Node):
         self._slip_strikes = 0
         self._map_mismatch_strikes = 0
         self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
+        self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=True)
+        self._sync_speed_derate()
         self._restore_nominal_mppi_params()
         self.mppi_tuner.reset()
         self.restore_unblocked_edges()
@@ -3206,10 +3259,8 @@ class RouteRunner(Node):
         self._drift_fault_ticks = 0
         self._drift_ok_since = None
         if restore_limits and self._drift_derated:
-            self.v_max = self._base_v_max
-            self.cruise_linear_speed = self._base_cruise_v
-            self.lookahead_dist = self._base_lookahead_dist
             self._drift_derated = False
+            self._sync_speed_derate()
         if clear_alert:
             self._active_drift_alert_msg = ""
         if not self._health_reset_published:
@@ -3262,10 +3313,8 @@ class RouteRunner(Node):
                 if self._drift_ok_since is None:
                     self._drift_ok_since = now
                 elif (now - self._drift_ok_since) >= 1.5:
-                    self.v_max = self._base_v_max
-                    self.cruise_linear_speed = self._base_cruise_v
-                    self.lookahead_dist = self._base_lookahead_dist
                     self._drift_derated = False
+                    self._sync_speed_derate()
                     self._active_drift_alert_msg = ""
                     self._drift_ok_since = None
                     self.get_logger().info(
@@ -3278,10 +3327,8 @@ class RouteRunner(Node):
             self._drift_fault_ticks = 0
 
         if self._drift_warn_ticks >= 5:
-            self.v_max = self._base_v_max * 0.65
-            self.cruise_linear_speed = self._base_cruise_v * 0.65
-            self.lookahead_dist = min(self._base_lookahead_dist, max(0.18, self._base_lookahead_dist * 0.80))
             self._drift_derated = True
+            self._sync_speed_derate()
             self._active_drift_alert_msg = f"DRIFT_{level}: {cause} (score={score:.2f})"
             if (now - self._last_drift_warn_log_time) >= 1.5:
                 self._last_drift_warn_log_time = now
@@ -3315,6 +3362,110 @@ class RouteRunner(Node):
 
         return False
 
+    def _check_amcl_covariance_guard(self, now: float) -> bool:
+        """Deterministic two-tier AMCL covariance guard with speed derating and auto-relocalization."""
+        if self.state != "NAVIGATING" or self._recovery_phase is not None or not self._has_amcl_pose:
+            restore_derate = self.state not in ("NAVIGATING", "YIELDING", "RECOVERY")
+            self._reset_amcl_cov_guard_state(restore_limits=restore_derate, reset_attempts=False)
+            return False
+
+        if self._amcl_cov_reloc_pending:
+            self._stop_robot()
+            fut = self._amcl_cov_reloc_future
+            if fut is not None and fut.done():
+                self._amcl_cov_reloc_pending = False
+                self._amcl_cov_reloc_future = None
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    self._halt_with_fault(
+                        'MAP_MISMATCH',
+                        f"AMCL auto-relocalization failed with exception: {exc}",
+                    )
+                    return True
+                if res is None or not getattr(res, 'success', False):
+                    msg = getattr(res, 'message', '') if res is not None else 'empty response'
+                    self._halt_with_fault(
+                        'MAP_MISMATCH',
+                        f"AMCL auto-relocalization failed ({msg}).",
+                    )
+                    return True
+                self._amcl_cov_crit_ticks = 0
+                self.get_logger().info(
+                    f"[SAFETY: AMCL_COV_RELOC_OK] Auto-relocalization succeeded ({getattr(res, 'message', '')}); resuming."
+                )
+                return False
+            if (now - self._amcl_cov_reloc_start_time) > 3.0:
+                self._amcl_cov_reloc_pending = False
+                self._amcl_cov_reloc_future = None
+                self._halt_with_fault(
+                    'MAP_MISMATCH',
+                    "AMCL auto-relocalization timed out (>3.0s).",
+                )
+                return True
+            return True
+
+        pos_std = math.sqrt(max(0.0, self._amcl_cov_xx) + max(0.0, self._amcl_cov_yy))
+        yaw_var = max(0.0, self._amcl_cov_yaw)
+
+        if pos_std > self.amcl_cov_warn_pos_std or yaw_var > self.amcl_cov_warn_yaw_var:
+            self._amcl_cov_warn_ticks += 1
+            self._amcl_cov_ok_since = None
+            if self._amcl_cov_warn_ticks >= 5:
+                self._amcl_cov_derated = True
+                self._sync_speed_derate()
+                if (now - self._last_amcl_cov_warn_log_time) >= 1.5:
+                    self._last_amcl_cov_warn_log_time = now
+                    self.get_logger().warn(
+                        f"[SAFETY: AMCL_COV_WARN] pos_std={pos_std:.3f}m (thr={self.amcl_cov_warn_pos_std:.2f}), "
+                        f"yaw_var={yaw_var:.3f} (thr={self.amcl_cov_warn_yaw_var:.2f}) — derating speed to 65% "
+                        f"(v_max={self.v_max:.2f}m/s, lookahead={self.lookahead_dist:.2f}m)"
+                    )
+        elif pos_std <= (0.73 * self.amcl_cov_warn_pos_std) and yaw_var <= (0.5 * self.amcl_cov_warn_yaw_var):
+            self._amcl_cov_warn_ticks = 0
+            if self._amcl_cov_derated:
+                if self._amcl_cov_ok_since is None:
+                    self._amcl_cov_ok_since = now
+                elif (now - self._amcl_cov_ok_since) >= 1.5:
+                    self._amcl_cov_derated = False
+                    self._amcl_cov_ok_since = None
+                    self._sync_speed_derate()
+                    self.get_logger().info(
+                        "[SAFETY: AMCL_COV_OK] AMCL covariance cleared for 1.5s — restored speed & lookahead limits."
+                    )
+        else:
+            self._amcl_cov_ok_since = None
+
+        if pos_std > self.amcl_cov_crit_pos_std or yaw_var > self.amcl_cov_crit_yaw_var:
+            self._amcl_cov_crit_ticks += 1
+            if self._amcl_cov_crit_ticks >= 10:
+                self._stop_robot()
+                if (
+                    self._relocalize_client.service_is_ready()
+                    and (now - self._last_amcl_reloc_time) >= self.amcl_cov_relocalize_cooldown
+                    and self._amcl_reloc_attempts_goal < 1
+                ):
+                    self._amcl_cov_reloc_future = self._relocalize_client.call_async(Trigger.Request())
+                    self._amcl_cov_reloc_pending = True
+                    self._amcl_reloc_attempts_goal += 1
+                    self._last_amcl_reloc_time = now
+                    self._amcl_cov_reloc_start_time = now
+                    self.get_logger().warn(
+                        f"[SAFETY: AMCL_COV_CRITICAL] pos_std={pos_std:.3f}m, yaw_var={yaw_var:.3f} "
+                        f"for {self._amcl_cov_crit_ticks} ticks — triggering /trigger_auto_relocalization"
+                    )
+                    return True
+                self._halt_with_fault(
+                    'MAP_MISMATCH',
+                    f"AMCL covariance critical (pos_std={pos_std:.3f}m, yaw_var={yaw_var:.3f}) "
+                    f"and auto-relocalization unavailable/exhausted.",
+                )
+                return True
+        else:
+            self._amcl_cov_crit_ticks = 0
+
+        return False
+
     def control_loop(self):
         if self._estop_active or self._motor_stall_active:
             self._stop_robot()
@@ -3325,6 +3476,7 @@ class RouteRunner(Node):
             self._slip_anchor_scan = None
             self._slip_strikes = 0
             self._reset_ml_drift_state(restore_limits=True, clear_alert=False)
+            self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=False)
             self._restore_nominal_mppi_params()
             self.mppi_tuner.reset()
             return
@@ -3333,6 +3485,7 @@ class RouteRunner(Node):
         if (
             self._check_wheel_slip()
             or self._check_runtime_map_consistency(now)
+            or self._check_amcl_covariance_guard(now)
             or self._check_ml_drift_and_slip(now)
         ):
             return
@@ -3381,6 +3534,7 @@ class RouteRunner(Node):
             self._yield_recovery_cycles = 0
             self._obstacle_blocking_path = False
             self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
+            self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=True)
             self._restore_nominal_mppi_params()
             self.mppi_tuner.reset()
             self._publish_agv_state("ARRIVED")
@@ -3598,7 +3752,7 @@ class RouteRunner(Node):
                 base_w_heading=self._base_w_heading,
                 base_static_rep_dist=self._base_static_repulsive_dist,
                 base_static_w_rep=self._base_static_w_repulsive,
-                drift_derated=self._drift_derated,
+                drift_derated=(self._drift_derated or self._amcl_cov_derated),
             )
             self.cruise_linear_speed = tuned['cruise_linear_speed']
             self.lookahead_dist = tuned['lookahead_dist']
@@ -3616,7 +3770,7 @@ class RouteRunner(Node):
                 tuner_msg.data = json.dumps({
                     "active": bool(tuned.get("active", True)),
                     "model_type": self.mppi_tuner.model_type,
-                    "drift_derated": bool(self._drift_derated),
+                    "drift_derated": bool(self._drift_derated or self._amcl_cov_derated),
                     "is_evading": bool(is_evading),
                     "cruise_linear_speed": round(float(self.cruise_linear_speed), 4),
                     "lookahead_dist": round(float(self.lookahead_dist), 4),

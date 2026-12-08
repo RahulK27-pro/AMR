@@ -1,0 +1,8 @@
+# AMR Workspace Architecture & Safety Invariants
+
+- **Exclusive `/cmd_vel` Ownership in Autonomous Nav**: `route_runner.py` exclusively owns `/cmd_vel` during autonomous navigation and LiDAR-guarded recovery (`_execute_recovery()`). Never add `/cmd_vel` publishers or open-loop `Twist` recovery behaviors (`BackUpRecovery`, `SpinRecovery`) to `bt_manager.py`.
+- **`/agv_state` Watchdog & `/motor_fault` Contract**: `amr_hardware_drive_node.py` tightens `/cmd_vel` watchdog to `0.45 s` during active nav states (`PLANNING`, `NAVIGATING`, `YIELDING`, `DETOURING`, `RE_ROUTING`, `RECOVERY`) and keeps `1.5 s` for manual teleop; 50 Hz per-wheel `MOTOR_STALL` latches publish to `/motor_fault` and clear only on `/agv_estop` `Bool(data=False)`.
+- **`run_logger.py` 38-Column CSV Contract**: Preserve the exact 38-column CSV header and row schema in `run_logger.py`; `test_control_and_drift_ml.py` and `train_motor_ff.py` depend on it.
+- **Chassis LiDAR Self-Mask Radius**: Physical `base_link` radius in `warehouse_agv.urdf` is `0.11 m`; keep close-range self-masking at `0.115 m` (not `0.160 m`) across `lidar_clustering.py`, `route_runner.py`, and `run_logger.py`.
+- **Mandatory Post-Edit Verification**: Before reporting completion on `agv_navigation` or `agv_description` edits, run `python3 -m pytest /home/rahul/AMR/AMR-main/src/agv_navigation/test/ -v` and `colcon build --packages-select agv_navigation agv_description`.
+- **Pi 5 Sync Reminder**: Nodes and configs under `src/agv_description/` run on the Raspberry Pi 5; remind the user to run `./scripts/hardware/sync_to_pi.sh` and rebuild on the Pi after modifying Pi-side files.

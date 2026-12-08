@@ -19,6 +19,7 @@ import rclpy
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSHistoryPolicy, QoSReliabilityPolicy
+from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 
 
@@ -35,6 +36,10 @@ class AMRLidarNode(Node):
         self.declare_parameter('inverted', True)
         self.declare_parameter('angle_offset', 180.0)
         self.declare_parameter('allow_mock', False)
+        self.declare_parameter('odom_topic', '/odometry/filtered')
+        self.declare_parameter('enable_motion_deskew', True)
+        self.declare_parameter('deskew_odom_timeout', 0.5)
+        self.declare_parameter('max_deskew_wz', 2.5)
 
         self.port = self.get_parameter('port').value
         self.baudrate = self.get_parameter('baudrate').value
@@ -45,6 +50,10 @@ class AMRLidarNode(Node):
         self.inverted = self.get_parameter('inverted').value
         self.angle_offset = float(self.get_parameter('angle_offset').value)
         self.allow_mock = bool(self.get_parameter('allow_mock').value)
+        self.odom_topic = str(self.get_parameter('odom_topic').value)
+        self.enable_motion_deskew = bool(self.get_parameter('enable_motion_deskew').value)
+        self.deskew_odom_timeout = float(self.get_parameter('deskew_odom_timeout').value)
+        self.max_deskew_wz = float(self.get_parameter('max_deskew_wz').value)
 
         scan_qos = QoSProfile(
             history=QoSHistoryPolicy.KEEP_LAST,
@@ -60,6 +69,11 @@ class AMRLidarNode(Node):
 
         # 360-degree range bin accumulator (default to inf)
         self.current_ranges = [float('inf')] * self.num_bins
+        self._scan_samples = []
+        self._scan_start_mono = None
+        self._ekf_lock = threading.Lock()
+        self._ekf_wz = 0.0
+        self._last_ekf_mono = None
         self.last_start_angle = 0.0
         self._seen_ct_marker = False
         self._scan_pkt_count = 0
@@ -68,6 +82,13 @@ class AMRLidarNode(Node):
         self._cs_verified_count = 0
         self._cs_fail_streak = 0
         self._cs_disabled = False
+
+        self.odom_sub = self.create_subscription(
+            Odometry,
+            self.odom_topic,
+            self._odom_callback,
+            10,
+        )
 
         self.thread = threading.Thread(target=self._lidar_worker_thread, daemon=True)
         self.thread.start()
@@ -102,6 +123,48 @@ class AMRLidarNode(Node):
             self._mock_loop()
         else:
             self._serial_parse_loop()
+
+    def _odom_callback(self, msg: Odometry):
+        """Record latest EKF angular velocity for per-ray scan motion de-skewing."""
+        wz = float(msg.twist.twist.angular.z)
+        if not math.isfinite(wz):
+            return
+        max_wz = max(0.0, float(self.max_deskew_wz))
+        wz = max(-max_wz, min(max_wz, wz))
+        with self._ekf_lock:
+            self._ekf_wz = wz
+            self._last_ekf_mono = time.monotonic()
+
+    def _bin_deskewed_samples(
+        self,
+        samples,
+        t_start_mono: float,
+        t_end_mono: float,
+        now_mono: float,
+    ):
+        """Project each buffered ray onto the scan midpoint using latest EKF wz and bin ranges."""
+        t_mid = 0.5 * (t_start_mono + t_end_mono)
+        with self._ekf_lock:
+            ekf_wz = self._ekf_wz
+            last_ekf_mono = self._last_ekf_mono
+
+        if (
+            self.enable_motion_deskew
+            and last_ekf_mono is not None
+            and (now_mono - last_ekf_mono) <= self.deskew_odom_timeout
+        ):
+            wz = ekf_wz
+        else:
+            wz = 0.0
+
+        ranges = [float('inf')] * self.num_bins
+        for cur_ang_deg, dist_m, t_pkt in samples:
+            dt_ray = t_pkt - t_mid
+            deskewed_ang = (cur_ang_deg + math.degrees(wz * dt_ray)) % 360.0
+            bin_idx = int((deskewed_ang / 360.0) * self.num_bins) % self.num_bins
+            if dist_m < ranges[bin_idx]:
+                ranges[bin_idx] = dist_m
+        return ranges
 
     def _mock_loop(self):
         rate = 10.0
@@ -167,6 +230,8 @@ class AMRLidarNode(Node):
                 )
                 self.ser.reset_input_buffer()
                 self.current_ranges = [float('inf')] * self.num_bins
+                self._scan_samples = []
+                self._scan_start_mono = None
                 self._scan_pkt_count = 0
                 self.get_logger().info(f"Reconnected to LiDAR serial port: {self.port}")
                 return True
@@ -229,9 +294,19 @@ class AMRLidarNode(Node):
                     dt_scan = now_mono - self._last_scan_pub_time
                     if 0.04 <= dt_scan <= 0.30:
                         self._last_scan_duration = dt_scan
-                    scan_msg = self._create_scan_msg(self.current_ranges, self._last_scan_duration)
+                    t_start = (
+                        self._scan_start_mono
+                        if self._scan_start_mono is not None
+                        else self._last_scan_pub_time
+                    )
+                    ranges = self._bin_deskewed_samples(
+                        self._scan_samples, t_start, now_mono, now_mono
+                    )
+                    scan_msg = self._create_scan_msg(ranges, self._last_scan_duration)
                     self.scan_pub.publish(scan_msg)
                     self.current_ranges = [float('inf')] * self.num_bins
+                    self._scan_samples = []
+                    self._scan_start_mono = now_mono
                     self._scan_pkt_count = 0
                     self._last_scan_pub_time = now_mono
 
@@ -256,6 +331,10 @@ class AMRLidarNode(Node):
                             cur_ang = (360.0 - raw_ang + self.angle_offset) % 360.0
                         else:
                             cur_ang = (raw_ang + self.angle_offset) % 360.0
+
+                        if self._scan_start_mono is None:
+                            self._scan_start_mono = now_mono
+                        self._scan_samples.append((cur_ang, dist_meters, now_mono))
 
                         bin_idx = int((cur_ang / 360.0) * self.num_bins) % self.num_bins
                         if dist_meters < self.current_ranges[bin_idx]:

@@ -123,6 +123,9 @@ class AMRHardwareDriveNode(Node):
         self.declare_parameter('imu_wz_kp', 0.35)
         self.declare_parameter('imu_wz_ki', 0.80)
         self.declare_parameter('imu_wz_max_trim', 0.18)
+        self.declare_parameter('odom_vyaw_cov_base', 0.06)
+        self.declare_parameter('odom_vyaw_cov_turn_gain', 1.5)
+        self.declare_parameter('odom_vyaw_cov_max', 2.0)
 
         # Read Parameters
         self.r = self.get_parameter('wheel_radius').value
@@ -163,6 +166,9 @@ class AMRHardwareDriveNode(Node):
         self.imu_wz_kp = max(0.0, float(self.get_parameter('imu_wz_kp').value))
         self.imu_wz_ki = max(0.0, float(self.get_parameter('imu_wz_ki').value))
         self.imu_wz_max_trim = max(0.0, float(self.get_parameter('imu_wz_max_trim').value))
+        self.odom_vyaw_cov_base = float(self.get_parameter('odom_vyaw_cov_base').value)
+        self.odom_vyaw_cov_turn_gain = float(self.get_parameter('odom_vyaw_cov_turn_gain').value)
+        self.odom_vyaw_cov_max = float(self.get_parameter('odom_vyaw_cov_max').value)
 
         self.meters_per_tick = (2.0 * math.pi * self.r) / self.ticks_per_rev
 
@@ -982,13 +988,20 @@ class AMRHardwareDriveNode(Node):
         odom.twist.twist.angular.y = 0.0
         odom.twist.twist.angular.z = wz
 
+        wz_cov = min(
+            self.odom_vyaw_cov_max,
+            max(
+                self.odom_vyaw_cov_base,
+                self.odom_vyaw_cov_base + self.odom_vyaw_cov_turn_gain * (wz * wz),
+            ),
+        )
         odom.twist.covariance = [
             0.001, 0.0,   0.0, 0.0, 0.0, 0.0,
             0.0,   0.001, 0.0, 0.0, 0.0, 0.0,
             0.0,   0.0,   1e6, 0.0, 0.0, 0.0,
             0.0,   0.0,   0.0, 1e6, 0.0, 0.0,
             0.0,   0.0,   0.0, 0.0, 1e6, 0.0,
-            0.0,   0.0,   0.0, 0.0, 0.0, 0.06
+            0.0,   0.0,   0.0, 0.0, 0.0, float(wz_cov)
         ]
 
         self.odom_pub.publish(odom)

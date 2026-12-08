@@ -17,6 +17,7 @@ import time
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Imu
+from nav_msgs.msg import Odometry
 from geometry_msgs.msg import Quaternion, PoseStamped, AccelStamped
 
 # MPU-6500 Register Map
@@ -61,6 +62,13 @@ class AMRIMUNode(Node):
         self.declare_parameter('calibrate_gyro', True)
         self.declare_parameter('invert_gyro_z', True)
         self.declare_parameter('gyro_deadband', 0.005)
+        self.declare_parameter('odom_topic', '/odom')
+        self.declare_parameter('enable_online_bias_tracking', True)
+        self.declare_parameter('stationary_vel_thresh', 0.005)
+        self.declare_parameter('stationary_dwell_sec', 1.5)
+        self.declare_parameter('bias_ema_alpha', 0.005)
+        self.declare_parameter('max_bias_update_delta', 0.03)
+        self.declare_parameter('odom_stale_sec', 0.5)
 
         self.bus_num = self.get_parameter('i2c_bus').value
         self.addr = self.get_parameter('i2c_address').value
@@ -69,6 +77,21 @@ class AMRIMUNode(Node):
         self.do_calib = self.get_parameter('calibrate_gyro').value
         self.invert_gyro_z = self.get_parameter('invert_gyro_z').value
         self.gyro_deadband = float(self.get_parameter('gyro_deadband').value)
+        self.odom_topic = str(self.get_parameter('odom_topic').value)
+        self.enable_online_bias_tracking = bool(
+            self.get_parameter('enable_online_bias_tracking').value
+        )
+        self.stationary_vel_thresh = float(
+            self.get_parameter('stationary_vel_thresh').value
+        )
+        self.stationary_dwell_sec = float(
+            self.get_parameter('stationary_dwell_sec').value
+        )
+        self.bias_ema_alpha = float(self.get_parameter('bias_ema_alpha').value)
+        self.max_bias_update_delta = float(
+            self.get_parameter('max_bias_update_delta').value
+        )
+        self.odom_stale_sec = float(self.get_parameter('odom_stale_sec').value)
 
         self.bus = None
         self.mock_mode = False
@@ -77,6 +100,12 @@ class AMRIMUNode(Node):
         self.bias_gx = 0.0
         self.bias_gy = 0.0
         self.bias_gz = 0.0
+
+        # Online stationary gyro bias tracking state
+        self._odom_vx = 0.0
+        self._odom_wz = 0.0
+        self._last_odom_time = None
+        self._stationary_since = None
 
         # Orientation state (yaw integration)
         self.yaw = 0.0
@@ -88,6 +117,9 @@ class AMRIMUNode(Node):
         self.imu_pub = self.create_publisher(Imu, '/imu/data', 10)
         self.pose_pub = self.create_publisher(PoseStamped, '/imu/pose', 10)
         self.accel_pub = self.create_publisher(AccelStamped, '/imu/accel', 10)
+        self.odom_sub = self.create_subscription(
+            Odometry, self.odom_topic, self.odom_callback, 10
+        )
         timer_period = 1.0 / self.rate
         self.timer = self.create_timer(timer_period, self.read_and_publish)
 
@@ -154,6 +186,62 @@ class AMRIMUNode(Node):
             f"Gyroscope calibration complete ({valid_samples}/{samples} samples): bias_z = {self.bias_gz:.4f} rad/s"
         )
 
+    def _now_sec(self) -> float:
+        return self.get_clock().now().nanoseconds / 1e9
+
+    def odom_callback(self, msg: Odometry):
+        vx = float(msg.twist.twist.linear.x)
+        wz = float(msg.twist.twist.angular.z)
+        if not (math.isfinite(vx) and math.isfinite(wz)):
+            return
+        self._odom_vx = vx
+        self._odom_wz = wz
+        self._last_odom_time = self._now_sec()
+
+    def _update_online_gyro_bias(
+        self, gx_raw: float, gy_raw: float, gz_raw: float, now_sec: float
+    ) -> bool:
+        if not self.enable_online_bias_tracking:
+            self._stationary_since = None
+            return False
+        if self._last_odom_time is None or (now_sec - self._last_odom_time) > self.odom_stale_sec:
+            self._stationary_since = None
+            return False
+        if not (math.isfinite(gx_raw) and math.isfinite(gy_raw) and math.isfinite(gz_raw)):
+            return False
+
+        is_stationary = (
+            abs(self._odom_vx) < self.stationary_vel_thresh
+            and abs(self._odom_wz) < self.stationary_vel_thresh
+        )
+        if not is_stationary:
+            self._stationary_since = None
+            return False
+
+        if self._stationary_since is None:
+            self._stationary_since = now_sec
+            return False
+
+        if (now_sec - self._stationary_since) < self.stationary_dwell_sec:
+            return False
+
+        if (
+            max(
+                abs(gx_raw - self.bias_gx),
+                abs(gy_raw - self.bias_gy),
+                abs(gz_raw - self.bias_gz),
+            )
+            >= self.max_bias_update_delta
+        ):
+            self._stationary_since = now_sec
+            return False
+
+        a = self.bias_ema_alpha
+        self.bias_gx = (1.0 - a) * self.bias_gx + a * gx_raw
+        self.bias_gy = (1.0 - a) * self.bias_gy + a * gy_raw
+        self.bias_gz = (1.0 - a) * self.bias_gz + a * gz_raw
+        return True
+
     def _read_raw_16(self, reg, count=3):
         data = self.bus.read_i2c_block_data(self.addr, reg, count * 2)
         vals = []
@@ -194,6 +282,9 @@ class AMRIMUNode(Node):
 
                 # Read Gyro (XYZ)
                 gx_raw, gy_raw, gz_raw = self._read_raw_gyro()
+                self._update_online_gyro_bias(
+                    gx_raw, gy_raw, gz_raw, current_time.nanoseconds / 1e9
+                )
                 gx = gx_raw - self.bias_gx
                 gy = gy_raw - self.bias_gy
                 gz = gz_raw - self.bias_gz
