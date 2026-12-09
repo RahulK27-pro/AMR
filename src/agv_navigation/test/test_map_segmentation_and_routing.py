@@ -242,7 +242,8 @@ def test_graph_extractor_ml_segmentation_and_place_reachability(tmp_path):
         assert all("base_cost" in e and "cost" in e for e in edges)
 
         assert res["metrics"]["density_multiplier"] >= 2.0
-        assert res["metrics"]["max_neighbors"] == 12
+        assert res["metrics"]["max_neighbors"] == 0
+        assert res["metrics"]["min_clearance"] >= 0.24 - 1e-6
 
         if map_label == "hospital_map":
             with open(places_path, "r", encoding="utf-8") as f:
@@ -269,6 +270,29 @@ def test_graph_extractor_ml_segmentation_and_place_reachability(tmp_path):
     assert coarse_res["metrics"]["density_multiplier"] >= 2.0
     assert coarse_res["total_nodes"] >= 2 * coarse_res["metrics"]["baseline_nodes"]
     assert coarse_res["metrics"]["connected_components"] == 1
+
+
+def test_graph_extractor_sector_shortcuts_and_wall_clearance(tmp_path):
+    """Verify >=0.24m wall clearance and preservation of long-range angular-sector shortcuts under max_neighbors=12."""
+    import graph_extractor
+
+    room_yaml = os.path.join(WS_ROOT, "maps", "yaml", "my_room_map.yaml")
+    assert os.path.exists(room_yaml)
+
+    capped = graph_extractor.extract_graph(
+        room_yaml,
+        max_neighbors=12,
+        output_json=str(tmp_path / "room_capped12.json"),
+        output_vis=str(tmp_path / "room_capped12.png"),
+        sync_default=False,
+    )
+    assert capped["ok"] is True
+    assert capped["metrics"]["connected_components"] == 1
+    assert capped["metrics"]["min_clearance"] >= 0.24 - 1e-6
+    assert all(float(n["clearance"]) >= 0.24 - 1e-6 for n in capped["nodes"])
+
+    long_edges = [e for e in capped["edges"] if float(e["base_cost"]) >= 0.50]
+    assert len(long_edges) > 0, "Expected long-range (>=0.50m) angular-sector shortcuts to survive max_neighbors=12"
 
 
 # ── Test 4: RouteRunner Congestion-Aware Dijkstra Ablation & Online Decay ────

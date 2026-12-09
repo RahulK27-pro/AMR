@@ -451,12 +451,12 @@ def _compute_connected_components(valid_nodes: set, adj: Dict[int, Any]) -> List
 def extract_graph(
     map_yaml_path,
     robot_radius: float = 0.11,
-    safety_margin: float = 0.09,
+    safety_margin: float = 0.13,
     global_search_radius: float = 2.0,
     step_corridor: float = 0.20,
     step_medium: float = 0.25,
     step_open: float = 0.35,
-    max_neighbors: int = 12,
+    max_neighbors: int = 0,
     min_density_multiplier: float = 2.0,
     output_json: str = None,
     output_vis: str = None,
@@ -505,7 +505,7 @@ def extract_graph(
     dist_transform = cv2.distanceTransform(binary, cv2.DIST_L2, 5)
     dist_transform_m = (dist_transform * resolution).astype(np.float32)
 
-    min_clearance = float(robot_radius) + float(safety_margin)  # e.g. 0.20m
+    min_clearance = float(robot_radius) + float(safety_margin)  # e.g. 0.24m
 
     pred_mask: Optional[np.ndarray] = None
     seg_probs: Optional[np.ndarray] = None
@@ -616,21 +616,27 @@ def extract_graph(
     adj: Dict[int, set] = {i: set() for i in range(len(candidate_nodes))}
     los_cache: Dict[Tuple[int, int], bool] = {}
 
-    def _has_los(u: int, v: int) -> bool:
+    def _has_los(u: int, v: int, clearance_thresh: Optional[float] = None) -> bool:
+        thresh = min_clearance if clearance_thresh is None else float(clearance_thresh)
+        use_cache = clearance_thresh is None or math.isclose(thresh, min_clearance)
         pair = (u, v) if u < v else (v, u)
-        cached = los_cache.get(pair)
-        if cached is not None:
-            return cached
+        if use_cache:
+            cached = los_cache.get(pair)
+            if cached is not None:
+                return cached
         x0, y0 = candidate_nodes[u]
         x1, y1 = candidate_nodes[v]
         for (lx, ly) in bresenham_line(x0, y0, x1, y1):
             if lx < 0 or lx >= width or ly < 0 or ly >= height:
-                los_cache[pair] = False
+                if use_cache:
+                    los_cache[pair] = False
                 return False
-            if dist_transform[ly, lx] * resolution < min_clearance:
-                los_cache[pair] = False
+            if dist_transform[ly, lx] * resolution < thresh:
+                if use_cache:
+                    los_cache[pair] = False
                 return False
-        los_cache[pair] = True
+        if use_cache:
+            los_cache[pair] = True
         return True
 
     def _add_edge(u: int, v: int, dist_px: float) -> None:
@@ -657,18 +663,66 @@ def extract_graph(
 
         if neigh_cap > 0:
             nearby.sort(key=lambda item: item[0])
-            added = 0
+            local_quota = min(neigh_cap, max(4, neigh_cap // 2))
+            sector_quota = max(1, neigh_cap - local_quota)
+            selected = set()
+
+            # 1. Reserve local_quota slots for the nearest valid LoS neighbors
             for dist_px, j in nearby:
+                if len(selected) >= local_quota:
+                    break
                 if j in adj[i]:
-                    added += 1
-                    if added >= neigh_cap:
-                        break
-                    continue
-                if _has_los(i, j):
+                    selected.add(j)
+                elif _has_los(i, j):
                     _add_edge(i, j, dist_px)
-                    added += 1
-                    if added >= neigh_cap:
+                    selected.add(j)
+
+            # 2. Pick the longest valid LoS shortcut in each of sector_quota angular sectors over [-pi, +pi)
+            if len(selected) < neigh_cap:
+                sector_width = (2.0 * math.pi) / float(sector_quota)
+                sector_buckets: List[List[Tuple[float, int]]] = [[] for _ in range(sector_quota)]
+                for dist_px, j in nearby:
+                    if j in selected:
+                        continue
+                    dist_m = dist_px * resolution
+                    if dist_m < 0.50 or dist_m > global_search_radius + 1e-9:
+                        continue
+                    x1, y1 = candidate_nodes[j]
+                    angle = math.atan2(y1 - y0, x1 - x0)
+                    sec = int((angle + math.pi) / sector_width)
+                    if sec < 0:
+                        sec = 0
+                    elif sec >= sector_quota:
+                        sec = sector_quota - 1
+                    sector_buckets[sec].append((dist_px, j))
+
+                for sec in range(sector_quota):
+                    if len(selected) >= neigh_cap:
                         break
+                    candidates_sec = sector_buckets[sec]
+                    if not candidates_sec:
+                        continue
+                    candidates_sec.sort(key=lambda item: item[0], reverse=True)
+                    for dist_px, j in candidates_sec:
+                        if j in adj[i]:
+                            selected.add(j)
+                            break
+                        if _has_los(i, j):
+                            _add_edge(i, j, dist_px)
+                            selected.add(j)
+                            break
+
+            # 3. Fill any remaining budget up to neigh_cap with nearest remaining valid LoS neighbors
+            for dist_px, j in nearby:
+                if len(selected) >= neigh_cap:
+                    break
+                if j in selected:
+                    continue
+                if j in adj[i]:
+                    selected.add(j)
+                elif _has_los(i, j):
+                    _add_edge(i, j, dist_px)
+                    selected.add(j)
         else:
             for dist_px, j in nearby:
                 if j <= i:
@@ -681,29 +735,41 @@ def extract_graph(
     valid_nodes = set(range(len(candidate_nodes))) - set(isolated)
     print(f"Pruned {len(isolated)} isolated nodes.")
 
-    # Bridge any components separated solely by k-NN degree capping within global_search_radius
+    # Bridge disconnected components (e.g. from degree capping or narrow doorways with 0.18-0.20m clearance)
     components = _compute_connected_components(valid_nodes, adj)
-    if neigh_cap > 0 and len(components) > 1:
-        components.sort(key=len, reverse=True)
-        largest_cc = set(components[0])
-        bridged_any = False
-        for comp in components[1:]:
-            bridge_candidates: List[Tuple[float, int, int]] = []
-            for u in comp:
-                ux, uy = candidate_nodes[u]
-                for v in largest_cc:
-                    vx, vy = candidate_nodes[v]
-                    d_px = math.hypot(vx - ux, vy - uy)
-                    if d_px <= radius_px:
-                        bridge_candidates.append((d_px, u, v))
-            bridge_candidates.sort(key=lambda item: item[0])
-            for d_px, u, v in bridge_candidates:
-                if _has_los(u, v):
-                    _add_edge(u, v, d_px)
-                    largest_cc.update(comp)
-                    bridged_any = True
-                    break
-        if bridged_any:
+    if len(components) > 1:
+        bridge_thresholds: List[float] = [min_clearance]
+        for relaxed in (0.20, 0.18):
+            if relaxed >= robot_radius and relaxed < min_clearance - 1e-9:
+                bridge_thresholds.append(relaxed)
+
+        while len(components) > 1:
+            components.sort(key=len, reverse=True)
+            largest_cc = set(components[0])
+            bridged_any = False
+            for comp in components[1:]:
+                bridge_candidates: List[Tuple[float, int, int]] = []
+                for u in comp:
+                    ux, uy = candidate_nodes[u]
+                    for v in largest_cc:
+                        vx, vy = candidate_nodes[v]
+                        d_px = math.hypot(vx - ux, vy - uy)
+                        if d_px <= radius_px:
+                            bridge_candidates.append((d_px, u, v))
+                bridge_candidates.sort(key=lambda item: item[0])
+                for thresh in bridge_thresholds:
+                    bridged_comp = False
+                    for d_px, u, v in bridge_candidates:
+                        if _has_los(u, v, clearance_thresh=thresh):
+                            _add_edge(u, v, d_px)
+                            largest_cc.update(comp)
+                            bridged_any = True
+                            bridged_comp = True
+                            break
+                    if bridged_comp:
+                        break
+            if not bridged_any:
+                break
             components = _compute_connected_components(valid_nodes, adj)
 
     print(f"Found {len(components)} connected component(s).")
@@ -940,12 +1006,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Extract Topological Graph from Occupancy Grid.")
     parser.add_argument("map_yaml", help="Path to the map .yaml file")
     parser.add_argument("--robot-radius", type=float, default=0.11, help="Robot footprint radius in meters")
-    parser.add_argument("--safety-margin", type=float, default=0.09, help="Safety margin in meters")
+    parser.add_argument("--safety-margin", type=float, default=0.13, help="Safety margin in meters")
     parser.add_argument("--search-radius", type=float, default=2.0, help="Line of sight connection radius in meters")
     parser.add_argument("--step-corridor", type=float, default=0.20, help="Corridor grid step in meters")
     parser.add_argument("--step-medium", type=float, default=0.25, help="Medium space grid step in meters")
     parser.add_argument("--step-open", type=float, default=0.35, help="Open space grid step in meters")
-    parser.add_argument("--max-neighbors", type=int, default=12, help="Nearest LoS neighbors cap per node (0=uncapped)")
+    parser.add_argument("--max-neighbors", type=int, default=0, help="LoS neighbors cap per node (0=uncapped)")
     parser.add_argument("--min-density-multiplier", type=float, default=2.0, help="Minimum node multiplier over 0.40/0.55/0.85 baseline")
     parser.add_argument("--sync-default", action="store_true", help="Also copy to warehouse_graph.json in map dir")
     parser.add_argument("--output", type=str, default=None, help="Output JSON path")

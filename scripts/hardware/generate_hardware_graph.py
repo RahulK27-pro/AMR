@@ -35,12 +35,12 @@ def main():
         help="Map name (e.g. prakash_room, hardware_map) or path to map .yaml file",
     )
     parser.add_argument("--robot-radius", type=float, default=0.11, help="Robot footprint radius in meters")
-    parser.add_argument("--safety-margin", type=float, default=0.09, help="Safety margin in meters")
+    parser.add_argument("--safety-margin", type=float, default=0.13, help="Safety margin in meters")
     parser.add_argument("--search-radius", type=float, default=2.0, help="Line-of-sight edge radius in meters")
     parser.add_argument("--step-corridor", type=float, default=0.20, help="Corridor grid step in meters")
     parser.add_argument("--step-medium", type=float, default=0.25, help="Transition zone grid step in meters")
     parser.add_argument("--step-open", type=float, default=0.35, help="Open space grid step in meters")
-    parser.add_argument("--max-neighbors", type=int, default=12, help="Nearest LoS neighbors cap per node")
+    parser.add_argument("--max-neighbors", type=int, default=0, help="LoS neighbors cap per node (0=uncapped)")
     parser.add_argument("--min-density-multiplier", type=float, default=2.0, help="Minimum node multiplier over baseline")
     args = parser.parse_args()
     map_input = args.map_input
@@ -92,7 +92,7 @@ def main():
     print("==================================================================")
 
     # 2. Extract topological graph enforcing >=2x node density with k-NN LoS edge capping
-    # Robot radius: 0.11m (22cm chassis diameter), Safety margin: 0.09m (Total 0.20m clearance)
+    # Robot radius: 0.11m (22cm chassis diameter), Safety margin: 0.13m (Total 0.24m clearance)
     graph_data = extract_graph(
         map_yaml_path=yaml_path,
         robot_radius=args.robot_radius,

@@ -1925,6 +1925,51 @@ class RouteRunner(Node):
                     return False
         return True
 
+    def _edt_clearance_at(self, x: float, y: float) -> Optional[float]:
+        """Look up static wall EDT clearance (m) at world (x, y), or None if no EDT is loaded."""
+        if self._static_wall_edt is None:
+            return None
+        gx = int((x - self.static_map_origin_x) / self.static_map_resolution)
+        gy = int((y - self.static_map_origin_y) / self.static_map_resolution)
+        if 0 <= gx < self.static_map_width and 0 <= gy < self.static_map_height:
+            return float(self._static_wall_edt[gy, gx])
+        return 0.0
+
+    def _static_clearance_penalty(self, u_id: str, v_id: str) -> float:
+        """Penalize edges touching tight wall nodes (< 0.28 m) to prefer center-aisle paths."""
+        u_data = self.map_data.get(u_id)
+        v_data = self.map_data.get(v_id)
+        if u_data is None or v_data is None:
+            return 0.0
+        samples = []
+        has_u_clr = "clearance" in u_data
+        has_v_clr = "clearance" in v_data
+        if has_u_clr:
+            samples.append(float(u_data["clearance"]))
+        else:
+            cu = self._edt_clearance_at(u_data["x"], u_data["y"])
+            if cu is not None:
+                samples.append(cu)
+        if has_v_clr:
+            samples.append(float(v_data["clearance"]))
+        else:
+            cv = self._edt_clearance_at(v_data["x"], v_data["y"])
+            if cv is not None:
+                samples.append(cv)
+        if (not has_u_clr or not has_v_clr) and self._static_wall_edt is not None:
+            cm = self._edt_clearance_at(
+                0.5 * (u_data["x"] + v_data["x"]),
+                0.5 * (u_data["y"] + v_data["y"]),
+            )
+            if cm is not None:
+                samples.append(cm)
+        if not samples:
+            return 0.0
+        c = min(samples)
+        if c >= 0.28:
+            return 0.0
+        return 0.50 * (0.28 - c) / 0.08
+
     def _path_total_cost(self, node_path, obstacle_centers=None):
         """Sum effective edge weights (and soft obstacle penalties) along a topological node path."""
         if not node_path or len(node_path) <= 1:
@@ -1944,6 +1989,7 @@ class RouteRunner(Node):
                 self.map_data[v]["x"] - self.map_data[u]["x"],
                 self.map_data[v]["y"] - self.map_data[u]["y"],
             )
+            seg_cost += self._static_clearance_penalty(u, v)
             if obs_centers and u in self.map_data and v in self.map_data:
                 seg_cost += self._compute_obstacle_edge_penalty(
                     self.map_data[u]["x"], self.map_data[u]["y"],
@@ -1990,7 +2036,7 @@ class RouteRunner(Node):
         def _evaluate_candidates(cand_list, max_eval=None):
             nonlocal best_score, best_path, best_start
             if max_eval is None:
-                max_eval = 4 if len(self.map_data) > 1000 else 8
+                max_eval = 4 if len(self.map_data) > 1000 else 16
             ordered = sorted(cand_list, key=_cand_priority)
             for idx, (d_to_s, s_node) in enumerate(ordered):
                 if idx >= max_eval:
@@ -2627,6 +2673,42 @@ class RouteRunner(Node):
 
         return d_front, d_rear
 
+    def _is_pure_pivot_clear_of_forward_pinch(self, d_front: float) -> bool:
+        """Return True when close proximity is lateral/wall-pocket only and safe for pure in-place pivoting."""
+        local_pts = getattr(self, "_latest_prox_local", None)
+        local_stamp = float(getattr(self, "_latest_scan_stamp_wall", 0.0) or 0.0)
+        c_yaw = math.cos(self.current_yaw)
+        s_yaw = math.sin(self.current_yaw)
+        if local_pts is not None and len(local_pts) > 0 and (time.monotonic() - local_stamp) < 0.5:
+            x_rel = local_pts[:, 0]
+            y_rel = local_pts[:, 1]
+            wx = self.current_x + x_rel * c_yaw - y_rel * s_yaw
+            wy = self.current_y + x_rel * s_yaw + y_rel * c_yaw
+        elif len(self.obstacles) > 0:
+            wx = self.obstacles[:, 0]
+            wy = self.obstacles[:, 1]
+            dx = wx - self.current_x
+            dy = wy - self.current_y
+            x_rel = dx * c_yaw + dy * s_yaw
+            y_rel = -dx * s_yaw + dy * c_yaw
+        else:
+            return False
+
+        dist = np.hypot(x_rel, y_rel)
+        not_chassis = dist >= 0.115
+        fwd_cone_mask = not_chassis & (x_rel > 0.03) & (np.abs(y_rel) < 0.13) & (dist < 6.0)
+        d_fwd_cone = float(np.partition(dist[fwd_cone_mask], 1)[1]) if np.count_nonzero(fwd_cone_mask) >= 2 else 99.0
+        if d_fwd_cone >= 0.135:
+            return True
+
+        # Allow in-place pivot if the close forward-cone points are mapped static walls
+        if self.static_wall_mask is not None or self._static_wall_edt is not None:
+            close_fwd = fwd_cone_mask & (dist < 0.135)
+            if np.any(close_fwd):
+                if all(self.is_near_static_wall(float(px), float(py)) for px, py in zip(wx[close_fwd], wy[close_fwd])):
+                    return True
+        return False
+
     def get_corridor_obstacle_analysis(self, lookahead_horizon=2.8):
         """Proactively scans up to lookahead_horizon meters ahead along the planned path.
         Detects unmapped stationary and dynamic obstacles, computes aisle passability for
@@ -2670,9 +2752,21 @@ class RouteRunner(Node):
         # Distance from each unmapped obstacle point to upcoming path waypoints
         dists_matrix = np.linalg.norm(cand_obstacles[:, np.newaxis, :] - path_pts[np.newaxis, :, :], axis=-1)
 
-        # Swept corridor width for 22cm robot: points within 0.22m of path centerline
+        # Swept corridor width for 22cm robot: points within corridor_thresh of path centerline
+        corridor_thresh = min(0.18, self.collision_radius + 0.025)
         min_dists_to_path = np.min(dists_matrix, axis=0)
-        blocked_wpts = np.where(min_dists_to_path < 0.22)[0]
+        blocked_wpts = np.where(min_dists_to_path < corridor_thresh)[0]
+        if len(blocked_wpts) == 0 and self.hazard_zones:
+            hz_wpts = [
+                k for k, pt in enumerate(path_pts)
+                if any(
+                    math.hypot(h['pos'][0] - pt[0], h['pos'][1] - pt[1]) < (float(h.get('radius', 0.45)) + 0.25)
+                    for h in self.hazard_zones
+                )
+            ]
+            if hz_wpts:
+                hz_arr = np.array(hz_wpts, dtype=int)
+                blocked_wpts = hz_arr[min_dists_to_path[hz_arr] < 0.22]
         if len(blocked_wpts) == 0:
             return None
 
@@ -2732,10 +2826,10 @@ class RouteRunner(Node):
             return None
         min_dist_to_robot = math.hypot(ox - self.current_x, oy - self.current_y)
 
-        # Estimate obstacle physical radius from cluster spread (clamped between 0.18m and 0.35m)
+        # Estimate obstacle physical radius from cluster spread (clamped between 0.12m and 0.35m)
         obs_radii = np.linalg.norm(cluster_pts - np.array([ox, oy]), axis=-1)
         r_obs = float(np.percentile(obs_radii, 90)) if len(obs_radii) >= 3 else 0.25
-        r_obs = max(0.18, min(0.35, r_obs))
+        r_obs = max(0.12, min(0.35, r_obs))
 
         # Circular Safe Zone: obstacle radius + robot radius (0.11m) + clearance margin (0.10m)
         r_safe = r_obs + self.robot_radius + 0.10
@@ -2847,12 +2941,13 @@ class RouteRunner(Node):
                 best_side = 'RIGHT'
                 passable = True
 
-        # Calculate lateral offset from nominal path centerline to circular safe zone apex
+        # Calculate lateral offset from nominal path centerline to circular nudge/safe zone apex
+        r_nudge = r_obs + self.robot_radius + 0.04
         lateral_offset = 0.0
         if best_side == 'LEFT':
-            lateral_offset = min(0.65, max(0.28, d_obs_lat + r_safe))
+            lateral_offset = min(0.65, max(0.14, d_obs_lat + r_nudge))
         elif best_side == 'RIGHT':
-            lateral_offset = -min(0.65, max(0.28, -d_obs_lat + r_safe))
+            lateral_offset = -min(0.65, max(0.14, -d_obs_lat + r_nudge))
 
         block_start_idx = max(start_idx, block_idx - 5)
         block_rejoin_idx = min(len(self.path_plan) - 1, block_idx + 5)
@@ -2897,16 +2992,13 @@ class RouteRunner(Node):
         nx_left = -dy / seg_len
         ny_left = dx / seg_len
         lat_off = max(-0.48, min(0.48, float(corridor_obs.get('lateral_offset', 0.0))))
-        if abs(lat_off) < 0.15:
+        if abs(lat_off) < 0.12:
             return False
 
         ox, oy = corridor_obs['obstacle_pos']
         u_obs = max(0.25, min(0.75, ((ox - x_s) * dx + (oy - y_s) * dy) / (seg_len * seg_len)))
-        min_obs_clear = max(
-            0.22,
-            float(corridor_obs.get('obstacle_radius', 0.18)) + self.robot_radius + 0.03,
-            float(corridor_obs.get('safe_radius', 0.30)) * 0.68,
-        )
+        r_obs = float(corridor_obs.get('obstacle_radius', 0.18))
+        min_obs_clear = max(0.16, r_obs + self.robot_radius + 0.02)
         local_obs = None
         if len(self.obstacles) > 0:
             mid_x = 0.5 * (x_s + x_r)
@@ -2925,9 +3017,9 @@ class RouteRunner(Node):
         candidate_sides = [(primary_side, lat_off)]
         if alt_clear >= min_side:
             if alt_side == 'LEFT':
-                alt_lat = min(0.48, max(0.28, d_obs_lat + r_safe))
+                alt_lat = min(0.48, max(0.14, d_obs_lat + r_safe))
             else:
-                alt_lat = -min(0.48, max(0.28, -d_obs_lat + r_safe))
+                alt_lat = -min(0.48, max(0.14, -d_obs_lat + r_safe))
             candidate_sides.append((alt_side, alt_lat))
 
         span = r_idx - s_idx
@@ -2935,9 +3027,9 @@ class RouteRunner(Node):
         chosen_lat = lat_off
         shifted = None
         for cand_side, base_lat in candidate_sides:
-            for lat_scale in (1.0, 0.85, 0.72):
+            for lat_scale in (1.0, 0.85, 0.72, 0.58, 0.45):
                 cand_lat = base_lat * lat_scale
-                if abs(cand_lat) < 0.22:
+                if abs(cand_lat) < 0.12:
                     continue
                 trial = []
                 valid = True
@@ -3025,7 +3117,11 @@ class RouteRunner(Node):
     def find_best_reroute_start_node(self, rx, ry, ryaw, blocked_nodes):
         """Finds the best unblocked candidate start node near the robot,
         preferring nodes ahead of or alongside the robot heading to avoid 180 deg turnaround."""
-        candidates = []
+        now = self._now_sec()
+        self._prune_obstacle_memory(now)
+        active_mem = list(getattr(self, "_obstacle_memory", []) or [])
+
+        raw_candidates = []
         for nid, data in self.map_data.items():
             if nid in blocked_nodes:
                 continue
@@ -3041,7 +3137,33 @@ class RouteRunner(Node):
                     continue
                 # Forward projection along current heading vector
                 fwd_proj = (data["x"] - rx) * math.cos(ryaw) + (data["y"] - ry) * math.sin(ryaw)
-                candidates.append((dist, fwd_proj, nid))
+                raw_candidates.append((dist, fwd_proj, nid))
+
+        candidates = raw_candidates
+        if candidates and self._static_wall_edt is not None:
+            static_clear = [
+                c for c in candidates
+                if self._is_segment_clear_static(
+                    rx, ry, self.map_data[c[2]]["x"], self.map_data[c[2]]["y"],
+                    min_clearance_m=0.16,
+                )
+            ]
+            if static_clear:
+                candidates = static_clear
+
+        if candidates and active_mem:
+            mem_clear = [
+                c for c in candidates
+                if all(
+                    self._segment_clears_disc(
+                        m['pos'][0], m['pos'][1], m['radius'],
+                        rx, ry, self.map_data[c[2]]["x"], self.map_data[c[2]]["y"],
+                    )
+                    for m in active_mem
+                )
+            ]
+            if mem_clear:
+                candidates = mem_clear
 
         if not candidates:
             # Fallback to closest unblocked node in whole map
@@ -3106,6 +3228,7 @@ class RouteRunner(Node):
                     ):
                         continue
                 weight = self._effective_edge_weight(current_node, edge, now)
+                weight += self._static_clearance_penalty(current_node, neighbor)
                 n_data = self.map_data.get(neighbor)
                 if obs_centers and n_data is not None:
                     weight += self._compute_obstacle_edge_penalty(
@@ -4177,14 +4300,31 @@ class RouteRunner(Node):
         # only engage emergency reverse if distance is critically inside the physical chassis contact zone (< 0.17m).
         proximity_limit = 0.17 if (self.active_detour is not None) else self.critical_proximity
         if d_front < proximity_limit:
-            self.get_logger().warn(
-                f"[BRAIN: PROXIMITY_ESCAPE] Critical front proximity ({d_front:.2f}m < {proximity_limit:.2f}m)! "
-                f"Halting forward motion and engaging Active Reverse Escape..."
-            )
-            self.active_detour = None
-            self._corridor_obs_persist_ticks = 0
-            self._execute_recovery()
-            return
+            allow_pure_pivot = False
+            if self.last_pub_v <= 0.01:
+                la_dist_chk = min(0.45, float(getattr(self, 'lookahead_dist', 0.45)))
+                (chk_tx, chk_ty, chk_th), _ = self.get_lookahead_target(lookahead_dist=la_dist_chk)
+                if math.hypot(chk_tx - self.current_x, chk_ty - self.current_y) > 1e-4:
+                    chk_heading = math.atan2(chk_ty - self.current_y, chk_tx - self.current_x)
+                else:
+                    chk_heading = float(chk_th)
+                chk_h_err = abs(math.atan2(
+                    math.sin(chk_heading - self.current_yaw),
+                    math.cos(chk_heading - self.current_yaw),
+                ))
+                if self._is_pivoting or chk_h_err > math.radians(self.pivot_enter_tight_deg):
+                    allow_pure_pivot = self._is_pure_pivot_clear_of_forward_pinch(d_front)
+            if allow_pure_pivot:
+                self._is_pivoting = True
+            else:
+                self.get_logger().warn(
+                    f"[BRAIN: PROXIMITY_ESCAPE] Critical front proximity ({d_front:.2f}m < {proximity_limit:.2f}m)! "
+                    f"Halting forward motion and engaging Active Reverse Escape..."
+                )
+                self.active_detour = None
+                self._corridor_obs_persist_ticks = 0
+                self._execute_recovery()
+                return
 
         # Detour status management
         if self.active_detour is not None:
@@ -4205,6 +4345,10 @@ class RouteRunner(Node):
                     self.active_detour is None
                     and now > self._reroute_cooldown_time
                     and corridor_obs.get('dist_along_path', 99.0) < 0.85
+                    and (
+                        (not corridor_obs.get('passable', False))
+                        or bool(getattr(self, '_obstacle_blocking_path', False))
+                    )
                 ):
                     ox, oy = corridor_obs['obstacle_pos']
                     r_safe = max(0.28, min(0.36, corridor_obs.get('safe_radius', 0.34)))
