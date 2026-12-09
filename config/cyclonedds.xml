@@ -3,13 +3,13 @@
   <Domain Id="7">
     <General>
       <Interfaces>
-        <NetworkInterface address="10.159.95.140"/>
+        <NetworkInterface address="172.19.213.140"/>
       </Interfaces>
     </General>
     <Discovery>
       <Peers>
         <Peer Address="127.0.0.1"/>
-        <Peer Address="10.159.95.208"/>
+        <Peer Address="172.19.213.208"/>
       </Peers>
     </Discovery>
   </Domain>

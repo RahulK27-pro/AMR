@@ -43,6 +43,10 @@ from agv_navigation.ml_perception import (
     PerceptionPipeline,
 )
 from agv_navigation.ml_perception.edge_cost_runtime import EdgeCostRuntime
+try:
+    from agv_navigation.scurve_profiler import DifferentialSCurveFilter, SCurveLimits
+except ImportError:
+    from .scurve_profiler import DifferentialSCurveFilter, SCurveLimits
 
 
 class RouteRunner(Node):
@@ -85,9 +89,9 @@ class RouteRunner(Node):
         # Deterministic AMCL covariance guard auto-relocalization client
         self._relocalize_client = self.create_client(Trigger, '/trigger_auto_relocalization')
 
-        # TF Buffer and Listener for AMCL / SLAM localization (map -> base_link)
+        # TF Buffer and Listener on its own dedicated node/spin thread so heavy control loops never starve /tf
         self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.tf_listener = TransformListener(self.tf_buffer, None, spin_thread=True)
         self.using_map_tf = False
 
         # Load the graph — check active map, warehouse_graph, or map candidates
@@ -229,7 +233,7 @@ class RouteRunner(Node):
         self.yield_timeout_dynamic = 4.0 # Timeout (4.0s) for dynamic moving obstacles
         self.yield_start_time = None
         self._yield_clear_ticks = 0
-        self._yield_dwell_ticks = 5    # Require 5 consecutive clear ticks (0.5s) before exiting YIELDING
+        self._yield_dwell_ticks = 5    # Rescaled below by control_rate_hz (~0.5s)
         self._yield_resume_time = None
         self._yield_resume_pos = None
         self._obstacle_blocking_path = False
@@ -245,15 +249,21 @@ class RouteRunner(Node):
             self.declare_parameter('use_sim_time', False)
         self.use_sim_time = self.get_parameter('use_sim_time').value
 
-        # Physical Hardware Defaults (calibrated smooth slow speeds) vs Simulation (fast test)
-        default_v_max = 0.75 if self.use_sim_time else 0.13
-        default_cruise_v = 0.45 if self.use_sim_time else 0.10
+        # Canonical unscaled defaults: HW (0.28/0.20/0.45 -> 70% cap 0.196/0.140) vs Sim (0.75/0.45/1.80 -> 70% cap 0.525/0.315)
+        default_v_max = 0.75 if self.use_sim_time else 0.28
+        default_cruise_v = 0.45 if self.use_sim_time else 0.20
         default_min_v = 0.08 if self.use_sim_time else 0.04
-        default_w_max = 1.80 if self.use_sim_time else 0.40
+        default_w_max = 1.80 if self.use_sim_time else 0.45
         default_lookahead = 0.75 if self.use_sim_time else 0.25
-        default_accel_v = 0.60 if self.use_sim_time else 0.18
-        default_decel_v = 0.90 if self.use_sim_time else 0.30
-        default_accel_w = 1.60 if self.use_sim_time else 0.60
+        default_accel_v = 0.60 if self.use_sim_time else 0.25
+        default_decel_v = 0.90 if self.use_sim_time else 0.38
+        default_accel_w = 1.60 if self.use_sim_time else 0.90
+        default_jerk_v = 1.5 if self.use_sim_time else 0.55
+        default_jerk_w = 4.0 if self.use_sim_time else 1.8
+        default_preview_min = 0.50 if self.use_sim_time else 0.35
+        default_preview_max = 1.20 if self.use_sim_time else 0.95
+        default_lat_accel = 0.45 if self.use_sim_time else 0.16
+        default_w_vel = 6.0 if self.use_sim_time else 18.0
         default_kp_h = 1.40 if self.use_sim_time else 0.90
         default_standoff = 0.50 if self.use_sim_time else 0.30
         default_crit_prox = 0.20 if self.use_sim_time else 0.18
@@ -263,6 +273,9 @@ class RouteRunner(Node):
         default_evasion_r = 1.20 if self.use_sim_time else 0.80
         default_swerve_str = 0.35 if self.use_sim_time else 0.15
 
+        self.declare_parameter('speed_cap_ratio', 0.70)
+        self.declare_parameter('control_rate_hz', 10.0)
+        self.declare_parameter('enable_scurve', True)
         self.declare_parameter('max_linear_speed', default_v_max)
         self.declare_parameter('cruise_linear_speed', default_cruise_v)
         self.declare_parameter('min_linear_speed', default_min_v)
@@ -271,13 +284,30 @@ class RouteRunner(Node):
         self.declare_parameter('accel_lim_v', default_accel_v)
         self.declare_parameter('decel_lim_v', default_decel_v)
         self.declare_parameter('accel_lim_w', default_accel_w)
+        self.declare_parameter('jerk_lim_v', default_jerk_v)
+        self.declare_parameter('jerk_lim_w', default_jerk_w)
+        self.declare_parameter('preview_min_m', default_preview_min)
+        self.declare_parameter('preview_max_m', default_preview_max)
+        self.declare_parameter('lat_accel_max', default_lat_accel)
+        self.declare_parameter('open_front_clear_m', 0.90)
+        self.declare_parameter('open_lat_clear_m', 0.35)
+        self.declare_parameter('open_curv_max', 1.50)
+        self.declare_parameter('pivot_enter_open_deg', 52.0)
+        self.declare_parameter('pivot_enter_tight_deg', 28.0)
+        self.declare_parameter('pivot_exit_open_deg', 18.0)
+        self.declare_parameter('pivot_exit_tight_deg', 14.0)
+        self.declare_parameter('w_vel', default_w_vel)
+        self.declare_parameter('w_vel_overshoot', 12.0)
         self.declare_parameter('kp_heading', default_kp_h)
         self.declare_parameter('safe_standoff', default_standoff)
         self.declare_parameter('critical_proximity', default_crit_prox)
         self.declare_parameter('goal_arrival_tolerance', 0.08)
 
-        self.v_max = float(self.get_parameter('max_linear_speed').value)
-        self.cruise_linear_speed = float(self.get_parameter('cruise_linear_speed').value)
+        self.speed_cap_ratio = max(0.0, min(1.0, float(self.get_parameter('speed_cap_ratio').value)))
+        self.control_rate_hz = max(10.0, min(20.0, float(self.get_parameter('control_rate_hz').value)))
+        self.enable_scurve = bool(self.get_parameter('enable_scurve').value)
+        self._raw_v_max = max(0.0, float(self.get_parameter('max_linear_speed').value))
+        self._raw_cruise_v = max(0.0, float(self.get_parameter('cruise_linear_speed').value))
         self.min_linear_speed = float(self.get_parameter('min_linear_speed').value)
         self.v_min = 0.0
         self.w_max = float(self.get_parameter('max_angular_speed').value)
@@ -285,15 +315,31 @@ class RouteRunner(Node):
         self.accel_lim_v = float(self.get_parameter('accel_lim_v').value)
         self.decel_lim_v = float(self.get_parameter('decel_lim_v').value)
         self.accel_lim_w = float(self.get_parameter('accel_lim_w').value)
+        self.jerk_lim_v = max(0.0, float(self.get_parameter('jerk_lim_v').value))
+        self.jerk_lim_w = max(0.0, float(self.get_parameter('jerk_lim_w').value))
+        self.preview_min_m = max(0.10, float(self.get_parameter('preview_min_m').value))
+        self.preview_max_m = max(self.preview_min_m, float(self.get_parameter('preview_max_m').value))
+        self.lat_accel_max = max(0.01, float(self.get_parameter('lat_accel_max').value))
+        self.open_front_clear_m = max(0.20, float(self.get_parameter('open_front_clear_m').value))
+        self.open_lat_clear_m = max(0.15, float(self.get_parameter('open_lat_clear_m').value))
+        self.open_curv_max = max(0.05, float(self.get_parameter('open_curv_max').value))
+        self.pivot_enter_open_deg = float(self.get_parameter('pivot_enter_open_deg').value)
+        self.pivot_enter_tight_deg = float(self.get_parameter('pivot_enter_tight_deg').value)
+        self.pivot_exit_open_deg = float(self.get_parameter('pivot_exit_open_deg').value)
+        self.pivot_exit_tight_deg = float(self.get_parameter('pivot_exit_tight_deg').value)
+        self.w_vel = max(0.0, float(self.get_parameter('w_vel').value))
+        self.w_vel_overshoot = max(0.0, float(self.get_parameter('w_vel_overshoot').value))
         self.kp_heading = float(self.get_parameter('kp_heading').value)
         self.safe_standoff = float(self.get_parameter('safe_standoff').value)
         self.critical_proximity = float(self.get_parameter('critical_proximity').value)
         self.goal_arrival_tolerance = float(self.get_parameter('goal_arrival_tolerance').value)
 
-        # Immutable nominal speed & lookahead ceilings for safe temporary drift derating
-        self._base_v_max = self.v_max
-        self._base_cruise_v = self.cruise_linear_speed
+        # Immutable nominal speed & lookahead ceilings with canonical 70% cap
+        self._base_v_max = self.speed_cap_ratio * self._raw_v_max
+        self._base_cruise_v = min(self._base_v_max, self.speed_cap_ratio * self._raw_cruise_v)
         self._base_lookahead_dist = self.lookahead_dist
+        self.v_max = self._base_v_max
+        self.cruise_linear_speed = self._base_cruise_v
 
         # Final Goal Coordinates for precise lead-out navigation
         self.final_goal_x = None
@@ -301,6 +347,7 @@ class RouteRunner(Node):
 
         # Smooth Early Detour (Circumnavigation) state
         self.active_detour = None      # Stores {rejoin_idx, created_time, side} when circumnavigating
+        self._corridor_obs_persist_ticks = 0
         self._detour_cooldown_time = 0.0
         self._reroute_cooldown_time = 0.0
         self._last_reroute_time = 0.0
@@ -312,7 +359,8 @@ class RouteRunner(Node):
         self._stuck_counter = 0
         self._last_stuck_check_pos = None
         self._prev_heading_err = None  # Tracks heading error delta for kinematic stuck detection
-        self._stuck_threshold_ticks = 45  # ~4.5s allows calm in-place pivot without false triggers
+        self._stuck_threshold_ticks = max(1, int(round(4.5 * self.control_rate_hz)))  # ~4.5s allows calm in-place pivot without false triggers
+        self._yield_dwell_ticks = max(1, int(round(0.5 * self.control_rate_hz)))      # Require ~0.5s consecutive clear ticks before exiting YIELDING
         self._recovery_phase = None        # None, 'BACKUP', or 'REROUTE'
         self._recovery_start_time = None
         self._recovery_backup_dur = 2.2   # Max seconds to reverse if standoff not yet achieved
@@ -327,8 +375,9 @@ class RouteRunner(Node):
         self.hazard_zones = []         # Persistent anti-loop hazard memory: [{'pos': (x,y), 'radius': r, 'expire_time': timestamp}]
         self._obstacle_memory = []     # Persistent clutter/obstacle memory for soft edge penalties: [{'pos': (x,y), 'radius': r, 'expire_time': ts}]
 
-        # MPPI Parameters
-        self.dt = 0.1                  # 10 Hz
+        # MPPI Parameters (control_rate_hz decoupled from fixed 10 Hz mppi_dt)
+        self.dt = 1.0 / self.control_rate_hz
+        self.mppi_dt = 0.1
         default_horizon = 20
         self.declare_parameter('enable_ml_perception', True)
         self.declare_parameter('enable_ml_drift', True)
@@ -393,7 +442,7 @@ class RouteRunner(Node):
             classifier_path=clf_path,
             predictor_path=pred_path,
             prediction_steps=self.horizon,
-            dt=self.dt,
+            dt=self.mppi_dt,
             enable_ml=self.enable_ml_perception,
         )
         self.drift_detector = DriftDetectorRuntime(drift_path)
@@ -414,7 +463,7 @@ class RouteRunner(Node):
         if self.edge_cost_runtime is not None:
             self._score_edge_multipliers(only_missing=True)
         self.get_logger().info(
-            f"[ML_PERCEPTION] Enabled={self.enable_ml_perception} | Horizon={self.horizon * self.dt:.1f}s ({self.horizon} steps) | "
+            f"[ML_PERCEPTION] Enabled={self.enable_ml_perception} | Horizon={self.horizon * self.mppi_dt:.1f}s ({self.horizon} steps) | "
             f"Classifier={'LOADED' if self.perception.classifier.loaded else 'FALLBACK'} | "
             f"Predictor={'LOADED' if self.perception.predictor.loaded else 'KF_FALLBACK'} | "
             f"Drift={'LOADED:' + self.drift_detector.model_type if self.drift_detector.loaded else 'HEURISTIC'}"
@@ -462,7 +511,7 @@ class RouteRunner(Node):
         # Swerve side commitment: commit to one side briefly to avoid L/R oscillation
         self._swerve_bias = 0.0           # Current angular bias added to MPPI w_seq mean (rad/s)
         self._swerve_lock_ticks = 0       # Ticks remaining on current committed swerve direction
-        self.swerve_lock_duration = 8     # Ticks (~0.8s at 10 Hz) to hold swerve commitment
+        self.swerve_lock_duration = max(1, int(round(0.8 * self.control_rate_hz)))  # ~0.8s to hold swerve commitment
         self.swerve_bias_strength = default_swerve_str  # Angular bias magnitude (rad/s)
 
         self.last_cmd_v = 0.0          # Last published linear velocity
@@ -471,6 +520,29 @@ class RouteRunner(Node):
         self.last_target_w = 0.0       # EMA smoothed target w
         self.ema_alpha_v = 0.70        # EMA smoothing factor for linear velocity
         self.ema_alpha_w = 0.65        # EMA smoothing factor for angular velocity
+
+        self._scurve_filter = DifferentialSCurveFilter(
+            v_limits=SCurveLimits(
+                v_min=self.v_min,
+                v_max=self.v_max,
+                accel_max=self.accel_lim_v,
+                decel_max=self.decel_lim_v,
+                jerk_max=self.jerk_lim_v,
+            ),
+            w_limits=SCurveLimits(
+                v_min=-self.w_max,
+                v_max=self.w_max,
+                accel_max=self.accel_lim_w,
+                decel_max=self.accel_lim_w,
+                jerk_max=self.jerk_lim_w,
+            ),
+        )
+        self._scurve_synced_v = 0.0
+        self._scurve_synced_w = 0.0
+        self._last_eff_lookahead = self.lookahead_dist
+        self._last_preview_curvature = 0.0
+        self._last_open_space_alpha = 0.0
+        self._last_v_env = 0.0
 
         # Persistent Dynamic Obstacle Tracking state
         self._tracked_obstacles = {}   # track_id -> dict
@@ -548,6 +620,28 @@ class RouteRunner(Node):
                 return c
         return None
 
+    def _update_scurve_limits(self):
+        """Sync DifferentialSCurveFilter bounds with active velocity/accel/jerk limits."""
+        sc_filter = getattr(self, '_scurve_filter', None)
+        if sc_filter is None:
+            return
+        sc_filter.update_limits(
+            v_limits=SCurveLimits(
+                v_min=self.v_min,
+                v_max=self.v_max,
+                accel_max=self.accel_lim_v,
+                decel_max=self.decel_lim_v,
+                jerk_max=self.jerk_lim_v,
+            ),
+            w_limits=SCurveLimits(
+                v_min=-self.w_max,
+                v_max=self.w_max,
+                accel_max=self.accel_lim_w,
+                decel_max=self.accel_lim_w,
+                jerk_max=self.jerk_lim_w,
+            ),
+        )
+
     def _sync_speed_derate(self):
         """Synchronize speed and lookahead limits across ML drift and AMCL covariance derate flags."""
         if self._drift_derated or self._amcl_cov_derated:
@@ -558,6 +652,7 @@ class RouteRunner(Node):
             self.v_max = self._base_v_max
             self.cruise_linear_speed = self._base_cruise_v
             self.lookahead_dist = self._base_lookahead_dist
+        self._update_scurve_limits()
 
     def _reset_amcl_cov_guard_state(self, restore_limits: bool = True, reset_attempts: bool = False):
         """Reset AMCL covariance guard ticks/pending state and optionally clear derate & retry count."""
@@ -791,7 +886,7 @@ class RouteRunner(Node):
         except Exception as e:
             self.get_logger().warn(f"[MAP_MASK] Error parsing /map: {e}")
 
-    def is_near_static_wall(self, x, y, margin_m=0.18):
+    def is_near_static_wall(self, x, y, margin_m=0.25):
         """Returns True if world coordinate (x, y) lies on or within margin_m of static environment geometry."""
         if self._static_wall_edt is not None:
             gx = int((x - self.static_map_origin_x) / self.static_map_resolution)
@@ -806,6 +901,28 @@ class RouteRunner(Node):
         if 0 <= gx < self.static_map_width and 0 <= gy < self.static_map_height:
             return bool(self.static_wall_mask[gy, gx])
         return True  # Outside map bounds is treated as non-traversable
+
+    def _unmapped_mask(self, pts: np.ndarray, margin_m: float = 0.25) -> np.ndarray:
+        """Vectorized boolean mask: True for world points outside static wall margin."""
+        if len(pts) == 0:
+            return np.zeros(0, dtype=bool)
+        if self._static_wall_edt is not None:
+            gxs = np.floor((pts[:, 0] - self.static_map_origin_x) / self.static_map_resolution).astype(int)
+            gys = np.floor((pts[:, 1] - self.static_map_origin_y) / self.static_map_resolution).astype(int)
+            in_b = (gxs >= 0) & (gxs < self.static_map_width) & (gys >= 0) & (gys < self.static_map_height)
+            out = np.zeros(len(pts), dtype=bool)
+            if np.any(in_b):
+                out[in_b] = self._static_wall_edt[gys[in_b], gxs[in_b]] > float(margin_m)
+            return out
+        if self.static_wall_mask is None:
+            return np.ones(len(pts), dtype=bool)
+        gxs = np.floor((pts[:, 0] - self.static_map_origin_x) / self.static_map_resolution).astype(int)
+        gys = np.floor((pts[:, 1] - self.static_map_origin_y) / self.static_map_resolution).astype(int)
+        in_b = (gxs >= 0) & (gxs < self.static_map_width) & (gys >= 0) & (gys < self.static_map_height)
+        out = np.zeros(len(pts), dtype=bool)
+        if np.any(in_b):
+            out[in_b] = ~self.static_wall_mask[gys[in_b], gxs[in_b]]
+        return out
 
     def _is_on_mapped_wall(self, x, y):
         """Strict check: True only if (x, y) is inside map bounds AND within <= 0.14m of a mapped wall cell."""
@@ -867,6 +984,7 @@ class RouteRunner(Node):
         self.path_plan = []
         self.node_path = []
         self.active_detour = None
+        self._corridor_obs_persist_ticks = 0
         self._recovery_phase = None
         self._backup_ref_yaw = None
         self._backup_yaw_integ = 0.0
@@ -874,6 +992,7 @@ class RouteRunner(Node):
         self._slip_anchor_odom = None
         self._slip_anchor_scan = None
         self._slip_strikes = 0
+        self._corridor_obs_persist_ticks = 0
         self._reset_ml_drift_state(restore_limits=True, clear_alert=False)
         self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=False)
         self._restore_nominal_mppi_params()
@@ -896,6 +1015,7 @@ class RouteRunner(Node):
         self.final_goal_x = None
         self.final_goal_y = None
         self.active_detour = None
+        self._corridor_obs_persist_ticks = 0
         self._recovery_phase = None
         self.yield_start_time = None
         self._yield_clear_ticks = 0
@@ -904,6 +1024,7 @@ class RouteRunner(Node):
         self._yield_reroute_attempts = 0
         self._yield_recovery_cycles = 0
         self._obstacle_blocking_path = False
+        self._corridor_obs_persist_ticks = 0
         self._stuck_counter = 0
         self._last_stuck_check_pos = None
         self._prev_heading_err = None
@@ -930,10 +1051,13 @@ class RouteRunner(Node):
             self.state = "IDLE"
             self.path_plan = []
             self.goal_queue = []
+            self._corridor_obs_persist_ticks = 0
             self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
             self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=True)
             self._restore_nominal_mppi_params()
             self.mppi_tuner.reset()
+            if hasattr(self, '_scurve_filter') and self._scurve_filter is not None:
+                self._scurve_filter.reset(0.0, 0.0)
             self._stop_robot()
             self._publish_agv_state("ESTOP")
             self.get_logger().warn("[APP_BRIDGE] E-STOP received — navigation halted.")
@@ -957,6 +1081,10 @@ class RouteRunner(Node):
         self.last_pub_w = 0.0
         self.last_target_v = 0.0
         self.last_target_w = 0.0
+        self._scurve_synced_v = 0.0
+        self._scurve_synced_w = 0.0
+        if hasattr(self, '_scurve_filter') and self._scurve_filter is not None:
+            self._scurve_filter.reset(0.0, 0.0)
         self._is_pivoting = False
         self._backup_ref_yaw = None
         self._backup_yaw_integ = 0.0
@@ -966,6 +1094,17 @@ class RouteRunner(Node):
     def destroy_node(self):
         try:
             self._stop_robot()
+        except Exception:
+            pass
+        try:
+            tfl = getattr(self, "tf_listener", None)
+            if tfl is not None:
+                if hasattr(tfl, "executor"):
+                    tfl.executor.shutdown()
+                if hasattr(tfl, "dedicated_listener_thread"):
+                    tfl.dedicated_listener_thread.join(timeout=1.0)
+                if getattr(tfl, "node", None) is not None and tfl.node is not self:
+                    tfl.node.destroy_node()
         except Exception:
             pass
         super().destroy_node()
@@ -1216,7 +1355,7 @@ class RouteRunner(Node):
         try:
             t = self.tf_buffer.lookup_transform(
                 'map', 'base_link', rclpy.time.Time(),
-                timeout=rclpy.duration.Duration(seconds=0.08)
+                timeout=rclpy.duration.Duration(seconds=0.0)
             )
             self.current_x = t.transform.translation.x
             self.current_y = t.transform.translation.y
@@ -1275,6 +1414,7 @@ class RouteRunner(Node):
             self.dynamic_obstacles = []
             self.clutter_obstacles = []
             self.ml_obstacles = []
+            self._latest_prox_local = None
             self._latest_scan_local = None
             return
 
@@ -1288,7 +1428,7 @@ class RouteRunner(Node):
                 'map',
                 frame_id,
                 msg.header.stamp,
-                timeout=Duration(seconds=0.015),
+                timeout=Duration(seconds=0.030),
             )
             pose_x = t.transform.translation.x
             pose_y = t.transform.translation.y
@@ -1299,7 +1439,7 @@ class RouteRunner(Node):
                     'map',
                     frame_id,
                     Time(),
-                    timeout=Duration(seconds=0.015),
+                    timeout=Duration(seconds=0.0),
                 )
                 pose_x = t.transform.translation.x
                 pose_y = t.transform.translation.y
@@ -1309,7 +1449,7 @@ class RouteRunner(Node):
                 pose_y = self.current_y
                 pose_yaw = self.current_yaw
 
-        dt_scan = max(0.04, min(0.35, now - self.last_scan_time)) if self.last_scan_time is not None else self.dt
+        dt_scan = max(0.04, min(0.35, now - self.last_scan_time)) if self.last_scan_time is not None else self.mppi_dt
 
         # Full-360-beam polar segmentation, Kalman tracking, ML classification & 1-2s GRU trajectory prediction
         t_ml0 = time.perf_counter()
@@ -1332,11 +1472,14 @@ class RouteRunner(Node):
             self.dynamic_obstacles = []
             self.clutter_obstacles = []
             self.ml_obstacles = []
+            self._latest_prox_local = None
             self._latest_scan_local = None
             self.last_scan_time = now
             return
 
-        # Keep bounded local scan points (0.18m..6.0m) for wheel-slip / stationary-chassis cross-checks
+        # Keep full external local scan (>= 0.115m) for frame-desync-free proximity checks,
+        # and bounded local points (0.18m..6.0m) for wheel-slip / stationary-chassis cross-checks.
+        self._latest_prox_local = ext_local
         r_ext = np.hypot(ext_local[:, 0], ext_local[:, 1])
         valid_local = (r_ext > 0.18) & (r_ext < 6.0)
         self._latest_scan_local = ext_local[valid_local] if np.any(valid_local) else None
@@ -1835,9 +1978,23 @@ class RouteRunner(Node):
         best_start = None
         tested_nodes = set()
 
-        def _evaluate_candidates(cand_list):
+        def _cand_priority(item):
+            d_to_s, s_node = item
+            ang = math.atan2(
+                self.map_data[s_node]["y"] - self.current_y,
+                self.map_data[s_node]["x"] - self.current_x,
+            )
+            turn_rad = abs(math.atan2(math.sin(ang - self.current_yaw), math.cos(ang - self.current_yaw)))
+            return d_to_s + 0.65 * turn_rad
+
+        def _evaluate_candidates(cand_list, max_eval=None):
             nonlocal best_score, best_path, best_start
-            for d_to_s, s_node in cand_list:
+            if max_eval is None:
+                max_eval = 4 if len(self.map_data) > 1000 else 8
+            ordered = sorted(cand_list, key=_cand_priority)
+            for idx, (d_to_s, s_node) in enumerate(ordered):
+                if idx >= max_eval:
+                    break
                 tested_nodes.add(s_node)
                 path = self.calculate_dijkstra_avoiding(
                     s_node, target_node, blocked_nodes, blocked_edges, obstacle_centers=obstacle_centers
@@ -2117,6 +2274,7 @@ class RouteRunner(Node):
         self._yield_resume_time = None
         self._yield_resume_pos = None
         self._obstacle_blocking_path = False
+        self._corridor_obs_persist_ticks = 0
         self._stuck_counter = 0
         self._prev_heading_err = None
         self._is_pivoting = False
@@ -2280,6 +2438,90 @@ class RouteRunner(Node):
             ros_path.poses.append(pose)
         self.path_pub.publish(ros_path)
 
+    def _compute_path_curvature_preview(self, start_idx: int, preview_dist: float):
+        """Compute max Menger curvature (1/m) and cumulative heading change (rad) over preview_dist."""
+        n_pts = len(self.path_plan)
+        if n_pts < 2:
+            return 0.0, 0.0
+
+        idx0 = max(0, min(int(start_idx), n_pts - 1))
+        target_arc = max(0.05, float(preview_dist))
+
+        raw_pts = [(float(self.path_plan[idx0][0]), float(self.path_plan[idx0][1]))]
+        arc = 0.0
+        for i in range(idx0, n_pts - 1):
+            x1, y1 = float(self.path_plan[i][0]), float(self.path_plan[i][1])
+            x2, y2 = float(self.path_plan[i + 1][0]), float(self.path_plan[i + 1][1])
+            seg = math.hypot(x2 - x1, y2 - y1)
+            if seg >= 0.04 or i == n_pts - 2:
+                if math.hypot(x2 - raw_pts[-1][0], y2 - raw_pts[-1][1]) >= 0.04:
+                    raw_pts.append((x2, y2))
+            arc += seg
+            if arc >= target_arc and len(raw_pts) >= 3:
+                break
+
+        if len(raw_pts) < 2:
+            return 0.0, 0.0
+
+        # Resample/decimate preview polyline at >= 0.32 m chord spacing while keeping start & endpoint.
+        chord_min = 0.32
+        pts = [raw_pts[0]]
+        for p in raw_pts[1:-1]:
+            if math.hypot(p[0] - pts[-1][0], p[1] - pts[-1][1]) >= chord_min:
+                pts.append(p)
+        end_pt = raw_pts[-1]
+        end_dist = math.hypot(end_pt[0] - pts[-1][0], end_pt[1] - pts[-1][1])
+        if end_dist >= 0.16 or len(pts) == 1:
+            if end_dist > 1e-4:
+                pts.append(end_pt)
+        elif len(pts) >= 3:
+            pts[-1] = end_pt
+
+        # Fallback to available endpoints if the preview window is shorter than two chords.
+        if len(pts) < 3 and len(raw_pts) >= 3:
+            pts = [raw_pts[0]]
+            for p in raw_pts[1:-1]:
+                if math.hypot(p[0] - pts[-1][0], p[1] - pts[-1][1]) >= 0.16:
+                    pts.append(p)
+            end_dist = math.hypot(end_pt[0] - pts[-1][0], end_pt[1] - pts[-1][1])
+            if end_dist > 1e-4:
+                pts.append(end_pt)
+            if len(pts) < 3:
+                pts = [raw_pts[0], raw_pts[len(raw_pts) // 2], raw_pts[-1]]
+
+        if len(pts) < 2:
+            return 0.0, 0.0
+
+        dpsi_preview = 0.0
+        prev_th = None
+        for i in range(len(pts) - 1):
+            dx = pts[i + 1][0] - pts[i][0]
+            dy = pts[i + 1][1] - pts[i][1]
+            if dx * dx + dy * dy <= 1e-8:
+                continue
+            th = math.atan2(dy, dx)
+            if prev_th is not None:
+                dpsi_preview += abs(math.atan2(math.sin(th - prev_th), math.cos(th - prev_th)))
+            prev_th = th
+
+        kappa_preview = 0.0
+        if len(pts) >= 3:
+            for i in range(1, len(pts) - 1):
+                ax, ay = pts[i - 1]
+                bx, by = pts[i]
+                cx, cy = pts[i + 1]
+                a = math.hypot(bx - ax, by - ay)
+                b = math.hypot(cx - bx, cy - by)
+                c = math.hypot(cx - ax, cy - ay)
+                denom = a * b * c
+                if a > 1e-3 and b > 1e-3 and c > 1e-3 and denom > 1e-9:
+                    twice_area = abs((bx - ax) * (cy - ay) - (by - ay) * (cx - ax))
+                    kappa = (2.0 * twice_area) / denom
+                    if kappa > kappa_preview:
+                        kappa_preview = kappa
+
+        return float(kappa_preview), float(dpsi_preview)
+
     def get_lookahead_target(self, lookahead_dist=1.2):
         """Finds target point along path arc-length while guarding against skipping across a loop onto a return leg."""
         n_pts = len(self.path_plan)
@@ -2353,17 +2595,21 @@ class RouteRunner(Node):
 
     def check_proximity_and_clearance(self):
         """Calculates minimum obstacle distance in front (with lateral chassis proximity) and rear body arcs."""
-        if len(self.obstacles) == 0:
+        local_pts = getattr(self, "_latest_prox_local", None)
+        local_stamp = float(getattr(self, "_latest_scan_stamp_wall", 0.0) or 0.0)
+        if local_pts is not None and len(local_pts) > 0 and (time.monotonic() - local_stamp) < 0.5:
+            x_rel = local_pts[:, 0]
+            y_rel = local_pts[:, 1]
+        elif len(self.obstacles) > 0:
+            c_yaw = math.cos(self.current_yaw)
+            s_yaw = math.sin(self.current_yaw)
+            dx = self.obstacles[:, 0] - self.current_x
+            dy = self.obstacles[:, 1] - self.current_y
+            x_rel = dx * c_yaw + dy * s_yaw
+            y_rel = -dx * s_yaw + dy * c_yaw
+        else:
             return 99.0, 99.0
 
-        c_yaw = math.cos(self.current_yaw)
-        s_yaw = math.sin(self.current_yaw)
-
-        dx = self.obstacles[:, 0] - self.current_x
-        dy = self.obstacles[:, 1] - self.current_y
-
-        x_rel = dx * c_yaw + dy * s_yaw
-        y_rel = -dx * s_yaw + dy * c_yaw
         dist = np.sqrt(x_rel**2 + y_rel**2)
 
         # True URDF base_link radius is 0.11m (0.115m self-masking); check forward wedge & close lateral chassis shoulders
@@ -2374,10 +2620,10 @@ class RouteRunner(Node):
         front_mask = not_chassis & (front_corridor | front_lateral) & (dist < 6.0)
         d_front = float(np.partition(dist[front_mask], 1)[1]) if np.count_nonzero(front_mask) >= 2 else 99.0
 
-        # Rear swept body corridor: check obstacles directly behind chassis
+        # Rear swept body corridor: require >=2 points to reject single-beam spurious rear returns
         rear_lat_limit = np.maximum(0.165, -x_rel * 0.577)
         rear_mask = not_chassis & (x_rel < -0.115) & (np.abs(y_rel) < rear_lat_limit) & (dist < 6.0)
-        d_rear = float(np.min(dist[rear_mask])) if np.any(rear_mask) else 99.0
+        d_rear = float(np.partition(dist[rear_mask], 1)[1]) if np.count_nonzero(rear_mask) >= 2 else 99.0
 
         return d_front, d_rear
 
@@ -2390,8 +2636,8 @@ class RouteRunner(Node):
             return None
 
         # Only consider unmapped obstacles so known static room walls don't cause start-node reroute loops
-        if self.static_wall_mask is not None:
-            unmapped_mask = np.array([not self.is_near_static_wall(p[0], p[1]) for p in self.obstacles], dtype=bool)
+        if self.static_wall_mask is not None or self._static_wall_edt is not None:
+            unmapped_mask = self._unmapped_mask(self.obstacles)
             cand_indices = np.where(unmapped_mask)[0]
             cand_obstacles = self.obstacles[cand_indices]
         else:
@@ -2482,7 +2728,7 @@ class RouteRunner(Node):
 
         ox = float(np.mean(cluster_pts[:, 0]))
         oy = float(np.mean(cluster_pts[:, 1]))
-        if self.static_wall_mask is not None and self.is_near_static_wall(ox, oy, margin_m=0.18):
+        if self.static_wall_mask is not None and self.is_near_static_wall(ox, oy):
             return None
         min_dist_to_robot = math.hypot(ox - self.current_x, oy - self.current_y)
 
@@ -2745,6 +2991,7 @@ class RouteRunner(Node):
             'created_time': now,
             'side': chosen_side,
         }
+        self._corridor_obs_persist_ticks = 0
         self._reroute_cooldown_time = now + 1.5
         self.publish_active_path()
         self.get_logger().info(
@@ -2829,37 +3076,47 @@ class RouteRunner(Node):
         distances = {node: float('infinity') for node in self.map_data}
         distances[start_node] = 0.0
         previous_nodes = {node: None for node in self.map_data}
-        pq = [(0.0, start_node)]
+        use_astar = len(self.map_data) > 50
+        t_x = self.map_data[target_node]["x"]
+        t_y = self.map_data[target_node]["y"]
+        h0 = math.hypot(t_x - self.map_data[start_node]["x"], t_y - self.map_data[start_node]["y"]) if use_astar else 0.0
+        pq = [(h0, 0.0, start_node)]
+        has_blocked_edges = bool(blocked_edges)
+        has_blocked_nodes = bool(blocked_nodes)
 
         while pq:
-            current_distance, current_node = heapq.heappop(pq)
+            _, current_distance, current_node = heapq.heappop(pq)
             if current_node == target_node:
                 break
             if current_distance > distances[current_node]:
                 continue
-            u_x = self.map_data[current_node]["x"]
-            u_y = self.map_data[current_node]["y"]
-            for edge in self.map_data[current_node]["edges"]:
+            u_data = self.map_data[current_node]
+            u_x = u_data["x"]
+            u_y = u_data["y"]
+            for edge in u_data["edges"]:
                 neighbor = edge["to_node"]
-                if neighbor in blocked_nodes:
+                if has_blocked_nodes and neighbor in blocked_nodes:
                     continue
-                e_pair = (min(current_node, neighbor), max(current_node, neighbor))
-                if (
-                    e_pair in blocked_edges
-                    or (current_node, neighbor) in blocked_edges
-                    or (neighbor, current_node) in blocked_edges
-                ):
-                    continue
+                if has_blocked_edges:
+                    e_pair = (current_node, neighbor) if current_node < neighbor else (neighbor, current_node)
+                    if (
+                        e_pair in blocked_edges
+                        or (current_node, neighbor) in blocked_edges
+                        or (neighbor, current_node) in blocked_edges
+                    ):
+                        continue
                 weight = self._effective_edge_weight(current_node, edge, now)
-                if obs_centers and neighbor in self.map_data:
+                n_data = self.map_data.get(neighbor)
+                if obs_centers and n_data is not None:
                     weight += self._compute_obstacle_edge_penalty(
-                        u_x, u_y, self.map_data[neighbor]["x"], self.map_data[neighbor]["y"], centers=obs_centers
+                        u_x, u_y, n_data["x"], n_data["y"], centers=obs_centers
                     )
                 distance = current_distance + weight
                 if distance < distances[neighbor]:
                     distances[neighbor] = distance
                     previous_nodes[neighbor] = current_node
-                    heapq.heappush(pq, (distance, neighbor))
+                    h = math.hypot(t_x - n_data["x"], t_y - n_data["y"]) if (use_astar and n_data is not None) else 0.0
+                    heapq.heappush(pq, (distance + h, distance, neighbor))
 
         path = []
         current = target_node
@@ -2892,7 +3149,7 @@ class RouteRunner(Node):
         r_clamped = max(0.28, min(0.36, r_safe))
         self._record_obstacle_memory(ox, oy, r_clamped, ttl=30.0, now=now)
 
-        unmapped_obs = (self.static_wall_mask is None) or (not self.is_near_static_wall(ox, oy, margin_m=0.18))
+        unmapped_obs = (self.static_wall_mask is None) or (not self.is_near_static_wall(ox, oy))
         goal_obs_blocked = unmapped_obs and self._is_final_goal_obstructed(ox, oy, thresh=0.28)
 
         for safe_radius in [r_clamped, 0.28]:
@@ -2956,6 +3213,7 @@ class RouteRunner(Node):
                 self._reroute_cooldown_time = now + 3.5  # Lock path for 3.5s to prevent flip-flopping
                 self._last_reroute_time = now
                 self.active_detour = None
+                self._corridor_obs_persist_ticks = 0
                 self._swerve_bias = 0.0
                 self._swerve_lock_ticks = 0
                 self.publish_active_path()
@@ -3036,6 +3294,7 @@ class RouteRunner(Node):
         """Dynamically penalizes the blockage and computes an alternate connected node path."""
         now = self._now_sec()
         self.active_detour = None
+        self._corridor_obs_persist_ticks = 0
         self._record_online_edge_congestion()
 
         # Clean expired hazard memory
@@ -3135,7 +3394,7 @@ class RouteRunner(Node):
                         blocked_nodes.add(nid)
         if ox is not None and oy is not None:
             self._record_obstacle_memory(ox, oy, 0.34, ttl=30.0, now=now)
-            unmapped_obs = (self.static_wall_mask is None) or (not self.is_near_static_wall(ox, oy, margin_m=0.18))
+            unmapped_obs = (self.static_wall_mask is None) or (not self.is_near_static_wall(ox, oy))
             goal_obs_blocked = unmapped_obs and self._is_final_goal_obstructed(ox, oy, thresh=0.28)
             for nid, data in self.map_data.items():
                 if math.hypot(data["x"] - ox, data["y"] - oy) < 0.34:
@@ -3188,7 +3447,7 @@ class RouteRunner(Node):
             unmapped_obs = (
                 ox is not None
                 and oy is not None
-                and ((self.static_wall_mask is None) or (not self.is_near_static_wall(ox, oy, margin_m=0.18)))
+                and ((self.static_wall_mask is None) or (not self.is_near_static_wall(ox, oy)))
             )
             d_obs_direct = (
                 self._dist_point_to_segment(ox, oy, self.current_x, self.current_y, self.final_goal_x, self.final_goal_y)
@@ -3238,7 +3497,7 @@ class RouteRunner(Node):
         unmapped_near_goal = (
             ox is not None
             and oy is not None
-            and ((self.static_wall_mask is None) or (not self.is_near_static_wall(ox, oy, margin_m=0.18)))
+            and ((self.static_wall_mask is None) or (not self.is_near_static_wall(ox, oy)))
         )
         near_goal_obs_blocked = (
             self.final_goal_x is not None
@@ -3363,13 +3622,15 @@ class RouteRunner(Node):
                 if np.any(front_mask):
                     cand_pts = self.obstacles[front_mask]
                     cand_dists = np.sqrt(x_rel[front_mask]**2 + y_rel[front_mask]**2)
-                    if self.static_wall_mask is not None:
-                        unmapped = np.array([not self.is_near_static_wall(p[0], p[1]) for p in cand_pts], dtype=bool)
+                    if self.static_wall_mask is not None or self._static_wall_edt is not None:
+                        unmapped = self._unmapped_mask(cand_pts)
                         cand_pts = cand_pts[unmapped]
                         cand_dists = cand_dists[unmapped]
-                    if len(cand_pts) > 0:
+                    if len(cand_pts) >= 2:
                         closest_idx = int(np.argmin(cand_dists))
-                        hazard_pt = (float(cand_pts[closest_idx, 0]), float(cand_pts[closest_idx, 1]))
+                        cand_hp = cand_pts[closest_idx]
+                        if int(np.count_nonzero(np.linalg.norm(cand_pts - cand_hp, axis=-1) < 0.25)) >= 2:
+                            hazard_pt = (float(cand_hp[0]), float(cand_hp[1]))
 
             if hazard_pt is not None:
                 self.hazard_zones.append({
@@ -3826,6 +4087,7 @@ class RouteRunner(Node):
             self._slip_anchor_odom = None
             self._slip_anchor_scan = None
             self._slip_strikes = 0
+            self._corridor_obs_persist_ticks = 0
             self._reset_ml_drift_state(restore_limits=True, clear_alert=False)
             self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=False)
             self._restore_nominal_mppi_params()
@@ -3859,31 +4121,23 @@ class RouteRunner(Node):
                 self._proximity_escape_times = []
                 self._proximity_escape_anchor = None
 
-        # Check critical proximity immediately (before path following)
-        d_front, d_rear = self.check_proximity_and_clearance()
-        # When following an active detour around the obstacle, the robot intentionally skirts close to R_safe;
-        # only engage emergency reverse if distance is critically inside the physical chassis contact zone (< 0.17m).
-        proximity_limit = 0.17 if (self.active_detour is not None) else self.critical_proximity
-        if d_front < proximity_limit:
-            self.get_logger().warn(
-                f"[BRAIN: PROXIMITY_ESCAPE] Critical front proximity ({d_front:.2f}m < {proximity_limit:.2f}m)! "
-                f"Halting forward motion and engaging Active Reverse Escape..."
-            )
-            self.active_detour = None
-            self._execute_recovery()
-            return
-
         if not self.path_plan:
+            d_front, d_rear = self.check_proximity_and_clearance()
+            if d_front < self.critical_proximity:
+                self.active_detour = None
+                self._execute_recovery()
+                return
             self._stop_robot()
             return
 
-        # Check final destination
+        # Check final destination BEFORE PROXIMITY_ESCAPE so an arrived robot stops cleanly
         final_x, final_y, _ = self.path_plan[-1]
         dist_to_final = math.sqrt((final_x - self.current_x)**2 + (final_y - self.current_y)**2)
         if dist_to_final < self.goal_arrival_tolerance:
             self._stop_robot()
             self.state = "IDLE"
             self.active_detour = None
+            self._corridor_obs_persist_ticks = 0
             self.yield_start_time = None
             self._yield_clear_ticks = 0
             self._yield_resume_time = None
@@ -3917,18 +4171,36 @@ class RouteRunner(Node):
                 self.mission_current = 0
             return
 
+        # Check critical proximity immediately before path following
+        d_front, d_rear = self.check_proximity_and_clearance()
+        # When following an active detour around the obstacle, the robot intentionally skirts close to R_safe;
+        # only engage emergency reverse if distance is critically inside the physical chassis contact zone (< 0.17m).
+        proximity_limit = 0.17 if (self.active_detour is not None) else self.critical_proximity
+        if d_front < proximity_limit:
+            self.get_logger().warn(
+                f"[BRAIN: PROXIMITY_ESCAPE] Critical front proximity ({d_front:.2f}m < {proximity_limit:.2f}m)! "
+                f"Halting forward motion and engaging Active Reverse Escape..."
+            )
+            self.active_detour = None
+            self._corridor_obs_persist_ticks = 0
+            self._execute_recovery()
+            return
+
         # Detour status management
         if self.active_detour is not None:
             if self.current_target_index >= self.active_detour['rejoin_idx'] or (now - self.active_detour['created_time'] > 12.0):
                 self.get_logger().info("[BRAIN: DETOUR] Circumnavigation complete. Rejoined global roadmap.")
                 self.active_detour = None
+                self._corridor_obs_persist_ticks = 0
 
-        # Proactive ahead-of-path corridor scan: prefer local lateral bypass when passable before global replanning
+        # Proactive ahead-of-path corridor scan: require consecutive-tick persistence before detour/replan
         corridor_obs = self.get_corridor_obstacle_analysis(lookahead_horizon=1.2)
-        if corridor_obs is not None and dist_to_final > 0.35:
-            if not corridor_obs.get('is_dynamic', False):
+        persist_thresh = max(4, int(round(0.5 * self.control_rate_hz)))
+        if corridor_obs is not None and not corridor_obs.get('is_dynamic', False) and dist_to_final > 0.35:
+            self._corridor_obs_persist_ticks += 1
+            if self._corridor_obs_persist_ticks >= persist_thresh:
                 if self.active_detour is None and self._try_local_detour(corridor_obs, now):
-                    pass
+                    self._corridor_obs_persist_ticks = 0
                 elif (
                     self.active_detour is None
                     and now > self._reroute_cooldown_time
@@ -3942,9 +4214,34 @@ class RouteRunner(Node):
                         f"Re-planning route via connected roadmap nodes..."
                     )
                     self.replan_around_obstacle(ox, oy, r_safe=r_safe)
+                    self._corridor_obs_persist_ticks = 0
+        else:
+            self._corridor_obs_persist_ticks = 0
+
+        # Compute kinematic braking preview curvature and speed-scaled lookahead before target lookup
+        v_kin = max(abs(self.last_pub_v), self.cruise_linear_speed)
+        d_brake = (v_kin * v_kin) / (2.0 * max(0.05, self.decel_lim_v))
+        L_preview = float(np.clip(
+            self.preview_min_m + 1.5 * d_brake + 0.5 * v_kin * self.dt,
+            self.preview_min_m,
+            self.preview_max_m,
+        ))
+        kappa_preview, dpsi_preview = self._compute_path_curvature_preview(
+            self.current_target_index, L_preview
+        )
+        la_min = 0.35 if self.use_sim_time else 0.18
+        la_max = 1.05 if self.use_sim_time else 0.45
+        v_norm = min(1.0, max(0.0, abs(self.last_pub_v)) / max(1e-3, self._base_v_max))
+        la_scaled = la_min + (self.lookahead_dist - la_min) * (0.45 + 0.55 * v_norm)
+        if self._drift_derated or self._amcl_cov_derated:
+            la_scaled = min(la_scaled, self.lookahead_dist)
+        la_curv_scale = max(0.70, 1.0 / (1.0 + 0.20 * kappa_preview))
+        L_eff = float(np.clip(la_scaled * la_curv_scale, la_min, la_max))
+        self._last_eff_lookahead = L_eff
+        self._last_preview_curvature = kappa_preview
 
         # Get lookahead target
-        (target_x, target_y, target_theta), target_idx = self.get_lookahead_target(lookahead_dist=self.lookahead_dist)
+        (target_x, target_y, target_theta), target_idx = self.get_lookahead_target(lookahead_dist=L_eff)
 
         # Continuous Path Deviation Monitoring & Milestone Node Tracking
         cross_track_err = 0.0
@@ -4060,7 +4357,7 @@ class RouteRunner(Node):
         min_cpa = 99.0
         if len(self.dynamic_obstacles) > 0:
             check_n = min(12, self.horizon)
-            t_vec = np.arange(1, check_n + 1, dtype=np.float32) * self.dt
+            t_vec = np.arange(1, check_n + 1, dtype=np.float32) * self.mppi_dt
             nom_v = max(self.min_linear_speed, self._base_cruise_v * 0.7)
             ego_x = self.current_x + nom_v * math.cos(self.current_yaw) * t_vec
             ego_y = self.current_y + nom_v * math.sin(self.current_yaw) * t_vec
@@ -4080,6 +4377,9 @@ class RouteRunner(Node):
                 if cpa < min_cpa:
                     min_cpa = cpa
 
+        derated_now = bool(self._drift_derated or self._amcl_cov_derated)
+        self._sync_speed_derate()
+        tuned_snapshot = None
         if (
             self.enable_rl_mppi_tuner
             and self.mppi_tuner.loaded
@@ -4110,10 +4410,17 @@ class RouteRunner(Node):
                 base_w_heading=self._base_w_heading,
                 base_static_rep_dist=self._base_static_repulsive_dist,
                 base_static_w_rep=self._base_static_w_repulsive,
-                drift_derated=(self._drift_derated or self._amcl_cov_derated),
+                drift_derated=derated_now,
             )
-            self.cruise_linear_speed = tuned['cruise_linear_speed']
-            self.lookahead_dist = tuned['lookahead_dist']
+            tuned_cruise = min(float(tuned['cruise_linear_speed']), self.v_max)
+            if derated_now:
+                tuned_cruise = min(tuned_cruise, self._base_cruise_v * 0.65, self._base_v_max * 0.65)
+            self.cruise_linear_speed = max(0.0, tuned_cruise)
+            self.lookahead_dist = (
+                min(float(tuned['lookahead_dist']), max(0.18, self._base_lookahead_dist * 0.80))
+                if derated_now
+                else float(tuned['lookahead_dist'])
+            )
             self.w_heading = tuned['w_heading']
             self.static_repulsive_dist = tuned['static_rep_dist']
             self.static_w_repulsive = tuned['static_w_rep']
@@ -4121,35 +4428,17 @@ class RouteRunner(Node):
                 self.w_cross_track = min(self.w_cross_track_evasion, tuned['w_cross_track'])
             else:
                 self.w_cross_track = tuned['w_cross_track']
-
-            if (now - self._last_tuner_pub_time) >= 0.5:
-                self._last_tuner_pub_time = now
-                tuner_msg = String()
-                tuner_msg.data = json.dumps({
-                    "active": bool(tuned.get("active", True)),
-                    "model_type": self.mppi_tuner.model_type,
-                    "drift_derated": bool(self._drift_derated or self._amcl_cov_derated),
-                    "is_evading": bool(is_evading),
-                    "cruise_linear_speed": round(float(self.cruise_linear_speed), 4),
-                    "lookahead_dist": round(float(self.lookahead_dist), 4),
-                    "w_cross_track": round(float(self.w_cross_track), 4),
-                    "w_heading": round(float(self.w_heading), 4),
-                    "static_rep_dist": round(float(self.static_repulsive_dist), 4),
-                    "static_w_rep": round(float(self.static_w_repulsive), 4),
-                    "scales": [round(float(s), 4) for s in tuned.get("scales", [])],
-                    "infer_ms": round(float(tuned.get("infer_ms", 0.0)), 4),
-                })
-                self.mppi_tuner_pub.publish(tuner_msg)
+            tuned_snapshot = tuned
         else:
             self._restore_nominal_mppi_params(restore_cross_track=False)
 
         # --- MPPI Controller with Predictive Dynamic Rollout ---
-        # 1. Sample control sequences
-        # Goal approach velocity scaling: smooth deceleration as robot nears exact target coordinate
-        if dist_to_final < 0.35:
-            approach_scale = max(0.35, dist_to_final / 0.35)
+        # 1. Sample control sequences around continuous velocity envelope v_env
+        if dist_to_final < 0.45:
+            v_brake_goal = math.sqrt(2.0 * max(0.10, self.decel_lim_v * 0.8) * max(0.0, dist_to_final))
+            s_goal = float(np.clip(min(dist_to_final / 0.45, v_brake_goal / max(1e-3, self._base_v_max)), 0.0, 1.0))
         else:
-            approach_scale = 1.0
+            s_goal = 1.0
 
         # Predictive dynamic obstacle slowdown: only decelerate when predicted trajectory actually crosses near our path
         dyn_slowdown = 1.0
@@ -4159,7 +4448,7 @@ class RouteRunner(Node):
                 pred_traj = dob.get('pred_traj')
                 if pred_traj is not None and len(pred_traj) > 0:
                     check_n = min(12, len(pred_traj))
-                    t_vec = np.arange(1, check_n + 1, dtype=np.float32) * self.dt
+                    t_vec = np.arange(1, check_n + 1, dtype=np.float32) * self.mppi_dt
                     nom_v = max(self.min_linear_speed, self.cruise_linear_speed * 0.7)
                     ego_x = self.current_x + nom_v * math.cos(self.current_yaw) * t_vec
                     ego_y = self.current_y + nom_v * math.sin(self.current_yaw) * t_vec
@@ -4172,36 +4461,110 @@ class RouteRunner(Node):
                     if angle_diff < math.radians(55):
                         dyn_slowdown = min(dyn_slowdown, max(0.35, d_obs / 1.5))
 
-        # Heading-Velocity Coupling with Hysteresis Pivot Alignment:
-        # Align heading cleanly before accelerating so robot tracks path centerline & hits exact goal coordinates;
-        # next to tight corners/obstacles (< 0.26m front clearance), pivot in place above 28 deg instead of creeping forward.
-        abs_h_err = abs(heading_error)
-        heading_alignment = max(0.0, math.cos(heading_error))
+        # Open-space boost: smoothly scale cruise toward v_cap_active in wide, straight, clear aisles
+        v_cap_active = float(self.v_max)
+        v_cruise_active = float(min(v_cap_active, self.cruise_linear_speed))
+        min_lat_clear = min(left_clear, right_clear)
+        alpha_front = float(np.clip(
+            (d_front - 0.5 * self.open_front_clear_m) / max(1e-3, 0.5 * self.open_front_clear_m),
+            0.0, 1.0,
+        ))
+        alpha_lat = float(np.clip(
+            (min_lat_clear - 0.5 * self.open_lat_clear_m) / max(1e-3, 0.5 * self.open_lat_clear_m),
+            0.0, 1.0,
+        ))
+        alpha_curv = float(np.clip(
+            1.0 - max(0.0, kappa_preview - 0.30) / max(1e-3, self.open_curv_max - 0.30),
+            0.0, 1.0,
+        ))
+        if is_evading or obstacle_blocking_path or derated_now or dist_to_final < 0.60:
+            alpha_open = 0.0
+        else:
+            alpha_open = float(np.clip(alpha_front * alpha_lat * alpha_curv, 0.0, 1.0))
 
+        v_open = v_cruise_active + alpha_open * max(0.0, v_cap_active - v_cruise_active)
+
+        front_slow_start = max(self.critical_proximity + 0.35, 0.85 if self.use_sim_time else 0.55)
+        if d_front < front_slow_start:
+            s_front = float(np.clip(
+                0.30 + 0.70 * (d_front - self.critical_proximity) / max(1e-3, front_slow_start - self.critical_proximity),
+                0.30, 1.0,
+            ))
+        else:
+            s_front = 1.0
+        s_dyn = dyn_slowdown
+
+        # Heading-Velocity Coupling with Hysteresis Pivot Alignment:
+        # Pivot in place only for sharp/tight turns while taking moderate bends smoothly.
+        abs_h_err = abs(heading_error)
         close_corner_or_obs = (d_front < 0.26) or obstacle_blocking_path
         tight_pivot = (dist_to_final < 0.40) or close_corner_or_obs
-        pivot_enter = math.radians(28.0 if close_corner_or_obs else (32.0 if dist_to_final < 0.40 else 60.0))
-        pivot_exit = math.radians(15.0 if tight_pivot else 20.0)
+        pivot_enter = math.radians(self.pivot_enter_tight_deg if tight_pivot else self.pivot_enter_open_deg)
+        pivot_exit = math.radians(self.pivot_exit_tight_deg if tight_pivot else self.pivot_exit_open_deg)
         if self._is_pivoting:
             if abs_h_err <= pivot_exit:
                 self._is_pivoting = False
-        elif abs_h_err >= pivot_enter:
+        elif abs_h_err > pivot_enter:
             self._is_pivoting = True
 
         if self._is_pivoting:
-            corner_scale = 0.0  # Pure in-place alignment pivot
+            corner_scale = 0.0
+            f_turn = 0.0
+            v_probe = 0.0
+            v_env = 0.0
         else:
-            corner_denom = math.radians(42.0 if tight_pivot else 55.0)
-            frac = min(1.0, abs_h_err / corner_denom)
-            corner_scale = 0.45 + 0.55 * 0.5 * (1.0 + math.cos(math.pi * frac))
+            turn_denom = max(math.radians(20.0), pivot_enter)
+            frac = min(1.0, abs_h_err / turn_denom)
+            f_turn = 0.35 + 0.65 * 0.5 * (1.0 + math.cos(math.pi * frac))
+            corner_scale = f_turn
+            v_kappa = min(
+                math.sqrt(max(1e-4, self.lat_accel_max) / max(kappa_preview, 1e-3)),
+                0.85 * self.w_max / max(kappa_preview, 1e-3),
+            )
+            v_probe = float(np.clip(min(v_open * f_turn * s_front * s_goal * s_dyn, v_kappa), 0.0, self.v_max))
+            if (
+                not is_yielding_hold
+                and dist_to_final >= 0.12
+                and v_open > 1e-6
+                and self.v_max > 0.0
+            ):
+                v_probe = max(v_probe, min(self.min_linear_speed, self.v_max))
+            v_env = 0.0 if is_yielding_hold else v_probe
 
-        base_v = self.cruise_linear_speed * (heading_alignment ** 1.5) * corner_scale * approach_scale * dyn_slowdown
-        v_mean = 0.0 if corner_scale == 0.0 else max(self.min_linear_speed, base_v)
+        self._last_open_space_alpha = alpha_open
+        self._last_v_env = v_env
+
+        if tuned_snapshot is not None and (now - self._last_tuner_pub_time) >= 0.5:
+            self._last_tuner_pub_time = now
+            tuner_msg = String()
+            tuner_msg.data = json.dumps({
+                "active": bool(tuned_snapshot.get("active", True)),
+                "model_type": self.mppi_tuner.model_type,
+                "drift_derated": bool(derated_now),
+                "is_evading": bool(is_evading),
+                "cruise_linear_speed": round(float(self.cruise_linear_speed), 4),
+                "lookahead_dist": round(float(self.lookahead_dist), 4),
+                "w_cross_track": round(float(self.w_cross_track), 4),
+                "w_heading": round(float(self.w_heading), 4),
+                "static_rep_dist": round(float(self.static_repulsive_dist), 4),
+                "static_w_rep": round(float(self.static_w_repulsive), 4),
+                "scales": [round(float(s), 4) for s in tuned_snapshot.get("scales", [])],
+                "infer_ms": round(float(tuned_snapshot.get("infer_ms", 0.0)), 4),
+                "speed_cap_ratio": round(float(self.speed_cap_ratio), 4),
+                "v_cap_active": round(float(v_cap_active), 4),
+                "v_env": round(float(v_env), 4),
+                "open_space_alpha": round(float(alpha_open), 4),
+                "preview_curvature": round(float(kappa_preview), 4),
+                "eff_lookahead_dist": round(float(L_eff), 4),
+            })
+            self.mppi_tuner_pub.publish(tuner_msg)
+
+        v_mean = v_env
 
         if is_yielding_hold:
-            # Evaluate deterministic zero-noise nominal trajectory while holding in YIELDING so random
-            # MPPI sampling noise cannot accidentally clear all_colliding.
-            v_seq = np.full((self.num_samples, self.horizon), v_mean)
+            # Evaluate deterministic zero-noise forward probe trajectory while holding in YIELDING so random
+            # MPPI sampling noise cannot accidentally clear all_colliding, and hysteresis checks forward clearance.
+            v_seq = np.full((self.num_samples, self.horizon), v_probe)
         elif self._is_pivoting:
             v_seq = np.zeros((self.num_samples, self.horizon))
         else:
@@ -4229,7 +4592,7 @@ class RouteRunner(Node):
                 pred_traj = nearest.get('pred_traj')
                 if pred_traj is not None and len(pred_traj) > 0:
                     check_n = min(10, len(pred_traj))
-                    t_vec = (np.arange(1, check_n + 1, dtype=np.float32) * self.dt)
+                    t_vec = (np.arange(1, check_n + 1, dtype=np.float32) * self.mppi_dt)
                     ego_x = self.current_x + v_mean * math.cos(self.current_yaw) * t_vec
                     ego_y = self.current_y + v_mean * math.sin(self.current_yaw) * t_vec
                     cpa_dists = np.hypot(pred_traj[:check_n, 0] - ego_x, pred_traj[:check_n, 1] - ego_y)
@@ -4293,21 +4656,29 @@ class RouteRunner(Node):
                 w_noise[:, t] = rho_w * w_noise[:, t - 1] + rho_scale * w_eps[:, t]
             w_seq = w_mean + w_noise
             w_seq[0, :] = w_mean
-        v_seq = np.clip(v_seq, self.v_min, self.v_max)
+        v_seq = np.clip(v_seq, 0.0, self.v_max)
         w_seq = np.clip(w_seq, -self.w_max, self.w_max)
 
-        # 2. Rollout AGV Trajectories
+        # 2. Rollout AGV Trajectories (using fixed 0.1s mppi_dt)
         x_rollout = np.full((self.num_samples, self.horizon), self.current_x)
         y_rollout = np.full((self.num_samples, self.horizon), self.current_y)
         yaw_rollout = np.full((self.num_samples, self.horizon), self.current_yaw)
 
         for t in range(1, self.horizon):
-            yaw_rollout[:, t] = yaw_rollout[:, t-1] + w_seq[:, t-1] * self.dt
-            x_rollout[:, t] = x_rollout[:, t-1] + v_seq[:, t-1] * np.cos(yaw_rollout[:, t-1]) * self.dt
-            y_rollout[:, t] = y_rollout[:, t-1] + v_seq[:, t-1] * np.sin(yaw_rollout[:, t-1]) * self.dt
+            yaw_rollout[:, t] = yaw_rollout[:, t-1] + w_seq[:, t-1] * self.mppi_dt
+            x_rollout[:, t] = x_rollout[:, t-1] + v_seq[:, t-1] * np.cos(yaw_rollout[:, t-1]) * self.mppi_dt
+            y_rollout[:, t] = y_rollout[:, t-1] + v_seq[:, t-1] * np.sin(yaw_rollout[:, t-1]) * self.mppi_dt
 
         # 3. Evaluate Costs
         costs = np.zeros(self.num_samples)
+
+        # Velocity tracking cost J_vel against target envelope v_env (with asymmetric overshoot penalty)
+        if self.horizon > 1:
+            v_err = v_seq[:, :-1] - v_env
+        else:
+            v_err = v_seq - v_env
+        v_over = np.maximum(0.0, v_err)
+        costs += self.w_vel * np.mean(v_err * v_err, axis=1) + self.w_vel_overshoot * np.mean(v_over * v_over, axis=1)
 
         # Terminal distance cost
         terminal_dists = np.sqrt((x_rollout[:, -1] - target_x)**2 + (y_rollout[:, -1] - target_y)**2)
@@ -4334,7 +4705,7 @@ class RouteRunner(Node):
         # Collision & Uncertainty-Aware Repulsion from Dynamic Moving Obstacles (Kalman-NN 1-2s Rollout)
         if len(self.dynamic_obstacles) > 0:
             rollout_xy = np.stack([x_rollout, y_rollout], axis=-1)  # (K, T, 2)
-            t_vec = (np.arange(1, self.horizon + 1, dtype=np.float32) * self.dt)[:, None]
+            t_vec = (np.arange(1, self.horizon + 1, dtype=np.float32) * self.mppi_dt)[:, None]
             for dyn_obs in self.dynamic_obstacles:
                 obs_pos = np.asarray(dyn_obs['pos'], dtype=np.float32)
                 obs_vel = np.asarray(dyn_obs['vel'], dtype=np.float32)
@@ -4397,8 +4768,8 @@ class RouteRunner(Node):
             if len(near_obs) > 0:
                 # Apply +0.05m collision hysteresis on unmapped static obstacles when holding YIELDING
                 if is_yielding_hold:
-                    if self.static_wall_mask is not None:
-                        unmapped_imm = np.array([not self.is_near_static_wall(p[0], p[1]) for p in near_obs], dtype=bool)
+                    if self.static_wall_mask is not None or self._static_wall_edt is not None:
+                        unmapped_imm = self._unmapped_mask(near_obs)
                     else:
                         unmapped_imm = np.ones(len(near_obs), dtype=bool)
                     col_r_imm = np.where(unmapped_imm, self.collision_radius + 0.05, self.collision_radius)
@@ -4588,11 +4959,22 @@ class RouteRunner(Node):
         optimal_v = float(np.sum(weights * v_seq[:, 0]))
         optimal_w = float(np.sum(weights * w_seq[:, 0]))
 
-        # Deterministic obstacle-gated P final docking (eliminates MPPI sampling jitter < 0.22m)
-        min_obs_dock = (
-            float(np.min(np.linalg.norm(self.obstacles - np.array([self.current_x, self.current_y]), axis=-1)))
-            if len(self.obstacles) > 0 else 99.0
-        )
+        # Bypass clipped-Gaussian attenuation during pure in-place pivots so robot turns at full calibrated rate
+        if self._is_pivoting and corner_scale == 0.0 and not is_yielding_hold and not is_evading:
+            optimal_v = 0.0
+            optimal_w = w_mean
+
+        # Deterministic obstacle-gated P final docking (check unmapped obstacles so mapped walls don't block docking)
+        if len(self.obstacles) > 0:
+            dock_pts = self.obstacles[self._unmapped_mask(self.obstacles)] if (
+                self.static_wall_mask is not None or self._static_wall_edt is not None
+            ) else self.obstacles
+            min_obs_dock = (
+                float(np.min(np.linalg.norm(dock_pts - np.array([self.current_x, self.current_y]), axis=-1)))
+                if len(dock_pts) > 0 else 99.0
+            )
+        else:
+            min_obs_dock = 99.0
         if (
             self.state == "NAVIGATING"
             and dist_to_final < 0.22
@@ -4618,7 +5000,7 @@ class RouteRunner(Node):
                     w_dock = math.copysign(0.24, dock_err)
                 optimal_w = float(np.clip(w_dock, -self.w_max, self.w_max))
             else:
-                dock_v = max(self.min_linear_speed, min(self.cruise_linear_speed * 0.65, 0.8 * dist_to_final))
+                dock_v = min(self.v_max, self.cruise_linear_speed * 0.65, 0.8 * dist_to_final)
                 optimal_v = float(np.clip(dock_v * (max(0.0, math.cos(dock_err)) ** 1.5), 0.0, self.v_max))
                 optimal_w = float(np.clip(self.kp_heading * dock_err, -self.w_max * 0.70, self.w_max * 0.70))
 
@@ -4662,8 +5044,8 @@ class RouteRunner(Node):
                 heading_err_abs = abs(heading_error)
                 heading_progress = False
                 if self._prev_heading_err is not None:
-                    # Heading error is actively reducing (~0.45 deg per tick)
-                    heading_progress = (heading_err_abs < self._prev_heading_err - 0.008)
+                    # Heading error is actively reducing (~0.08 rad/s)
+                    heading_progress = (heading_err_abs < self._prev_heading_err - 0.08 * self.dt)
                 self._prev_heading_err = heading_err_abs
 
                 if is_turning_in_place and heading_progress:
@@ -4700,31 +5082,48 @@ class RouteRunner(Node):
         self.last_target_v = target_v
         self.last_target_w = target_w
 
-        # 2. Acceleration / Deceleration Slew-Rate Limiting for smooth physical motion
-        dv = target_v - self.last_cmd_v
-        if dv > 0.0:
-            max_dv = self.accel_lim_v * self.dt
-            cmd_v = self.last_cmd_v + min(dv, max_dv)
+        # 2. Jerk-limited S-curve (or fallback linear slew) filtering for smooth physical motion
+        if self.enable_scurve:
+            if (
+                abs(self.last_cmd_v - self._scurve_synced_v) > 1e-9
+                or abs(self.last_cmd_w - self._scurve_synced_w) > 1e-9
+            ):
+                self._scurve_filter.reset(self.last_cmd_v, self.last_cmd_w)
+                self.last_pub_v = self.last_cmd_v
+                self.last_pub_w = self.last_cmd_w
+            self._update_scurve_limits()
+            slew_v, slew_w = self._scurve_filter.step(target_v, target_w, self.dt, bypass=False)
+            slew_v = float(np.clip(slew_v, self.v_min, self.v_max))
+            slew_w = float(np.clip(slew_w, -self.w_max, self.w_max))
         else:
-            max_dv = self.decel_lim_v * self.dt
-            cmd_v = self.last_cmd_v + max(dv, -max_dv)
+            dv = target_v - self.last_cmd_v
+            if dv > 0.0:
+                max_dv = self.accel_lim_v * self.dt
+                cmd_v = self.last_cmd_v + min(dv, max_dv)
+            else:
+                max_dv = self.decel_lim_v * self.dt
+                cmd_v = self.last_cmd_v + max(dv, -max_dv)
 
-        dw = target_w - self.last_cmd_w
-        max_dw = self.accel_lim_w * self.dt
-        cmd_w = self.last_cmd_w + float(np.clip(dw, -max_dw, max_dw))
+            dw = target_w - self.last_cmd_w
+            max_dw = self.accel_lim_w * self.dt
+            cmd_w = self.last_cmd_w + float(np.clip(dw, -max_dw, max_dw))
 
-        # Clamp continuous slew-limited commands within physical limits
-        slew_v = float(np.clip(cmd_v, self.v_min, self.v_max))
-        slew_w = float(np.clip(cmd_w, -self.w_max, self.w_max))
+            slew_v = float(np.clip(cmd_v, self.v_min, self.v_max))
+            slew_w = float(np.clip(cmd_w, -self.w_max, self.w_max))
 
-        # Store un-clamped slew state so minimum-pivot deadband never ratchets sign reversals
+        # Store slew state
         self.last_cmd_v = slew_v
         self.last_cmd_w = slew_w
+        self._scurve_synced_v = slew_v
+        self._scurve_synced_w = slew_w
 
-        # Motor Deadband & Breakaway Protection applied only to the published command:
+        # Motor Deadband & Breakaway Protection applied to published command:
+        # maintain >= min_linear_speed while actively navigating (dist_to_final >= 0.12 and target_v > 0.012),
+        # and allow smooth taper to 0.0 when stopping/docking or pivoting.
         pub_v = slew_v
         pub_w = slew_w
-        if self._is_pivoting or (abs(pub_w) > 0.06 and pub_v < 0.03):
+        min_move_v = min(self.v_max, self.min_linear_speed)
+        if self._is_pivoting:
             pub_v = 0.0
             if abs(target_w) > 0.04 and (target_w * pub_w) < 0.0:
                 # Decelerating through zero to reverse turn direction: pause briefly instead of pushing wrong way
@@ -4733,10 +5132,19 @@ class RouteRunner(Node):
                 pub_w = math.copysign(0.22, pub_w)
             elif abs(pub_w) <= 0.04:
                 pub_w = 0.0
-        elif pub_v > 0.015 and pub_v < self.min_linear_speed:
-            # Forward motion: snap to minimum reliable moving speed
-            pub_v = self.min_linear_speed
-        elif abs(pub_v) <= 0.015:
+        elif (
+            target_v > 0.012
+            and dist_to_final >= 0.12
+            and pub_v > 0.005
+            and pub_v < min_move_v
+        ):
+            pub_v = min_move_v
+            if self.enable_scurve:
+                self._scurve_filter.v_state.pos_v = pub_v
+                self._scurve_filter.v_state.acc = 0.0
+            self.last_cmd_v = pub_v
+            self._scurve_synced_v = pub_v
+        elif abs(pub_v) <= 0.005:
             pub_v = 0.0
 
         # Clamp sub-0.005 m/s wheel targets cleanly to zero (URDF wheel_separation L = 0.240m)

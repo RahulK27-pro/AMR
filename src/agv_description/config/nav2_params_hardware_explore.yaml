@@ -42,11 +42,11 @@ controller_server:
       time_steps: 20
       model_dt: 0.10
       batch_size: 400
-      vx_std: 0.07
+      vx_std: 0.09
       vy_std: 0.0
       wz_std: 0.22
-      vx_max: 0.14
-      vx_min: -0.07
+      vx_max: 0.196
+      vx_min: -0.098
       vy_max: 0.0
       wz_max: 0.45
       iteration_count: 1
@@ -62,7 +62,7 @@ controller_server:
         cost_weight: 4.0
       CostCritic:
         cost_power: 1
-        cost_weight: 14.0
+        cost_weight: 18.0
       GoalCritic:
         cost_power: 1
         cost_weight: 5.0
@@ -73,7 +73,7 @@ controller_server:
         threshold_to_consider: 0.5
       PathAlignCritic:
         cost_power: 1
-        cost_weight: 5.0
+        cost_weight: 8.0
         max_heuristic_cost: 0.1
       PathFollowCritic:
         cost_power: 1
@@ -81,13 +81,13 @@ controller_server:
         offset_from_furthest: 8
       PathAngleCritic:
         cost_power: 1
-        cost_weight: 2.0
+        cost_weight: 4.5
       PreferForwardCritic:
         cost_power: 1
-        cost_weight: 2.0
+        cost_weight: 3.5
       TwirlingCritic:
         cost_power: 1
-        cost_weight: 1.5
+        cost_weight: 3.0
 
 local_costmap:
   local_costmap:
@@ -218,13 +218,13 @@ velocity_smoother:
     smoothing_frequency: 20.0
     scale_velocities: false
     feedback: "OPEN_LOOP"
-    max_velocity: [0.14, 0.0, 0.45]
-    min_velocity: [-0.07, 0.0, -0.45]
-    max_accel: [0.25, 0.0, 0.70]
-    max_decel: [-0.35, 0.0, -0.90]
+    max_velocity: [0.196, 0.0, 0.45]
+    min_velocity: [-0.098, 0.0, -0.45]
+    max_accel: [0.22, 0.0, 0.70]
+    max_decel: [-0.30, 0.0, -0.90]
     odom_topic: /odometry/filtered
     odom_duration: 0.1
-    deadband_velocity: [0.04, 0.0, 0.14]
+    deadband_velocity: [0.02, 0.0, 0.10]
     velocity_timeout: 1.0
 
 collision_monitor:
@@ -276,7 +276,7 @@ collision_monitor:
       type: "polygon"
       action_type: "approach"
       footprint_topic: /local_costmap/published_footprint
-      time_before_collision: 0.8
+      time_before_collision: 0.9
       simulation_time_step: 0.1
       min_points: 4
       visualize: false

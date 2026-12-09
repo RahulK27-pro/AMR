@@ -30,6 +30,7 @@ setup(
     entry_points={
         'console_scripts': [
             'route_runner = agv_navigation.route_runner:main',
+            'scurve_smoother = agv_navigation.scurve_smoother_node:main',
             'graph_visualizer = agv_navigation.graph_visualizer:main',
             'dynamic_obstacle_manager = agv_navigation.dynamic_obstacle_manager:main',
             'obstacle_teleop = agv_navigation.obstacle_teleop:main',

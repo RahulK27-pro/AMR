@@ -79,9 +79,9 @@ class GraphVisualizer(Node):
         self.nodes_marker.id = 0
         self.nodes_marker.type = Marker.SPHERE_LIST
         self.nodes_marker.action = Marker.ADD
-        self.nodes_marker.scale.x = 0.12
-        self.nodes_marker.scale.y = 0.12
-        self.nodes_marker.scale.z = 0.12
+        self.nodes_marker.scale.x = 0.09
+        self.nodes_marker.scale.y = 0.09
+        self.nodes_marker.scale.z = 0.09
         self.nodes_marker.color.r = 1.0
         self.nodes_marker.color.g = 0.85
         self.nodes_marker.color.b = 0.1
@@ -101,7 +101,7 @@ class GraphVisualizer(Node):
         self.edges_marker.id = 1
         self.edges_marker.type = Marker.LINE_LIST
         self.edges_marker.action = Marker.ADD
-        self.edges_marker.scale.x = 0.02
+        self.edges_marker.scale.x = 0.012
         self.edges_marker.color.r = 0.0
         self.edges_marker.color.g = 0.75
         self.edges_marker.color.b = 0.95

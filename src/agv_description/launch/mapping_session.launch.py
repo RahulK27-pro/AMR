@@ -70,6 +70,14 @@ def launch_setup(context, *args, **kwargs):
 
     world_stem = os.path.splitext(os.path.basename(world_file))[0]
     headless_val = context.perform_substitution(LaunchConfiguration('headless')).lower() in ['true', '1']
+    use_scurve_val = context.perform_substitution(
+        LaunchConfiguration('use_scurve_smoother')
+    ).lower() in ['true', '1']
+    velocity_smoother_remappings = (
+        [('cmd_vel', 'cmd_vel_nav'), ('cmd_vel_smoothed', 'cmd_vel_smoothed')]
+        if use_scurve_val
+        else [('cmd_vel', 'cmd_vel_nav'), ('cmd_vel_smoothed', '/cmd_vel')]
+    )
 
     gz_cmd = ['gz', 'sim', '-r', '-v', '2', world_file]
     if headless_val:
@@ -212,6 +220,24 @@ def launch_setup(context, *args, **kwargs):
                 executable='controller_server',
                 name='controller_server',
                 parameters=[nav2_params_file, {'use_sim_time': True}],
+                remappings=[('/cmd_vel', 'cmd_vel_nav')],
+                output='screen'
+            ),
+            Node(
+                package='nav2_velocity_smoother',
+                executable='velocity_smoother',
+                name='velocity_smoother',
+                parameters=[nav2_params_file, {'use_sim_time': True}],
+                remappings=velocity_smoother_remappings,
+                output='screen'
+            ),
+            Node(
+                package='agv_navigation',
+                executable='scurve_smoother',
+                name='scurve_smoother',
+                parameters=[{'use_sim_time': True}],
+                remappings=[('cmd_vel_in', 'cmd_vel_smoothed'), ('cmd_vel_out', '/cmd_vel')],
+                condition=IfCondition(LaunchConfiguration('use_scurve_smoother')),
                 output='screen'
             ),
             Node(
@@ -226,6 +252,7 @@ def launch_setup(context, *args, **kwargs):
                 executable='behavior_server',
                 name='behavior_server',
                 parameters=[nav2_params_file, {'use_sim_time': True}],
+                remappings=[('/cmd_vel', 'cmd_vel_nav')],
                 output='screen'
             ),
             Node(
@@ -251,6 +278,7 @@ def launch_setup(context, *args, **kwargs):
                     'autostart': True,
                     'node_names': [
                         'controller_server',
+                        'velocity_smoother',
                         'planner_server',
                         'behavior_server',
                         'bt_navigator',
@@ -316,6 +344,10 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'use_rviz', default_value='false',
             description='Launch RViz2 for live map monitoring'
+        ),
+        DeclareLaunchArgument(
+            'use_scurve_smoother', default_value='false',
+            description='Whether to chain agv_navigation/scurve_smoother after velocity_smoother'
         ),
         OpaqueFunction(function=launch_setup),
     ])

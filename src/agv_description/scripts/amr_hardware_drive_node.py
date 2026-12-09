@@ -68,6 +68,100 @@ QUAD_TABLE = [
 ]
 
 
+def _clip(value: float, low: float, high: float) -> float:
+    if value < low:
+        return low
+    if value > high:
+        return high
+    return value
+
+
+def _step_scurve_axis(
+    v: float,
+    a: float,
+    v_ref: float,
+    dt: float,
+    v_min: float,
+    v_max: float,
+    accel_max: float,
+    decel_max: float,
+    jerk_max: float,
+    bypass: bool = False,
+) -> tuple[float, float]:
+    """Advance one velocity axis using the discrete 3rd-order phase-plane S-curve law."""
+    if bypass or not math.isfinite(v_ref):
+        return 0.0, 0.0
+
+    v_min = float(v_min)
+    v_max = float(v_max)
+    if v_min > v_max:
+        v_min, v_max = v_max, v_min
+
+    if not math.isfinite(dt) or dt <= 0.0:
+        return _clip(float(v), v_min, v_max), float(a)
+
+    accel_max = max(0.0, float(accel_max))
+    decel_max = max(0.0, float(decel_max))
+    j_max = max(0.0, float(jerk_max))
+
+    v = float(v)
+    a = float(a)
+    v_target = _clip(float(v_ref), v_min, v_max)
+    e_v = v_target - v
+
+    decelerating = (v > 0.0 and e_v < 0.0) or (v < 0.0 and e_v > 0.0)
+    a_lim = decel_max if decelerating else accel_max
+
+    snap_vel_tol = max(1e-4, 0.5 * j_max * dt * dt)
+    snap_acc_tol = j_max * dt
+    if abs(e_v) <= snap_vel_tol and abs(a) <= snap_acc_tol:
+        return v_target, 0.0
+
+    if e_v == 0.0:
+        a_curve = 0.0
+    else:
+        j_dt = j_max * dt
+        disc = j_dt * j_dt + 8.0 * j_max * abs(e_v)
+        a_mag = min(a_lim, 0.5 * (-j_dt + math.sqrt(disc)))
+        a_curve = math.copysign(a_mag, e_v)
+
+    da_max = j_max * dt
+    a_slewed = a + _clip(a_curve - a, -da_max, da_max)
+
+    if v > 0.0:
+        a_lo, a_hi = -decel_max, accel_max
+    elif v < 0.0:
+        a_lo, a_hi = -accel_max, decel_max
+    else:
+        a_lo, a_hi = -accel_max, accel_max
+
+    a_next = _clip(a_slewed, a_lo, a_hi)
+    v_next = _clip(v + a_next * dt, v_min, v_max)
+
+    if abs(v_target) < 1e-4 and (v * v_next <= 0.0):
+        return 0.0, 0.0
+
+    return v_next, a_next
+
+
+def _step_transparent_axis(cur: float, ref: float, max_up_step: float) -> float:
+    """Track reference with a fast protective ramp-up and immediate pass-through on decel/stop."""
+    if not math.isfinite(ref):
+        return 0.0
+    if max_up_step <= 0.0:
+        return ref
+    if cur * ref < 0.0:
+        if abs(ref) > max_up_step:
+            return math.copysign(max_up_step, ref)
+        return ref
+    if abs(ref) > abs(cur):
+        step = ref - cur
+        if abs(step) > max_up_step:
+            return cur + math.copysign(max_up_step, step)
+        return ref
+    return ref
+
+
 def euler_to_quaternion(yaw: float) -> Quaternion:
     q = Quaternion()
     q.x = 0.0
@@ -88,9 +182,30 @@ class AMRHardwareDriveNode(Node):
         # scale ticks_per_rev = 4713 / 1.11 = 4246 while keeping wheel_radius=0.035 aligned with URDF.
         self.declare_parameter('ticks_per_rev', 4246)
         self.declare_parameter('max_wheel_speed', 0.65)       # m/s free speed calibration
+        self.declare_parameter('speed_cap_ratio', 0.70)       # 70% global speed safety cap
+        self.declare_parameter('max_linear_speed', 0.28)      # unscaled max linear speed (70% -> 0.196 m/s)
+        self.declare_parameter('max_angular_speed', 2.0)      # rad/s max angular speed safety clamp
+        self.declare_parameter('enable_scurve_interp', False) # disable double S-curve when RouteRunner already smooths /cmd_vel
+        self.declare_parameter('linear_accel_lim', 0.35)      # m/s^2 S-curve acceleration limit
+        self.declare_parameter('linear_decel_lim', 0.45)      # m/s^2 S-curve deceleration limit
+        self.declare_parameter('linear_jerk_lim', 1.0)        # m/s^3 S-curve jerk limit
+        self.declare_parameter('angular_accel_lim', 1.2)      # rad/s^2 S-curve angular accel limit
+        self.declare_parameter('angular_jerk_lim', 3.5)       # rad/s^3 S-curve angular jerk limit
         self.declare_parameter('min_pwm', 18.0)               # retained for launch compatibility
         self.declare_parameter('max_pwm', 100.0)              # % duty absolute max
         self.declare_parameter('max_pwm_cap', 35.0)           # % duty safety ceiling for closed-loop PI
+        self.declare_parameter('nominal_pwm_cap', 35.0)       # % nominal PWM ceiling (synced with max_pwm_cap)
+        self.declare_parameter('hurdle_pwm_cap', 60.0)        # % temporary hurdle-boost PWM ceiling
+        self.declare_parameter('enable_hurdle_boost', True)   # enable automatic threshold/hurdle PWM boost
+        self.declare_parameter('hurdle_vel_lag_ratio', 0.45)  # trigger if |v_filt| < (1 - ratio) * |v_tgt|
+        self.declare_parameter('hurdle_min_cmd_v', 0.03)      # m/s min wheel target to qualify for hurdle boost
+        self.declare_parameter('hurdle_trigger_sec', 0.12)    # seconds of lag+saturation before boost
+        self.declare_parameter('hurdle_clear_vel_ratio', 0.75)  # clear when both active wheels >= ratio * |v_tgt|
+        self.declare_parameter('hurdle_clear_sec', 0.10)      # seconds of recovered speed before reverting
+        self.declare_parameter('hurdle_max_duration_sec', 1.2)  # max continuous boost duration before cooldown
+        self.declare_parameter('hurdle_cooldown_sec', 0.8)    # cooldown seconds after max_duration timeout
+        self.declare_parameter('hurdle_imu_accel_thresh', 1.2)  # m/s^2 |ax| bump surge threshold
+        self.declare_parameter('hurdle_imu_pitch_rad', 0.06)  # rad filtered pitch bump threshold
         self.declare_parameter('min_pivot_pwm', 16.0)         # retained for launch compatibility
         self.declare_parameter('max_pivot_pwm', 22.0)         # retained for launch compatibility
         self.declare_parameter('ff_offset', 0.0)              # % duty kinetic friction offset (calibrated to Dec 7 steady-state curve)
@@ -131,10 +246,46 @@ class AMRHardwareDriveNode(Node):
         self.r = self.get_parameter('wheel_radius').value
         self.L = self.get_parameter('wheel_separation').value
         self.ticks_per_rev = float(self.get_parameter('ticks_per_rev').value)
-        self.max_speed = self.get_parameter('max_wheel_speed').value
+        self.max_speed = float(self.get_parameter('max_wheel_speed').value)
+        self.speed_cap_ratio = _clip(float(self.get_parameter('speed_cap_ratio').value), 0.0, 1.0)
+        self.max_linear_speed = max(0.0, float(self.get_parameter('max_linear_speed').value))
+        self.max_angular_speed = max(0.0, float(self.get_parameter('max_angular_speed').value))
+        self.enable_scurve_interp = bool(self.get_parameter('enable_scurve_interp').value)
+        self.linear_accel_lim = max(0.0, float(self.get_parameter('linear_accel_lim').value))
+        self.linear_decel_lim = max(0.0, float(self.get_parameter('linear_decel_lim').value))
+        self.linear_jerk_lim = max(0.0, float(self.get_parameter('linear_jerk_lim').value))
+        self.angular_accel_lim = max(0.0, float(self.get_parameter('angular_accel_lim').value))
+        self.angular_jerk_lim = max(0.0, float(self.get_parameter('angular_jerk_lim').value))
+        self.eff_max_linear_speed = self.speed_cap_ratio * self.max_linear_speed
+        self.eff_max_wheel_speed = self.speed_cap_ratio * self.max_speed
         self.min_pwm = self.get_parameter('min_pwm').value
         self.max_pwm = self.get_parameter('max_pwm').value
-        self.max_pwm_cap = float(self.get_parameter('max_pwm_cap').value)
+        raw_max_pwm_cap = float(self.get_parameter('max_pwm_cap').value)
+        raw_nominal_pwm_cap = float(self.get_parameter('nominal_pwm_cap').value)
+        if abs(raw_nominal_pwm_cap - 35.0) > 1e-6:
+            synced_nominal = raw_nominal_pwm_cap
+        elif abs(raw_max_pwm_cap - 35.0) > 1e-6:
+            synced_nominal = raw_max_pwm_cap
+        else:
+            synced_nominal = 35.0
+        synced_nominal = _clip(synced_nominal, 0.0, float(self.max_pwm))
+        self._hurdle_boost_active = False
+        self.enable_hurdle_boost = bool(self.get_parameter('enable_hurdle_boost').value)
+        self._nominal_pwm_cap = synced_nominal
+        self._max_pwm_cap = synced_nominal
+        self._synced_nominal_pwm_cap = synced_nominal
+        self._synced_max_pwm_cap = synced_nominal
+        self._effective_pwm_cap = synced_nominal
+        self.hurdle_pwm_cap = _clip(float(self.get_parameter('hurdle_pwm_cap').value), self.nominal_pwm_cap, float(self.max_pwm))
+        self.hurdle_vel_lag_ratio = _clip(float(self.get_parameter('hurdle_vel_lag_ratio').value), 0.0, 1.0)
+        self.hurdle_min_cmd_v = max(0.0, float(self.get_parameter('hurdle_min_cmd_v').value))
+        self.hurdle_trigger_sec = max(0.01, float(self.get_parameter('hurdle_trigger_sec').value))
+        self.hurdle_clear_vel_ratio = _clip(float(self.get_parameter('hurdle_clear_vel_ratio').value), 0.0, 1.0)
+        self.hurdle_clear_sec = max(0.01, float(self.get_parameter('hurdle_clear_sec').value))
+        self.hurdle_max_duration_sec = max(0.05, float(self.get_parameter('hurdle_max_duration_sec').value))
+        self.hurdle_cooldown_sec = max(0.0, float(self.get_parameter('hurdle_cooldown_sec').value))
+        self.hurdle_imu_accel_thresh = max(0.0, float(self.get_parameter('hurdle_imu_accel_thresh').value))
+        self.hurdle_imu_pitch_rad = max(0.0, float(self.get_parameter('hurdle_imu_pitch_rad').value))
         self.min_pivot_pwm = float(self.get_parameter('min_pivot_pwm').value)
         self.max_pivot_pwm = float(self.get_parameter('max_pivot_pwm').value)
         self.ff_offset = float(self.get_parameter('ff_offset').value)
@@ -206,8 +357,14 @@ class AMRHardwareDriveNode(Node):
         # Closed-loop per-wheel PI + ML residual feedforward state
         self.target_vx = 0.0
         self.target_wz = 0.0
+        self._scurve_vx = 0.0
+        self._scurve_ax = 0.0
+        self._scurve_wz = 0.0
+        self._scurve_aw = 0.0
         self._ramped_vx = 0.0
         self._ramped_wz = 0.0
+        self._last_scurve_ramped_vx = 0.0
+        self._last_scurve_ramped_wz = 0.0
         self.target_v_l = 0.0
         self.target_v_r = 0.0
         self.active_duty_l = 0.0
@@ -215,6 +372,14 @@ class AMRHardwareDriveNode(Node):
         self._last_motor_log_sec = 0.0
         self._last_telemetry_sec = 0.0
         self._telemetry_period = 1.0 / self.motor_telemetry_rate
+        # Hurdle boost FSM state
+        self._hurdle_boost_active = False
+        self._effective_pwm_cap = self.nominal_pwm_cap
+        self._hurdle_boost_reason = 'none' if self.enable_hurdle_boost else 'disabled'
+        self._hurdle_trigger_elapsed = 0.0
+        self._hurdle_clear_elapsed = 0.0
+        self._hurdle_active_elapsed = 0.0
+        self._hurdle_cooldown_until = 0.0
         self._wheel_pi = {
             'left':  {
                 'v_filt': 0.0, 'integ': 0.0, 'prev_sign': 0,
@@ -227,9 +392,12 @@ class AMRHardwareDriveNode(Node):
                 'last_u_unsat': 0.0,
             },
         }
-        # Coupled 50 Hz (vx, wz) + IMU yaw-rate trim state
+        # Coupled 50 Hz (vx, wz) + IMU yaw-rate trim & pitch/bump state
         self._imu_wz_filt = 0.0
+        self._imu_pitch_rad = 0.0
+        self._imu_bump_accel = 0.0
         self._last_imu_time = None
+        self._last_imu_accel_time = None
         self._imu_wz_active = False
         self._wz_integ = 0.0
         self._prev_ramped_wz = 0.0
@@ -515,9 +683,65 @@ class AMRHardwareDriveNode(Node):
             x = nxt
         return float(x[0])
 
+    # ── Cap & Hurdle Helpers ───────────────────────────────────────────────
+    def _eff_max_linear_speed(self) -> float:
+        self.eff_max_linear_speed = max(0.0, float(self.speed_cap_ratio) * float(self.max_linear_speed))
+        return self.eff_max_linear_speed
+
+    def _eff_max_wheel_speed(self) -> float:
+        self.eff_max_wheel_speed = max(0.0, float(self.speed_cap_ratio) * float(self.max_speed))
+        return self.eff_max_wheel_speed
+
+    @property
+    def nominal_pwm_cap(self) -> float:
+        return self._nominal_pwm_cap
+
+    @nominal_pwm_cap.setter
+    def nominal_pwm_cap(self, value: float):
+        synced = _clip(float(value), 0.0, float(self.max_pwm))
+        self._nominal_pwm_cap = synced
+        self._max_pwm_cap = synced
+        self._synced_nominal_pwm_cap = synced
+        self._synced_max_pwm_cap = synced
+        if not getattr(self, 'enable_hurdle_boost', True):
+            self._hurdle_boost_active = False
+        if not getattr(self, '_hurdle_boost_active', False):
+            self._effective_pwm_cap = synced
+
+    @property
+    def max_pwm_cap(self) -> float:
+        return self._max_pwm_cap
+
+    @max_pwm_cap.setter
+    def max_pwm_cap(self, value: float):
+        synced = _clip(float(value), 0.0, float(self.max_pwm))
+        self._max_pwm_cap = synced
+        self._nominal_pwm_cap = synced
+        self._synced_max_pwm_cap = synced
+        self._synced_nominal_pwm_cap = synced
+        if not getattr(self, 'enable_hurdle_boost', True):
+            self._hurdle_boost_active = False
+        if not getattr(self, '_hurdle_boost_active', False):
+            self._effective_pwm_cap = synced
+
+    def _sync_nominal_pwm_cap(self):
+        """Keep nominal_pwm_cap and max_pwm_cap synchronized even if modified at runtime."""
+        if abs(float(self._nominal_pwm_cap) - self._synced_nominal_pwm_cap) > 1e-9:
+            self.nominal_pwm_cap = self._nominal_pwm_cap
+        elif abs(float(self._max_pwm_cap) - self._synced_max_pwm_cap) > 1e-9:
+            self.max_pwm_cap = self._max_pwm_cap
+        if not self.enable_hurdle_boost:
+            self._hurdle_boost_active = False
+        if not self._hurdle_boost_active:
+            self._effective_pwm_cap = min(float(self._nominal_pwm_cap), float(self._max_pwm_cap))
+
     # ── Motor Driver Output (50 Hz Per-Wheel Closed-Loop PI) ───────────────
-    def _compute_wheel_duty(self, side: str, target_v: float, dt: float) -> float:
+    def _compute_wheel_duty(
+        self, side: str, target_v: float, dt: float, pwm_cap: float = None
+    ) -> float:
         """Compute closed-loop PWM duty (%) for one wheel from filtered encoder velocity."""
+        self._sync_nominal_pwm_cap()
+        active_pwm_cap = self._effective_pwm_cap if pwm_cap is None else max(0.0, float(pwm_cap))
         st = self._wheel_pi[side]
         if abs(target_v) < 0.005:
             st['integ'] = 0.0
@@ -583,7 +807,7 @@ class AMRHardwareDriveNode(Node):
                 ]
 
             raw_mlp = self._eval_ff_mlp(raw_feats)
-            pwm_ceil = min(self.max_pwm_cap, m['max_pwm_cap_cfg'])
+            pwm_ceil = min(active_pwm_cap, m['max_pwm_cap_cfg'])
             if m['has_tanh_residual']:
                 anchor = m['ff_offset'] + m['ff_slope'] * speed_tgt
                 ff_total = max(0.0, min(pwm_ceil, anchor + m['residual_bound'] * math.tanh(raw_mlp)))
@@ -605,10 +829,10 @@ class AMRHardwareDriveNode(Node):
 
         u_unsat = ff_total + self.pid_kp * err + self.pid_ki * st['integ']
         st['last_u_unsat'] = u_unsat
-        duty = max(0.0, min(self.max_pwm_cap, u_unsat))
+        duty = max(0.0, min(active_pwm_cap, u_unsat))
 
         # Conditional anti-windup: freeze integrator if saturated in the error direction
-        if not ((duty >= self.max_pwm_cap and err > 0.0) or (duty <= 0.0 and err < 0.0)):
+        if not ((duty >= active_pwm_cap and err > 0.0) or (duty <= 0.0 and err < 0.0)):
             st['integ'] = max(-0.20, min(0.20, st['integ'] + err * dt))
 
         alpha = dt / (4.0 + dt)
@@ -649,50 +873,208 @@ class AMRHardwareDriveNode(Node):
         self._last_wz_trim = wz_trim
         return wz_trim, wz_err, wz_trim_raw
 
-    @staticmethod
-    def _ramp_cmd(cur: float, tgt: float, max_step_up: float) -> float:
-        """Rate-limit magnitude increases away from zero; drop/reverse immediately for crisp stops."""
-        if abs(tgt) < 0.005:
-            return 0.0
-        if cur != 0.0 and cur * tgt < 0.0:
-            cur = 0.0
-        if abs(tgt) <= abs(cur):
-            return tgt
-        step = tgt - cur
-        if abs(step) > max_step_up:
-            return cur + math.copysign(max_step_up, step)
-        return tgt
+    def _step_scurve_50hz(self, dt: float) -> tuple[float, float]:
+        """Advance linear and angular 3rd-order S-curve states via <=50 Hz sub-steps."""
+        dt_total = max(0.0, float(dt))
+        if dt_total <= 0.0:
+            return self._scurve_vx, self._scurve_wz
+
+        eff_v_max = self._eff_max_linear_speed()
+        w_bound = max(10.0, abs(float(self.target_wz)), abs(self._scurve_wz))
+        n_sub = max(1, int(math.ceil(dt_total / 0.02 - 1e-4)))
+        sub_dt = dt_total / n_sub
+
+        v_ref = _clip(float(self.target_vx), -eff_v_max, eff_v_max)
+        w_ref = float(self.target_wz)
+
+        for _ in range(n_sub):
+            self._scurve_vx, self._scurve_ax = _step_scurve_axis(
+                self._scurve_vx,
+                self._scurve_ax,
+                v_ref,
+                sub_dt,
+                -eff_v_max,
+                eff_v_max,
+                self.linear_accel_lim,
+                self.linear_decel_lim,
+                self.linear_jerk_lim,
+                bypass=False,
+            )
+            self._scurve_wz, self._scurve_aw = _step_scurve_axis(
+                self._scurve_wz,
+                self._scurve_aw,
+                w_ref,
+                sub_dt,
+                -w_bound,
+                w_bound,
+                self.angular_accel_lim,
+                self.angular_accel_lim,
+                self.angular_jerk_lim,
+                bypass=False,
+            )
+
+        self._ramped_vx = self._scurve_vx
+        self._ramped_wz = self._scurve_wz
+        self._last_scurve_ramped_vx = self._scurve_vx
+        self._last_scurve_ramped_wz = self._scurve_wz
+        return self._scurve_vx, self._scurve_wz
+
+    def _update_hurdle_boost_fsm(self, v_left: float, v_right: float, dt_ctrl: float, now_sec: float):
+        """Manage temporary hurdle/threshold PWM boost FSM using wheel lag, saturation, and IMU bump cues."""
+        self._sync_nominal_pwm_cap()
+        if not self.enable_hurdle_boost:
+            self._hurdle_boost_active = False
+            self._effective_pwm_cap = min(float(self.nominal_pwm_cap), float(self.max_pwm_cap))
+            self._hurdle_boost_reason = 'disabled'
+            self._hurdle_trigger_elapsed = 0.0
+            self._hurdle_clear_elapsed = 0.0
+            self._hurdle_active_elapsed = 0.0
+            return
+
+        wheel_targets = (('left', v_left), ('right', v_right))
+        active_wheels = [(side, vt) for side, vt in wheel_targets if abs(vt) >= self.hurdle_min_cmd_v]
+
+        if not active_wheels:
+            self._hurdle_boost_active = False
+            self._effective_pwm_cap = self.nominal_pwm_cap
+            self._hurdle_boost_reason = 'none'
+            self._hurdle_trigger_elapsed = 0.0
+            self._hurdle_clear_elapsed = 0.0
+            self._hurdle_active_elapsed = 0.0
+            return
+
+        hurdle_cap = max(self.nominal_pwm_cap, min(float(self.max_pwm), float(self.hurdle_pwm_cap)))
+
+        if self._hurdle_boost_active:
+            self._hurdle_active_elapsed += dt_ctrl
+            if self._hurdle_active_elapsed >= self.hurdle_max_duration_sec:
+                self._hurdle_boost_active = False
+                self._effective_pwm_cap = self.nominal_pwm_cap
+                self._hurdle_boost_reason = 'max_duration_cooldown'
+                self._hurdle_trigger_elapsed = 0.0
+                self._hurdle_clear_elapsed = 0.0
+                self._hurdle_active_elapsed = 0.0
+                self._hurdle_cooldown_until = now_sec + self.hurdle_cooldown_sec
+                return
+
+            both_recovered = all(
+                (self._wheel_pi[side]['v_filt'] * vt > 0.0)
+                and (abs(self._wheel_pi[side]['v_filt']) >= self.hurdle_clear_vel_ratio * abs(vt))
+                for side, vt in active_wheels
+            )
+            if both_recovered:
+                self._hurdle_clear_elapsed += dt_ctrl
+                if self._hurdle_clear_elapsed >= self.hurdle_clear_sec:
+                    self._hurdle_boost_active = False
+                    self._effective_pwm_cap = self.nominal_pwm_cap
+                    self._hurdle_boost_reason = 'recovered'
+                    self._hurdle_trigger_elapsed = 0.0
+                    self._hurdle_clear_elapsed = 0.0
+                    self._hurdle_active_elapsed = 0.0
+            else:
+                self._hurdle_clear_elapsed = 0.0
+            self._effective_pwm_cap = hurdle_cap if self._hurdle_boost_active else self.nominal_pwm_cap
+            return
+
+        # Inactive: check cooldown before arming
+        if now_sec < self._hurdle_cooldown_until:
+            self._hurdle_trigger_elapsed = 0.0
+            self._effective_pwm_cap = self.nominal_pwm_cap
+            self._hurdle_boost_reason = 'cooldown'
+            return
+
+        lag_and_sat = any(
+            abs(self._wheel_pi[side]['v_filt']) < (1.0 - self.hurdle_vel_lag_ratio) * abs(vt)
+            and self._wheel_pi[side]['last_u_unsat'] >= 0.90 * self.nominal_pwm_cap
+            for side, vt in active_wheels
+        )
+        if not lag_and_sat:
+            self._hurdle_trigger_elapsed = 0.0
+            self._effective_pwm_cap = self.nominal_pwm_cap
+            self._hurdle_boost_reason = 'none'
+            return
+
+        imu_accel_fresh = (
+            self._last_imu_accel_time is not None
+            and 0.0 <= (now_sec - self._last_imu_accel_time) <= self.imu_timeout
+        )
+        imu_bump_detected = imu_accel_fresh and (
+            abs(self._imu_pitch_rad) >= self.hurdle_imu_pitch_rad
+            or self._imu_bump_accel >= self.hurdle_imu_accel_thresh
+        )
+        tau_trig = 0.5 * self.hurdle_trigger_sec if imu_bump_detected else self.hurdle_trigger_sec
+
+        self._hurdle_trigger_elapsed += dt_ctrl
+        if self._hurdle_trigger_elapsed >= tau_trig:
+            self._hurdle_boost_active = True
+            self._effective_pwm_cap = hurdle_cap
+            self._hurdle_boost_reason = 'imu_bump_lag' if imu_bump_detected else 'wheel_lag_saturated'
+            self._hurdle_trigger_elapsed = 0.0
+            self._hurdle_clear_elapsed = 0.0
+            self._hurdle_active_elapsed = 0.0
+        else:
+            self._effective_pwm_cap = self.nominal_pwm_cap
+            self._hurdle_boost_reason = 'none'
 
     def _apply_closed_loop_motors(self, dt: float, now_sec: float):
-        """Run coupled (vx, wz) + 50 Hz IMU yaw-rate trim & saturation coupling, then write GPIO PWM."""
+        """Run coupled (vx, wz) + 50 Hz S-curve + IMU trim & hurdle boost, then write GPIO PWM."""
+        self._sync_nominal_pwm_cap()
         if abs(self.target_vx) < 0.005 and abs(self.target_wz) < 0.005:
             self.stop_motors()
             return
 
         dt_ctrl = max(0.005, min(0.10, dt))
-        self._ramped_vx = self._ramp_cmd(self._ramped_vx, self.target_vx, 0.8 * dt_ctrl)
-        self._ramped_wz = self._ramp_cmd(self._ramped_wz, self.target_wz, 2.0 * dt_ctrl)
+        if self.enable_scurve_interp:
+            if abs(self._ramped_vx - self._last_scurve_ramped_vx) > 1e-9:
+                self._scurve_vx = float(self._ramped_vx)
+                self._scurve_ax = 0.0
+            if abs(self._ramped_wz - self._last_scurve_ramped_wz) > 1e-9:
+                self._scurve_wz = float(self._ramped_wz)
+                self._scurve_aw = 0.0
 
-        wz_trim, wz_err, wz_trim_raw = self._compute_wz_trim(self._ramped_wz, dt_ctrl, now_sec)
-        self._prev_ramped_wz = self._ramped_wz
+            scurve_vx, scurve_wz = self._step_scurve_50hz(dt_ctrl)
+        else:
+            eff_v_max = self._eff_max_linear_speed()
+            max_w = max(0.0, float(self.max_angular_speed))
+            v_ref = _clip(float(self.target_vx), -eff_v_max, eff_v_max)
+            w_ref = _clip(float(self.target_wz), -max_w, max_w)
+            ramp_up_vx = max(1.2, 2.0 * float(self.linear_accel_lim)) * dt_ctrl
+            ramp_up_wz = max(2.4, 2.0 * float(self.angular_accel_lim)) * dt_ctrl
+            self._ramped_vx = _step_transparent_axis(self._ramped_vx, v_ref, ramp_up_vx)
+            self._ramped_wz = _step_transparent_axis(self._ramped_wz, w_ref, ramp_up_wz)
+            self._scurve_vx = self._ramped_vx
+            self._scurve_ax = 0.0
+            self._scurve_wz = self._ramped_wz
+            self._scurve_aw = 0.0
+            self._last_scurve_ramped_vx = self._ramped_vx
+            self._last_scurve_ramped_wz = self._ramped_wz
+            scurve_vx, scurve_wz = self._ramped_vx, self._ramped_wz
 
-        vx_eff = self._ramped_vx
-        wz_eff = self._ramped_wz + wz_trim
+        wz_trim, wz_err, wz_trim_raw = self._compute_wz_trim(scurve_wz, dt_ctrl, now_sec)
+        self._prev_ramped_wz = scurve_wz
+
+        vx_eff = scurve_vx
+        wz_eff = scurve_wz + wz_trim
         half_diff = wz_eff * self.L / 2.0
 
-        # Kinematic turn-priority saturation: preserve angular rate wz_eff if wheel speed exceeds max_speed
-        if self.enable_saturation_coupling and self.max_speed > 0.0:
-            if abs(half_diff) > self.max_speed:
-                half_diff = math.copysign(self.max_speed, half_diff)
+        # Kinematic turn-priority saturation: preserve angular rate wz_eff if wheel speed exceeds eff_max_wheel_speed
+        eff_max_wheel_speed = self._eff_max_wheel_speed()
+        if self.enable_saturation_coupling and eff_max_wheel_speed > 0.0:
+            if abs(half_diff) > eff_max_wheel_speed:
+                half_diff = math.copysign(eff_max_wheel_speed, half_diff)
                 wz_eff = (2.0 * half_diff) / self.L
                 vx_eff = 0.0
-            elif abs(vx_eff) + abs(half_diff) > self.max_speed:
-                vx_eff = math.copysign(max(0.0, self.max_speed - abs(half_diff)), vx_eff)
+            elif abs(vx_eff) + abs(half_diff) > eff_max_wheel_speed:
+                vx_eff = math.copysign(max(0.0, eff_max_wheel_speed - abs(half_diff)), vx_eff)
 
         v_left = vx_eff - half_diff
         v_right = vx_eff + half_diff
         self.target_v_l = v_left
         self.target_v_r = v_right
+
+        # Update hurdle boost FSM before computing per-wheel duties
+        self._update_hurdle_boost_fsm(v_left, v_right, dt_ctrl, now_sec)
+        pwm_cap = self._effective_pwm_cap
 
         # Left Motor: 0 = Forward, 1 = Reverse | Right Motor: 1 = Forward, 0 = Reverse
         dir_left = 0 if v_left >= 0.0 else 1
@@ -703,8 +1085,8 @@ class AMRHardwareDriveNode(Node):
         prev_integ_r = self._wheel_pi['right']['integ']
         prev_slow_r = self._wheel_pi['right']['slow_integ_bias']
 
-        duty_left = self._compute_wheel_duty('left', v_left, dt_ctrl)
-        duty_right = self._compute_wheel_duty('right', v_right, dt_ctrl)
+        duty_left = self._compute_wheel_duty('left', v_left, dt_ctrl, pwm_cap=pwm_cap)
+        duty_right = self._compute_wheel_duty('right', v_right, dt_ctrl, pwm_cap=pwm_cap)
 
         # Actuator PWM saturation coupling: preserve differential turn torque on same-direction arcs
         sat_coupled = False
@@ -716,14 +1098,14 @@ class AMRHardwareDriveNode(Node):
             and abs(v_left) >= 0.005
             and abs(v_right) >= 0.005
         ):
-            if u_r > self.max_pwm_cap and u_l <= self.max_pwm_cap:
-                excess = u_r - self.max_pwm_cap
+            if u_r > pwm_cap and u_l <= pwm_cap:
+                excess = u_r - pwm_cap
                 duty_left = max(0.0, duty_left - excess)
                 self._wheel_pi['left']['integ'] = prev_integ_l
                 self._wheel_pi['left']['slow_integ_bias'] = prev_slow_l
                 sat_coupled = True
-            elif u_l > self.max_pwm_cap and u_r <= self.max_pwm_cap:
-                excess = u_l - self.max_pwm_cap
+            elif u_l > pwm_cap and u_r <= pwm_cap:
+                excess = u_l - pwm_cap
                 duty_right = max(0.0, duty_right - excess)
                 self._wheel_pi['right']['integ'] = prev_integ_r
                 self._wheel_pi['right']['slow_integ_bias'] = prev_slow_r
@@ -733,7 +1115,7 @@ class AMRHardwareDriveNode(Node):
 
         # Conditional anti-windup for 50 Hz yaw-rate trim integrator
         if self._imu_wz_active or self.enable_cross_wheel_coupling:
-            any_wheel_sat = sat_coupled or (u_l >= self.max_pwm_cap) or (u_r >= self.max_pwm_cap)
+            any_wheel_sat = sat_coupled or (u_l >= pwm_cap) or (u_r >= pwm_cap)
             trim_sat = (
                 (wz_trim_raw >= self.imu_wz_max_trim and wz_err > 0.0)
                 or (wz_trim_raw <= -self.imu_wz_max_trim and wz_err < 0.0)
@@ -765,13 +1147,27 @@ class AMRHardwareDriveNode(Node):
     def stop_motors(self):
         self.target_vx = 0.0
         self.target_wz = 0.0
+        self._scurve_vx = 0.0
+        self._scurve_ax = 0.0
+        self._scurve_wz = 0.0
+        self._scurve_aw = 0.0
         self._ramped_vx = 0.0
         self._ramped_wz = 0.0
+        self._last_scurve_ramped_vx = 0.0
+        self._last_scurve_ramped_wz = 0.0
         self._prev_ramped_wz = 0.0
         self._wz_integ = 0.0
         self._last_wz_meas = 0.0
         self._last_wz_trim = 0.0
         self._last_sat_coupled = False
+        self._hurdle_boost_active = False
+        self._sync_nominal_pwm_cap()
+        self._effective_pwm_cap = self.nominal_pwm_cap
+        self._hurdle_boost_reason = 'none' if self.enable_hurdle_boost else 'disabled'
+        self._hurdle_trigger_elapsed = 0.0
+        self._hurdle_clear_elapsed = 0.0
+        self._hurdle_active_elapsed = 0.0
+        self._hurdle_cooldown_until = 0.0
         self.target_v_l = 0.0
         self.target_v_r = 0.0
         self.active_duty_l = 0.0
@@ -799,6 +1195,19 @@ class AMRHardwareDriveNode(Node):
             self._imu_wz_filt = 0.5 * gz + 0.5 * self._imu_wz_filt
         self._last_imu_time = now_sec
 
+        ax = float(msg.linear_acceleration.x)
+        ay = float(msg.linear_acceleration.y)
+        az = float(msg.linear_acceleration.z)
+        if math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az):
+            pitch_raw = math.atan2(-ax, math.sqrt(ay * ay + az * az + 1e-6))
+            bump_raw = abs(ax)
+            if self._last_imu_accel_time is None or (now_sec - self._last_imu_accel_time) > self.imu_timeout:
+                self._imu_pitch_rad = pitch_raw
+            else:
+                self._imu_pitch_rad = 0.5 * pitch_raw + 0.5 * self._imu_pitch_rad
+            self._imu_bump_accel = bump_raw
+            self._last_imu_accel_time = now_sec
+
     # ── Emergency Stop, State & Command Velocity Callbacks ────────────────
     def agv_state_callback(self, msg: String):
         s = msg.data.strip().upper()
@@ -806,6 +1215,9 @@ class AMRHardwareDriveNode(Node):
             self._nav_active = True
         elif s in ('IDLE', 'ARRIVED', 'CANCELLED', 'PREEMPTED'):
             self._nav_active = False
+
+        if s in ('YIELDING', 'ESTOP', 'OBSTACLE_BLOCKED'):
+            self.stop_motors()
 
     def estop_callback(self, msg: Bool):
         if msg.data:
@@ -829,11 +1241,19 @@ class AMRHardwareDriveNode(Node):
         if self.estop_active or self.motor_stall_latched:
             self.stop_motors()
             return
+        vx = float(msg.linear.x)
+        wz = float(msg.angular.z)
+        if not (math.isfinite(vx) and math.isfinite(wz)):
+            self.stop_motors()
+            return
+
         now = self.get_clock().now()
         self.last_cmd_time = now
 
-        vx = msg.linear.x
-        wz = msg.angular.z
+        eff_v_max = self._eff_max_linear_speed()
+        vx = _clip(vx, -eff_v_max, eff_v_max)
+        max_w = max(0.0, float(self.max_angular_speed))
+        wz = _clip(wz, -max_w, max_w)
 
         if abs(vx) < 0.005 and abs(wz) < 0.005:
             self._watchdog_stopped = True
@@ -1058,6 +1478,12 @@ class AMRHardwareDriveNode(Node):
                 'sat_coupled': bool(self._last_sat_coupled),
                 'stall_latched': bool(self.motor_stall_latched),
                 'stall_side': self.motor_stall_side,
+                'hurdle_boost_active': bool(self._hurdle_boost_active),
+                'effective_pwm_cap': round(float(self._effective_pwm_cap), 2),
+                'hurdle_boost_reason': str(self._hurdle_boost_reason),
+                'imu_pitch_rad': round(float(self._imu_pitch_rad), 4),
+                'scurve_vx': round(float(self._scurve_vx), 4),
+                'scurve_wz': round(float(self._scurve_wz), 4),
             })
             self.motor_telemetry_pub.publish(tel_msg)
 

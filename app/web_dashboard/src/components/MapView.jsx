@@ -2,15 +2,15 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import bridge from '../services/amrBridge';
 
 // ── Map constants (warehouse_map.yaml calibration) ──────────────────────────
-const DEFAULT_MAP_RES  = 0.05;
+const DEFAULT_MAP_RES = 0.05;
 const DEFAULT_ORIGIN_X = -7.397;
 const DEFAULT_ORIGIN_Y = -6.596;
-const MAP_WIDTH_PX     = 329;
-const MAP_HEIGHT_PX    = 275;
+const MAP_WIDTH_PX = 329;
+const MAP_HEIGHT_PX = 275;
 
 // Breadcrumb trail settings
 const TRAIL_MAX_POINTS = 120;   // ~24 s at 5 Hz
-const TRAIL_MIN_DIST   = 0.05;  // metres — min movement before adding a crumb
+const TRAIL_MIN_DIST = 0.05;  // metres — min movement before adding a crumb
 
 // LERP smoothing: lower = smoother but slower response; 0.18 @ 60fps ≈ 100ms settle
 const LERP_FACTOR = 0.18;
@@ -84,21 +84,21 @@ function createLightMapCanvas(image, mapName = '', mode = 'sim') {
 
       if (isCyanWall || isBrightWall) {
         // Deep obsidian navy (#0f172a) for crisp architectural walls and furniture
-        d[i]     = 15;
+        d[i] = 15;
         d[i + 1] = 23;
         d[i + 2] = 42;
       }
       // 2. Walkable Interior Floor (Dark interior space [12, 16, 28] or [8, 12, 22])
       else if (r < 32 && g < 36 && b < 52) {
         // Pure clean white (#ffffff) for all rooms, corridors, and doorways
-        d[i]     = 255;
+        d[i] = 255;
         d[i + 1] = 255;
         d[i + 2] = 255;
       }
       // 3. Exterior Perimeter / Non-walkable background ([26, 32, 46])
       else if (r >= 20 && r <= 65 && g >= 24 && g <= 70 && b >= 34 && b <= 85) {
         // Soft architectural blueprint ice-blue (#e2eaf4) to seamlessly match light dashboard
-        d[i]     = 226;
+        d[i] = 226;
         d[i + 1] = 234;
         d[i + 2] = 244;
       }
@@ -106,11 +106,11 @@ function createLightMapCanvas(image, mapName = '', mode = 'sim') {
       else {
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
         if (lum < 75) {
-          d[i]     = 255;
+          d[i] = 255;
           d[i + 1] = 255;
           d[i + 2] = 255;
         } else if (lum > 170) {
-          d[i]     = 15;
+          d[i] = 15;
           d[i + 1] = 23;
           d[i + 2] = 42;
         }
@@ -126,34 +126,34 @@ function createLightMapCanvas(image, mapName = '', mode = 'sim') {
 }
 
 export default function MapView({ telemetry, selectedNodes = [], onSelectNode, activeMap = 'hospital_map', theme = 'dark', mode = 'sim' }) {
-  const canvasRef    = useRef(null);
+  const canvasRef = useRef(null);
   const containerRef = useRef(null);
 
   // ── Map state ─────────────────────────────────────────────────────────────
   const [meta, setMeta] = useState({
     resolution: DEFAULT_MAP_RES,
-    origin_x:   DEFAULT_ORIGIN_X,
-    origin_y:   DEFAULT_ORIGIN_Y,
-    width:      MAP_WIDTH_PX,
-    height:     MAP_HEIGHT_PX,
+    origin_x: DEFAULT_ORIGIN_X,
+    origin_y: DEFAULT_ORIGIN_Y,
+    width: MAP_WIDTH_PX,
+    height: MAP_HEIGHT_PX,
   });
   const [graphNodes, setGraphNodes] = useState([]);
-  const [mapImage,   setMapImage]   = useState(null);
+  const [mapImage, setMapImage] = useState(null);
   const [lightMapCanvas, setLightMapCanvas] = useState(null);
 
   // ── Viewport (pan & zoom) ─────────────────────────────────────────────────
   const [zoom, setZoom] = useState(1.8);
-  const [pan,  setPan]  = useState({ x: 0, y: 0 });
-  const isDraggingRef   = useRef(false);
-  const dragStartRef    = useRef({ x: 0, y: 0 });
-  const panStartRef     = useRef({ x: 0, y: 0 });
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const isDraggingRef = useRef(false);
+  const dragStartRef = useRef({ x: 0, y: 0 });
+  const panStartRef = useRef({ x: 0, y: 0 });
 
   // ── UI layer toggles ──────────────────────────────────────────────────────
   const [showPlaces, setShowPlaces] = useState(true);
-  const [showGraph,  setShowGraph]  = useState(false);
-  const [showPath,   setShowPath]   = useState(true);
-  const [showTrail,  setShowTrail]  = useState(true);
-  const [showScan,   setShowScan]   = useState(mode === 'hardware');
+  const [showGraph, setShowGraph] = useState(false);
+  const [showPath, setShowPath] = useState(true);
+  const [showTrail, setShowTrail] = useState(true);
+  const [showScan, setShowScan] = useState(mode === 'hardware');
   const [autoFollow, setAutoFollow] = useState(false);
   const [showObstacle, setShowObstacle] = useState(true);
   const [isDropObstacleMode, setIsDropObstacleMode] = useState(false);
@@ -182,16 +182,16 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
   }, []);
 
   // ── Interaction state ─────────────────────────────────────────────────────
-  const [namedPlaces,  setNamedPlaces]  = useState([]);
+  const [namedPlaces, setNamedPlaces] = useState([]);
   const [hoveredPlace, setHoveredPlace] = useState(null);
-  const [hoveredNode,  setHoveredNode]  = useState(null);
+  const [hoveredNode, setHoveredNode] = useState(null);
   const hoveredPlaceRef = useRef(null);
   hoveredPlaceRef.current = hoveredPlace;
   const hoveredNodeRef = useRef(null);
   hoveredNodeRef.current = hoveredNode;
-  const [cursorWorld,  setCursorWorld]  = useState(null);
+  const [cursorWorld, setCursorWorld] = useState(null);
   const [goalFeedback, setGoalFeedback] = useState(null);
-  const [lastGoal,     setLastGoal]     = useState(null);
+  const [lastGoal, setLastGoal] = useState(null);
 
   // External trigger for dropping obstacle (e.g. from control panel)
   useEffect(() => {
@@ -217,7 +217,7 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
   // ── Smoothed robot pose (LERP target) ─────────────────────────────────────
   // Stored in a ref so the 60fps render loop reads the latest without re-renders
   const smoothPoseRef = useRef({ x: 0, y: 0, yaw: 0 });
-  const rawPoseRef    = useRef({ x: 0, y: 0, yaw: 0 });
+  const rawPoseRef = useRef({ x: 0, y: 0, yaw: 0 });
 
   // ── Breadcrumb trail ──────────────────────────────────────────────────────
   const trailRef = useRef([]); // [{ px, py }, …] in map-pixel coords
@@ -241,10 +241,10 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       if (data && mounted) {
         const nextMeta = {
           resolution: data.resolution || DEFAULT_MAP_RES,
-          origin_x:   data.origin_x   ?? (activeMap === 'hospital_map' ? -8.50 : DEFAULT_ORIGIN_X),
-          origin_y:   data.origin_y   ?? (activeMap === 'hospital_map' ? -6.50 : DEFAULT_ORIGIN_Y),
-          width:      data.width       || (activeMap === 'hospital_map' ? 340 : MAP_WIDTH_PX),
-          height:     data.height      || (activeMap === 'hospital_map' ? 260 : MAP_HEIGHT_PX),
+          origin_x: data.origin_x ?? (activeMap === 'hospital_map' ? -8.50 : DEFAULT_ORIGIN_X),
+          origin_y: data.origin_y ?? (activeMap === 'hospital_map' ? -6.50 : DEFAULT_ORIGIN_Y),
+          width: data.width || (activeMap === 'hospital_map' ? 340 : MAP_WIDTH_PX),
+          height: data.height || (activeMap === 'hospital_map' ? 260 : MAP_HEIGHT_PX),
         };
         setMeta(nextMeta);
         setZoom(computeFitZoom(nextMeta.width, nextMeta.height));
@@ -272,7 +272,7 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
     let mounted = true;
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    img.onload  = () => { if (mounted) setMapImage(img); };
+    img.onload = () => { if (mounted) setMapImage(img); };
     img.onerror = () => {
       bridge.getMapImage(activeMap).then((res) => {
         if (res?.image && mounted) {
@@ -342,14 +342,14 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
 
     // Add breadcrumb if robot moved far enough
     const res = meta.resolution || DEFAULT_MAP_RES;
-    const ox  = meta.origin_x   ?? DEFAULT_ORIGIN_X;
-    const oy  = meta.origin_y   ?? DEFAULT_ORIGIN_Y;
-    const ht  = meta.height      || MAP_HEIGHT_PX;
-    const px  = (x - ox) / res;
-    const py  = ht - (y - oy) / res;
+    const ox = meta.origin_x ?? DEFAULT_ORIGIN_X;
+    const oy = meta.origin_y ?? DEFAULT_ORIGIN_Y;
+    const ht = meta.height || MAP_HEIGHT_PX;
+    const px = (x - ox) / res;
+    const py = ht - (y - oy) / res;
 
     const trail = trailRef.current;
-    const last  = trail[trail.length - 1];
+    const last = trail[trail.length - 1];
     if (!last || Math.hypot(px - last.px, py - last.py) >= TRAIL_MIN_DIST / res) {
       trail.push({ px, py });
       if (trail.length > TRAIL_MAX_POINTS) trail.shift();
@@ -370,11 +370,11 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
   const screenToWorld = useCallback(
     (sx, sy, canvas) => {
       if (!canvas) return null;
-      const rect      = canvas.getBoundingClientRect();
-      const centerOffsetX = canvas.clientWidth  / 2 + pan.x;
+      const rect = canvas.getBoundingClientRect();
+      const centerOffsetX = canvas.clientWidth / 2 + pan.x;
       const centerOffsetY = canvas.clientHeight / 2 + pan.y;
-      const px = (sx - rect.left  - centerOffsetX) / zoom + meta.width  / 2;
-      const py = (sy - rect.top   - centerOffsetY) / zoom + meta.height / 2;
+      const px = (sx - rect.left - centerOffsetX) / zoom + meta.width / 2;
+      const py = (sy - rect.top - centerOffsetY) / zoom + meta.height / 2;
       return {
         wx: meta.origin_x + px * meta.resolution,
         wy: meta.origin_y + (meta.height - py) * meta.resolution,
@@ -395,11 +395,11 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
 
     const render = () => {
       const dpr = window.devicePixelRatio || 1;
-      const w   = canvas.clientWidth;
-      const h   = canvas.clientHeight;
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
 
       if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
-        canvas.width  = w * dpr;
+        canvas.width = w * dpr;
         canvas.height = h * dpr;
       }
 
@@ -412,13 +412,13 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
 
       // ── LERP smooth pose ────────────────────────────────────────────────
       const raw = rawPoseRef.current;
-      const sp  = smoothPoseRef.current;
+      const sp = smoothPoseRef.current;
 
-      sp.x   += (raw.x   - sp.x)   * LERP_FACTOR;
-      sp.y   += (raw.y   - sp.y)   * LERP_FACTOR;
+      sp.x += (raw.x - sp.x) * LERP_FACTOR;
+      sp.y += (raw.y - sp.y) * LERP_FACTOR;
       // Yaw LERP with angle wrapping
       let dyaw = raw.yaw - sp.yaw;
-      if (dyaw >  Math.PI) dyaw -= 2 * Math.PI;
+      if (dyaw > Math.PI) dyaw -= 2 * Math.PI;
       if (dyaw < -Math.PI) dyaw += 2 * Math.PI;
       sp.yaw += dyaw * LERP_FACTOR;
 
@@ -427,7 +427,7 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       // ── Auto-follow: adjust pan so robot stays centred ─────────────────
       if (autoFollow) {
         // Where robot is in screen space (before pan applied)
-        const targetPanX = -(rx - meta.width  / 2) * zoom;
+        const targetPanX = -(rx - meta.width / 2) * zoom;
         const targetPanY = -(ry - meta.height / 2) * zoom;
         // Smooth follow pan
         if (autoFollowPanRef.current === null) {
@@ -472,7 +472,7 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
         ctx.strokeStyle = isWhiteFloor ? '#cbdced' : '#1a2035';
         ctx.lineWidth = 0.5;
         const gridPx = 1 / meta.resolution; // 1 m grid
-        for (let gx = 0; gx < meta.width;  gx += gridPx) {
+        for (let gx = 0; gx < meta.width; gx += gridPx) {
           ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, meta.height); ctx.stroke();
         }
         for (let gy = 0; gy < meta.height; gy += gridPx) {
@@ -487,16 +487,20 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
 
       // ── Layer 2: Topological Graph Nodes ───────────────────────────────
       if (showGraph && graphNodes.length > 0) {
+        const denseScale = graphNodes.length > 800 ? 0.85 : 1.0;
+        const baseR = Math.min(1.05, (4.8 * denseScale) / zoom);
+        const hoverR = Math.min(1.8, 6.4 / zoom);
+        const selR = Math.min(2.2, 7.2 / zoom);
         for (const n of graphNodes) {
-          const isSel   = selectedNodes.includes(n.id);
+          const isSel = selectedNodes.includes(n.id);
           const isHover = curHoveredNode?.id === n.id;
           ctx.beginPath();
-          ctx.arc(n.px, n.py, isSel ? 4 : isHover ? 3.5 : 1.5, 0, Math.PI * 2);
+          ctx.arc(n.px, n.py, isSel ? selR : isHover ? hoverR : baseR, 0, Math.PI * 2);
           ctx.fillStyle = isSel ? (isWhiteFloor ? '#2563eb' : '#00f0ff') : isHover ? '#ffaa00' : (isWhiteFloor ? 'rgba(2, 132, 199, 0.75)' : 'rgba(0,240,255,0.45)');
           ctx.fill();
           if (isSel) {
             ctx.strokeStyle = isWhiteFloor ? '#0f172a' : '#ffffff';
-            ctx.lineWidth   = 1.2 / zoom;
+            ctx.lineWidth = 1.2 / zoom;
             ctx.stroke();
           }
         }
@@ -510,7 +514,7 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
           const isNavTarget = Boolean(
             curTelemetry?.active_place_nav &&
             (curTelemetry.active_place_nav.target_place === p.name ||
-             curTelemetry.active_place_nav.target_node === p.node_id)
+              curTelemetry.active_place_nav.target_node === p.node_id)
           );
           const markerClr = isNavTarget ? '#06b6d4' : (isHover ? '#38bdf8' : '#10b981');
 
@@ -566,9 +570,9 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       if (showPath && pathWpts.length >= 2) {
         ctx.save();
         ctx.strokeStyle = 'rgba(244,63,94,0.9)';
-        ctx.lineWidth   = 2.5 / zoom;
+        ctx.lineWidth = 2.5 / zoom;
         ctx.shadowColor = 'rgba(244,63,94,0.7)';
-        ctx.shadowBlur  = 10;
+        ctx.shadowBlur = 10;
         ctx.setLineDash([4 / zoom, 3 / zoom]);
         ctx.beginPath();
         for (let i = 0; i < pathWpts.length; i++) {
@@ -587,9 +591,9 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
           const alpha = i / trail.length;
           ctx.beginPath();
           ctx.strokeStyle = isWhiteFloor ? `rgba(2, 132, 199, ${alpha * 0.75})` : `rgba(0, 212, 255, ${alpha * 0.55})`;
-          ctx.lineWidth   = (1.5 + alpha * 1.5) / zoom;
+          ctx.lineWidth = (1.5 + alpha * 1.5) / zoom;
           ctx.moveTo(trail[i - 1].px, trail[i - 1].py);
-          ctx.lineTo(trail[i].px,     trail[i].py);
+          ctx.lineTo(trail[i].px, trail[i].py);
           ctx.stroke();
         }
         // Trailing glow dot at tail
@@ -636,23 +640,23 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
         ctx.strokeStyle = isLight
           ? `rgba(5, 150, 105, ${0.45 + pulse * 0.45})`
           : `rgba(0,255,136,${0.4 + pulse * 0.4})`;
-        ctx.lineWidth   = 2 / zoom;
+        ctx.lineWidth = 2 / zoom;
         ctx.shadowColor = isLight ? 'rgba(5, 150, 105, 0.4)' : 'rgba(0,255,136,0.6)';
-        ctx.shadowBlur  = 12;
+        ctx.shadowBlur = 12;
         ctx.stroke();
 
         // Inner solid ring
         ctx.beginPath();
         ctx.arc(gx, gy, 5 / zoom, 0, Math.PI * 2);
         ctx.strokeStyle = isLight ? '#059669' : '#00ff88';
-        ctx.lineWidth   = 1.5 / zoom;
-        ctx.shadowBlur  = 6;
+        ctx.lineWidth = 1.5 / zoom;
+        ctx.shadowBlur = 6;
         ctx.stroke();
 
         // Crosshair
         ctx.strokeStyle = isLight ? 'rgba(5, 150, 105, 0.85)' : 'rgba(0,255,136,0.7)';
-        ctx.lineWidth   = 1 / zoom;
-        ctx.shadowBlur  = 0;
+        ctx.lineWidth = 1 / zoom;
+        ctx.shadowBlur = 0;
         const ch = 12 / zoom;
         ctx.beginPath();
         ctx.moveTo(gx - ch, gy); ctx.lineTo(gx + ch, gy);
@@ -662,15 +666,15 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       }
 
       // ── Layer 7: Robot — Headlight Cone ────────────────────────────────
-      const robotYaw    = sp.yaw;
+      const robotYaw = sp.yaw;
       const headlightLen = 30 / zoom;  // ~1.5 m in world
-      const coneAngle   = Math.PI / 5; // 36° half-angle
+      const coneAngle = Math.PI / 5; // 36° half-angle
 
       ctx.save();
       const coneGrad = ctx.createRadialGradient(rx, ry, 0, rx, ry, headlightLen);
-      coneGrad.addColorStop(0,   'rgba(255,255,200,0.25)');
+      coneGrad.addColorStop(0, 'rgba(255,255,200,0.25)');
       coneGrad.addColorStop(0.5, 'rgba(255,255,180,0.10)');
-      coneGrad.addColorStop(1,   'rgba(255,255,150,0)');
+      coneGrad.addColorStop(1, 'rgba(255,255,150,0)');
       ctx.fillStyle = coneGrad;
       ctx.beginPath();
       ctx.moveTo(rx, ry);
@@ -685,37 +689,37 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       const robotRadiusPx = 0.18 / meta.resolution;
 
       // Determine status colour from nav_state
-      const navState  = curTelemetry?.nav_state || 'IDLE';
+      const navState = curTelemetry?.nav_state || 'IDLE';
       const statusClr =
-        navState === 'NAVIGATING'   ? '#00ff9d' :
-        navState === 'YIELDING'     ? '#ff8c00' :
-        navState === 'ESTOP'        ? '#ff3355' :
-        navState === 'MAP_MISMATCH' ? '#ff3355' :
-        navState === 'WHEEL_SLIP'   ? '#f59e0b' :
-        navState === 'ARRIVED'      ? '#ffd700' :
-        navState === 'PLANNING'     ? '#3b82f6' :
-        '#4a5580'; // IDLE
+        navState === 'NAVIGATING' ? '#00ff9d' :
+          navState === 'YIELDING' ? '#ff8c00' :
+            navState === 'ESTOP' ? '#ff3355' :
+              navState === 'MAP_MISMATCH' ? '#ff3355' :
+                navState === 'WHEEL_SLIP' ? '#f59e0b' :
+                  navState === 'ARRIVED' ? '#ffd700' :
+                    navState === 'PLANNING' ? '#3b82f6' :
+                      '#4a5580'; // IDLE
 
       ctx.save();
 
       // Safety clearance ring (faint)
       ctx.beginPath();
       ctx.arc(rx, ry, robotRadiusPx, 0, Math.PI * 2);
-      ctx.fillStyle   = `${statusClr}18`;
+      ctx.fillStyle = `${statusClr}18`;
       ctx.fill();
       ctx.strokeStyle = `${statusClr}60`;
-      ctx.lineWidth   = 1 / zoom;
+      ctx.lineWidth = 1 / zoom;
       ctx.stroke();
 
       // Robot body disc
       ctx.beginPath();
       ctx.arc(rx, ry, robotRadiusPx * 0.65, 0, Math.PI * 2);
-      ctx.fillStyle   = isWhiteFloor ? 'rgba(2, 132, 199, 0.25)' : 'rgba(0,212,255,0.22)';
+      ctx.fillStyle = isWhiteFloor ? 'rgba(2, 132, 199, 0.25)' : 'rgba(0,212,255,0.22)';
       ctx.fill();
       ctx.strokeStyle = isWhiteFloor ? '#0284c7' : '#00d4ff';
-      ctx.lineWidth   = 1.8 / zoom;
+      ctx.lineWidth = 1.8 / zoom;
       ctx.shadowColor = isWhiteFloor ? 'rgba(2, 132, 199, 0.4)' : '#00d4ff';
-      ctx.shadowBlur  = isWhiteFloor ? 8 : 14;
+      ctx.shadowBlur = isWhiteFloor ? 8 : 14;
       ctx.stroke();
 
       // Heading direction arrow
@@ -728,9 +732,9 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       ctx.moveTo(rx, ry);
       ctx.lineTo(arrowEnd.x, arrowEnd.y);
       ctx.strokeStyle = statusClr;
-      ctx.lineWidth   = 2.5 / zoom;
+      ctx.lineWidth = 2.5 / zoom;
       ctx.shadowColor = statusClr;
-      ctx.shadowBlur  = 12;
+      ctx.shadowBlur = 12;
       ctx.stroke();
 
       // Arrowhead
@@ -763,7 +767,7 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
         ctx.beginPath();
         ctx.arc(rx, ry, robotRadiusPx + (3 + bp * 4) / zoom, 0, Math.PI * 2);
         ctx.strokeStyle = `${statusClr}${Math.round(40 + bp * 60).toString(16)}`;
-        ctx.lineWidth   = 1.5 / zoom;
+        ctx.lineWidth = 1.5 / zoom;
         ctx.stroke();
       }
 
@@ -916,8 +920,8 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
     if (e.button === 1 || e.button === 2 || e.shiftKey || e.altKey) {
       e.preventDefault();
       isDraggingRef.current = true;
-      dragStartRef.current  = { x: e.clientX, y: e.clientY };
-      panStartRef.current   = { ...pan };
+      dragStartRef.current = { x: e.clientX, y: e.clientY };
+      panStartRef.current = { ...pan };
     }
   };
 
@@ -951,7 +955,7 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
 
       // Check hovered node
       if (showGraph && graphNodes.length > 0) {
-        let nearest = null, minDist = 7 / zoom;
+        let nearest = null, minDist = Math.max(2.2, 8 / zoom);
         for (const n of graphNodes) {
           const d = Math.hypot(n.px - world.px, n.py - world.py);
           if (d < minDist) { minDist = d; nearest = n; }
@@ -1003,7 +1007,7 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
     }
     if (isDraggingRef.current || isSetPoseMode || e.button !== 0) return;
     const canvas = canvasRef.current;
-    const world  = screenToWorld(e.clientX, e.clientY, canvas);
+    const world = screenToWorld(e.clientX, e.clientY, canvas);
     if (!world) return;
 
     // Handle Drop Obstacle Mode
@@ -1085,12 +1089,12 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       onWheel={handleWheel}
       onClick={handleClick}
       style={{
-        position:     'relative',
-        width:        '100%',
-        height:       '100%',
-        overflow:     'hidden',
+        position: 'relative',
+        width: '100%',
+        height: '100%',
+        overflow: 'hidden',
         borderRadius: 12,
-        cursor:       isDraggingRef.current ? 'grabbing' : hoveredNode ? 'pointer' : 'crosshair',
+        cursor: isDraggingRef.current ? 'grabbing' : hoveredNode ? 'pointer' : 'crosshair',
       }}
     >
       <canvas ref={canvasRef} style={{ width: '100%', height: '100%', display: 'block' }} />
@@ -1301,7 +1305,7 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       {/* ── Zoom controls ── */}
       <div className="map-hud-zoom">
         <button className="btn-icon" onClick={(e) => { e.stopPropagation(); setZoom(z => Math.min(z * 1.25, 10)); }}>+</button>
-        <button className="btn-icon" onClick={(e) => { e.stopPropagation(); setZoom(z => Math.max(z * 0.8,  0.5)); }}>−</button>
+        <button className="btn-icon" onClick={(e) => { e.stopPropagation(); setZoom(z => Math.max(z * 0.8, 0.5)); }}>−</button>
         <button className="btn-icon btn-reset" onClick={(e) => { e.stopPropagation(); handleResetView(); }} title="Reset View">⊙</button>
       </div>
 
@@ -1329,8 +1333,8 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
           {showPlaces && hoveredPlace
             ? 'Click station pin to add to mission waypoints'
             : showGraph
-            ? 'Click node to queue waypoint · Click floor to navigate · Shift+Drag to pan'
-            : 'Click floor to navigate · Shift+Drag to pan · Scroll to zoom'}
+              ? 'Click node to queue waypoint · Click floor to navigate · Shift+Drag to pan'
+              : 'Click floor to navigate · Shift+Drag to pan · Scroll to zoom'}
         </div>
       </div>
 

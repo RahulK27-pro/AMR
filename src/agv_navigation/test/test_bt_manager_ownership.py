@@ -35,7 +35,12 @@ def _make_fake_node(now_sec=10.0):
 
     class _FakeClock:
         def now(self):
-            return SimpleNamespace(nanoseconds=int(now_sec * 1e9))
+            sec = int(now_sec)
+            nsec = int((now_sec - sec) * 1e9)
+            return SimpleNamespace(
+                nanoseconds=int(now_sec * 1e9),
+                to_msg=lambda: SimpleNamespace(sec=sec, nanosec=nsec),
+            )
 
     class _FakeLogger:
         def info(self, msg, *a, **kw):
@@ -270,3 +275,24 @@ def test_bt_manager_callbacks_and_empty_sequence_cancel(monkeypatch, tmp_path):
         assert bt_node.blackboard.get("mission_status") == "MOTOR_STALL"
     finally:
         bt_node.destroy_node()
+
+
+def test_plan_topological_path_resets_stale_arrived_status_on_next_goal():
+    """Verify multi-goal dispatch clears stale ARRIVED status so Goal 2 is not dropped immediately."""
+    fake_node = _make_fake_node(now_sec=20.0)
+    published = []
+    bb = bt_mod.SimpleBlackboard()
+    bb.set("current_goal", None)
+    bb.set("goal_queue", [(2.0, 3.0)])
+    bb.set("mission_status", "ARRIVED")
+    bb.set("goal_pub", SimpleNamespace(publish=lambda msg: published.append((msg.pose.position.x, msg.pose.position.y))))
+
+    plan_beh = bt_mod.PlanTopologicalPath("Plan_Topological_Path", fake_node, bb)
+    exec_beh = bt_mod.ExecuteMPPINavigation("Execute_MPPI_Nav", fake_node, bb)
+
+    assert plan_beh.update() == py_trees.common.Status.SUCCESS
+    assert published == [(2.0, 3.0)]
+    assert bb.get("current_goal") == (2.0, 3.0)
+    assert bb.get("mission_status") == "IDLE"
+    assert exec_beh.update() == py_trees.common.Status.RUNNING
+    assert bb.get("current_goal") == (2.0, 3.0)

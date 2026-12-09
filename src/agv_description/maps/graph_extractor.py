@@ -319,14 +319,145 @@ def bresenham_line(x0, y0, x1, y1):
     return points
 
 
+def _sample_candidate_nodes(
+    width: int,
+    height: int,
+    origin: List[float],
+    resolution: float,
+    dist_transform: np.ndarray,
+    min_clearance: float,
+    step_corridor: float,
+    step_medium: float,
+    step_open: float,
+    use_ml_segmentation: bool,
+    pred_mask: Optional[np.ndarray],
+    seg_probs: Optional[np.ndarray],
+) -> List[Tuple[int, int]]:
+    """Sample traversable candidate pixels using ML-guided or clearance-based multi-resolution grids."""
+    candidate_nodes: List[Tuple[int, int]] = []
+    candidate_set = set()
+
+    def try_add_node(px: int, py: int) -> bool:
+        if 0 <= px < width and 0 <= py < height:
+            if (px, py) not in candidate_set and dist_transform[py, px] * resolution >= min_clearance:
+                candidate_set.add((px, py))
+                candidate_nodes.append((px, py))
+                return True
+        return False
+
+    step_c_px = max(1, int(round(step_corridor / resolution)))
+    step_m_px = max(1, int(round(step_medium / resolution)))
+    step_o_px = max(1, int(round(step_open / resolution)))
+
+    if use_ml_segmentation and pred_mask is not None and seg_probs is not None:
+        _sample_ml_guided_nodes(
+            pred_mask=pred_mask,
+            seg_probs=seg_probs,
+            dist_transform=dist_transform,
+            resolution=resolution,
+            min_clearance=min_clearance,
+            step_c_px=step_c_px,
+            step_m_px=step_m_px,
+            step_o_px=step_o_px,
+            try_add_node=try_add_node,
+        )
+        return candidate_nodes
+
+    # Legacy multi-resolution clearance sampling
+    for y in range(0, height, step_o_px):
+        for x in range(0, width, step_o_px):
+            if dist_transform[y, x] * resolution > 2.0:
+                try_add_node(x, y)
+
+    for y in range(0, height, step_m_px):
+        for x in range(0, width, step_m_px):
+            c = dist_transform[y, x] * resolution
+            if 1.0 <= c <= 2.0:
+                try_add_node(x, y)
+
+    for y in range(0, height, step_c_px):
+        for x in range(0, width, step_c_px):
+            c = dist_transform[y, x] * resolution
+            if min_clearance <= c < 1.0:
+                try_add_node(x, y)
+
+    # Legacy hardcoded hospital doorway waypoints (only when ML segmentation is disabled/unavailable)
+    if abs(width * resolution - 17.0) < 1.0 and abs(height * resolution - 13.0) < 1.0:
+        print("Hospital environment detected (legacy mode). Adding hardcoded doorway transit waypoints...")
+        hospital_waypoints = [
+            # R1 (Patient Room 1)
+            (-5.30, 0.0), (-5.30, 1.075), (-5.30, 1.60), (-6.0, 2.5), (-6.0, 4.5),
+            # R2 (Patient Room 2)
+            (-2.10, 0.0), (-2.10, 1.075), (-2.10, 1.60), (-3.2, 2.5), (-3.2, 4.5),
+            # DR (Doctor's Room): Entry and West Aisle past desk to northern area
+            (-1.00, 0.0), (-1.00, 1.075), (-1.00, 1.60), (-1.25, 2.40), (-1.25, 3.20), (-1.25, 4.00), (-0.30, 5.20),
+            # LAB (Laboratory)
+            ( 2.15, 0.0), ( 2.15, 1.075), ( 2.15, 1.60), ( 3.0, 2.8), ( 3.0, 4.5),
+            # SC (Sample Collection): Entry and West Aisle past phlebotomy chair
+            ( 5.30, 0.0), ( 5.30, 1.075), ( 5.30, 1.60), ( 5.08, 2.50), ( 5.08, 3.80), ( 6.0, 5.0),
+            # PH (Pharmacy): Doorway and clear transit aisle between counter (X=-5.45) and wall (X=-4.60)
+            (-5.10, 0.0), (-5.10, -1.075), (-5.10, -1.60),
+            (-5.05, -2.20), (-5.05, -2.80), (-5.05, -3.40), (-5.05, -4.00), (-5.05, -4.60),
+            (-5.60, -4.60), (-6.00, -4.60), (-6.00, -2.20),
+            # RW (Reception & Waiting)
+            (-1.95, 0.0), (-1.95, -1.075), (-1.95, -1.60), (-1.95, -3.0), (-1.95, -4.5),
+            # NS (Nurses Station): Entry and Middle Aisle past cabinet
+            ( 1.20, 0.0), ( 1.20, -1.075), ( 1.20, -1.60), ( 1.50, -2.50), ( 1.50, -3.50), ( 1.50, -4.80),
+            # UT (Utility)
+            ( 4.35, 0.0), ( 4.35, -1.075), ( 4.35, -1.60), ( 5.0, -2.5), ( 5.0, -4.5),
+            # Toilet M: Doorway at X=7.15
+            ( 7.15, 0.0), ( 7.15, -1.075), ( 7.15, -1.55), ( 7.15, -2.30),
+            # Toilet F: Doorway from UT at X=6.325, Y=-4.45
+            ( 5.50, -4.45), ( 5.90, -4.45), ( 6.325, -4.45), ( 6.70, -4.45), ( 7.00, -4.45), ( 7.00, -5.20),
+            # Main South Entrance
+            (-1.95, -5.20), (-1.95, -5.925),
+        ]
+        corridor_xs = [round(float(x), 2) for x in np.arange(-6.80, 6.81, 0.35)]
+        if 0.0 not in corridor_xs:
+            corridor_xs.append(0.0)
+            corridor_xs.sort()
+        for cx in corridor_xs:
+            hospital_waypoints.append((cx, 0.0))
+        for wx, wy in hospital_waypoints:
+            gx = int(round((wx - origin[0]) / resolution))
+            gy = int(round((wy - origin[1]) / resolution))
+            py = (height - 1) - gy
+            px = gx
+            try_add_node(px, py)
+
+    return candidate_nodes
+
+
+def _compute_connected_components(valid_nodes: set, adj: Dict[int, Any]) -> List[set]:
+    """Compute connected components via BFS over valid nodes."""
+    visited = set()
+    components: List[set] = []
+    for i in valid_nodes:
+        if i not in visited:
+            comp = set()
+            queue = [i]
+            visited.add(i)
+            while queue:
+                curr = queue.pop(0)
+                comp.add(curr)
+                for neighbor in adj[curr]:
+                    if neighbor not in visited:
+                        visited.add(neighbor)
+                        queue.append(neighbor)
+            components.append(comp)
+    return components
+
+
 def extract_graph(
     map_yaml_path,
     robot_radius: float = 0.11,
     safety_margin: float = 0.09,
-    global_search_radius: float = 2.5,
-    step_corridor: float = 0.40,
-    step_medium: float = 0.55,
-    step_open: float = 0.85,
+    global_search_radius: float = 2.0,
+    step_corridor: float = 0.20,
+    step_medium: float = 0.25,
+    step_open: float = 0.35,
+    max_neighbors: int = 12,
+    min_density_multiplier: float = 2.0,
     output_json: str = None,
     output_vis: str = None,
     sync_default: bool = False,
@@ -337,7 +468,7 @@ def extract_graph(
     edge_cost_model_path: Optional[str] = None,
     priors_path: Optional[str] = None,
 ) -> dict:
-    """Extracts a topological navigation roadmap (nodes & edges) from an occupancy grid map."""
+    """Extracts a >=2x-density topological navigation roadmap with k-NN LoS edge capping."""
     print(f"Loading map from {map_yaml_path}...")
     map_yaml_str = str(map_yaml_path)
     with open(map_yaml_str, 'r', encoding='utf-8') as f:
@@ -399,173 +530,181 @@ def extract_graph(
             ml_segmentation_used = False
 
     print("Generating Adaptive Multi-Resolution Grid...")
-    candidate_nodes: List[Tuple[int, int]] = []
-    candidate_set = set()
+    baseline_nodes = _sample_candidate_nodes(
+        width=width,
+        height=height,
+        origin=origin,
+        resolution=resolution,
+        dist_transform=dist_transform,
+        min_clearance=min_clearance,
+        step_corridor=0.40,
+        step_medium=0.55,
+        step_open=0.85,
+        use_ml_segmentation=use_ml_segmentation,
+        pred_mask=pred_mask,
+        seg_probs=seg_probs,
+    )
+    baseline_count = len(baseline_nodes)
+    required_min_nodes = int(math.ceil(float(min_density_multiplier) * baseline_count)) if min_density_multiplier > 0 else 0
 
-    def try_add_node(px, py):
-        if 0 <= px < width and 0 <= py < height:
-            if (px, py) not in candidate_set and dist_transform[py, px] * resolution >= min_clearance:
-                candidate_set.add((px, py))
-                candidate_nodes.append((px, py))
-                return True
-        return False
+    eff_step_c = float(step_corridor)
+    eff_step_m = float(step_medium)
+    eff_step_o = float(step_open)
+    candidate_nodes = _sample_candidate_nodes(
+        width=width,
+        height=height,
+        origin=origin,
+        resolution=resolution,
+        dist_transform=dist_transform,
+        min_clearance=min_clearance,
+        step_corridor=eff_step_c,
+        step_medium=eff_step_m,
+        step_open=eff_step_o,
+        use_ml_segmentation=use_ml_segmentation,
+        pred_mask=pred_mask,
+        seg_probs=seg_probs,
+    )
 
-    step_c_px = max(1, int(step_corridor / resolution))
-    step_m_px = max(1, int(step_medium / resolution))
-    step_o_px = max(1, int(step_open / resolution))
-
-    if use_ml_segmentation and pred_mask is not None and seg_probs is not None:
-        _sample_ml_guided_nodes(
+    # Mandate: enforce >= min_density_multiplier (default 2.0x) over the legacy 0.40/0.55/0.85 baseline
+    while required_min_nodes > 0 and len(candidate_nodes) < required_min_nodes:
+        next_c = max(resolution, round(eff_step_c * 0.85, 4))
+        next_m = max(resolution, round(eff_step_m * 0.85, 4))
+        next_o = max(resolution, round(eff_step_o * 0.85, 4))
+        if (
+            max(1, int(round(next_c / resolution))) == max(1, int(round(eff_step_c / resolution)))
+            and max(1, int(round(next_m / resolution))) == max(1, int(round(eff_step_m / resolution)))
+            and max(1, int(round(next_o / resolution))) == max(1, int(round(eff_step_o / resolution)))
+        ):
+            if eff_step_c <= resolution and eff_step_m <= resolution and eff_step_o <= resolution:
+                break
+            next_c = max(resolution, eff_step_c - resolution)
+            next_m = max(resolution, eff_step_m - resolution)
+            next_o = max(resolution, eff_step_o - resolution)
+        eff_step_c, eff_step_m, eff_step_o = next_c, next_m, next_o
+        candidate_nodes = _sample_candidate_nodes(
+            width=width,
+            height=height,
+            origin=origin,
+            resolution=resolution,
+            dist_transform=dist_transform,
+            min_clearance=min_clearance,
+            step_corridor=eff_step_c,
+            step_medium=eff_step_m,
+            step_open=eff_step_o,
+            use_ml_segmentation=use_ml_segmentation,
             pred_mask=pred_mask,
             seg_probs=seg_probs,
-            dist_transform=dist_transform,
-            resolution=resolution,
-            min_clearance=min_clearance,
-            step_c_px=step_c_px,
-            step_m_px=step_m_px,
-            step_o_px=step_o_px,
-            try_add_node=try_add_node,
         )
-    else:
-        # Legacy multi-resolution clearance sampling
-        for y in range(0, height, step_o_px):
-            for x in range(0, width, step_o_px):
-                if dist_transform[y, x] * resolution > 2.0:
-                    try_add_node(x, y)
 
-        for y in range(0, height, step_m_px):
-            for x in range(0, width, step_m_px):
-                c = dist_transform[y, x] * resolution
-                if 1.0 <= c <= 2.0:
-                    try_add_node(x, y)
+    print(
+        f"Generated {len(candidate_nodes)} candidate nodes "
+        f"(baseline={baseline_count}, ratio={len(candidate_nodes) / max(1, baseline_count):.2f}x, "
+        f"steps={eff_step_c:.2f}/{eff_step_m:.2f}/{eff_step_o:.2f}m)."
+    )
 
-        for y in range(0, height, step_c_px):
-            for x in range(0, width, step_c_px):
-                c = dist_transform[y, x] * resolution
-                if min_clearance <= c < 1.0:
-                    try_add_node(x, y)
-
-        # Legacy hardcoded hospital doorway waypoints (only when ML segmentation is disabled/unavailable)
-        if abs(width * resolution - 17.0) < 1.0 and abs(height * resolution - 13.0) < 1.0:
-            print("Hospital environment detected (legacy mode). Adding hardcoded doorway transit waypoints...")
-            hospital_waypoints = [
-                # R1 (Patient Room 1)
-                (-5.30, 0.0), (-5.30, 1.075), (-5.30, 1.60), (-6.0, 2.5), (-6.0, 4.5),
-                # R2 (Patient Room 2)
-                (-2.10, 0.0), (-2.10, 1.075), (-2.10, 1.60), (-3.2, 2.5), (-3.2, 4.5),
-                # DR (Doctor's Room): Entry and West Aisle past desk to northern area
-                (-1.00, 0.0), (-1.00, 1.075), (-1.00, 1.60), (-1.25, 2.40), (-1.25, 3.20), (-1.25, 4.00), (-0.30, 5.20),
-                # LAB (Laboratory)
-                ( 2.15, 0.0), ( 2.15, 1.075), ( 2.15, 1.60), ( 3.0, 2.8), ( 3.0, 4.5),
-                # SC (Sample Collection): Entry and West Aisle past phlebotomy chair
-                ( 5.30, 0.0), ( 5.30, 1.075), ( 5.30, 1.60), ( 5.08, 2.50), ( 5.08, 3.80), ( 6.0, 5.0),
-                # PH (Pharmacy): Doorway and clear transit aisle between counter (X=-5.45) and wall (X=-4.60)
-                (-5.10, 0.0), (-5.10, -1.075), (-5.10, -1.60),
-                (-5.05, -2.20), (-5.05, -2.80), (-5.05, -3.40), (-5.05, -4.00), (-5.05, -4.60),
-                (-5.60, -4.60), (-6.00, -4.60), (-6.00, -2.20),
-                # RW (Reception & Waiting)
-                (-1.95, 0.0), (-1.95, -1.075), (-1.95, -1.60), (-1.95, -3.0), (-1.95, -4.5),
-                # NS (Nurses Station): Entry and Middle Aisle past cabinet
-                ( 1.20, 0.0), ( 1.20, -1.075), ( 1.20, -1.60), ( 1.50, -2.50), ( 1.50, -3.50), ( 1.50, -4.80),
-                # UT (Utility)
-                ( 4.35, 0.0), ( 4.35, -1.075), ( 4.35, -1.60), ( 5.0, -2.5), ( 5.0, -4.5),
-                # Toilet M: Doorway at X=7.15
-                ( 7.15, 0.0), ( 7.15, -1.075), ( 7.15, -1.55), ( 7.15, -2.30),
-                # Toilet F: Doorway from UT at X=6.325, Y=-4.45
-                ( 5.50, -4.45), ( 5.90, -4.45), ( 6.325, -4.45), ( 6.70, -4.45), ( 7.00, -4.45), ( 7.00, -5.20),
-                # Main South Entrance
-                (-1.95, -5.20), (-1.95, -5.925),
-            ]
-            corridor_xs = [round(float(x), 2) for x in np.arange(-6.80, 6.81, 0.35)]
-            if 0.0 not in corridor_xs:
-                corridor_xs.append(0.0)
-                corridor_xs.sort()
-            for cx in corridor_xs:
-                hospital_waypoints.append((cx, 0.0))
-            for wx, wy in hospital_waypoints:
-                gx = int(round((wx - origin[0]) / resolution))
-                gy = int(round((wy - origin[1]) / resolution))
-                py = (height - 1) - gy
-                px = gx
-                try_add_node(px, py)
-
-    print(f"Generated {len(candidate_nodes)} candidate nodes.")
-
-    # Build Graph using Fast Spatial Bucketing
+    # Build Graph using Fast Spatial Bucketing + Nearest-k LoS Edge Capping (O(N) edges)
     print("Connecting nodes using Line of Sight checks...")
     radius_px = global_search_radius / resolution
-    cell_size = radius_px
-    grid_buckets = {}
+    cell_size = max(1.0, radius_px)
+    grid_buckets: Dict[Tuple[int, int], List[int]] = {}
 
     for idx, (px, py) in enumerate(candidate_nodes):
         cell = (int(px // cell_size), int(py // cell_size))
-        if cell not in grid_buckets:
-            grid_buckets[cell] = []
-        grid_buckets[cell].append(idx)
+        grid_buckets.setdefault(cell, []).append(idx)
 
-    edges = []
-    adj = {i: [] for i in range(len(candidate_nodes))}
-    checked_pairs = set()
+    edges: List[Tuple[int, int, float]] = []
+    adj: Dict[int, set] = {i: set() for i in range(len(candidate_nodes))}
+    los_cache: Dict[Tuple[int, int], bool] = {}
 
-    for cell, node_indices in grid_buckets.items():
-        cx, cy = cell
-        neighbor_indices = []
+    def _has_los(u: int, v: int) -> bool:
+        pair = (u, v) if u < v else (v, u)
+        cached = los_cache.get(pair)
+        if cached is not None:
+            return cached
+        x0, y0 = candidate_nodes[u]
+        x1, y1 = candidate_nodes[v]
+        for (lx, ly) in bresenham_line(x0, y0, x1, y1):
+            if lx < 0 or lx >= width or ly < 0 or ly >= height:
+                los_cache[pair] = False
+                return False
+            if dist_transform[ly, lx] * resolution < min_clearance:
+                los_cache[pair] = False
+                return False
+        los_cache[pair] = True
+        return True
+
+    def _add_edge(u: int, v: int, dist_px: float) -> None:
+        if v not in adj[u]:
+            adj[u].add(v)
+            adj[v].add(u)
+            a, b = (u, v) if u < v else (v, u)
+            edges.append((a, b, dist_px * resolution))
+
+    neigh_cap = int(max_neighbors) if max_neighbors and max_neighbors > 0 else 0
+
+    for i, (x0, y0) in enumerate(candidate_nodes):
+        cx, cy = int(x0 // cell_size), int(y0 // cell_size)
+        nearby: List[Tuple[float, int]] = []
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
-                n_cell = (cx + dx, cy + dy)
-                if n_cell in grid_buckets:
-                    neighbor_indices.extend(grid_buckets[n_cell])
+                for j in grid_buckets.get((cx + dx, cy + dy), ()):
+                    if j == i:
+                        continue
+                    x1, y1 = candidate_nodes[j]
+                    dist_px = math.hypot(x1 - x0, y1 - y0)
+                    if dist_px <= radius_px:
+                        nearby.append((dist_px, j))
 
-        for i in node_indices:
-            x0, y0 = candidate_nodes[i]
-            for j in neighbor_indices:
+        if neigh_cap > 0:
+            nearby.sort(key=lambda item: item[0])
+            added = 0
+            for dist_px, j in nearby:
+                if j in adj[i]:
+                    added += 1
+                    if added >= neigh_cap:
+                        break
+                    continue
+                if _has_los(i, j):
+                    _add_edge(i, j, dist_px)
+                    added += 1
+                    if added >= neigh_cap:
+                        break
+        else:
+            for dist_px, j in nearby:
                 if j <= i:
                     continue
-                pair = (i, j)
-                if pair in checked_pairs:
-                    continue
-                checked_pairs.add(pair)
-
-                x1, y1 = candidate_nodes[j]
-                dist_px = math.hypot(x1 - x0, y1 - y0)
-                if dist_px <= radius_px:
-                    line = bresenham_line(x0, y0, x1, y1)
-                    collision = False
-                    for (lx, ly) in line:
-                        if lx < 0 or lx >= width or ly < 0 or ly >= height:
-                            collision = True
-                            break
-                        if dist_transform[ly, lx] * resolution < min_clearance:
-                            collision = True
-                            break
-
-                    if not collision:
-                        edges.append((i, j, dist_px * resolution))
-                        adj[i].append(j)
-                        adj[j].append(i)
+                if _has_los(i, j):
+                    _add_edge(i, j, dist_px)
 
     # Prune isolated nodes
     isolated = [i for i in range(len(candidate_nodes)) if len(adj[i]) == 0]
     valid_nodes = set(range(len(candidate_nodes))) - set(isolated)
     print(f"Pruned {len(isolated)} isolated nodes.")
 
-    # Keep largest connected component
-    visited = set()
-    components = []
-
-    for i in valid_nodes:
-        if i not in visited:
-            comp = set()
-            queue = [i]
-            while queue:
-                curr = queue.pop(0)
-                if curr not in visited:
-                    visited.add(curr)
-                    comp.add(curr)
-                    for neighbor in adj[curr]:
-                        if neighbor not in visited:
-                            queue.append(neighbor)
-            components.append(comp)
+    # Bridge any components separated solely by k-NN degree capping within global_search_radius
+    components = _compute_connected_components(valid_nodes, adj)
+    if neigh_cap > 0 and len(components) > 1:
+        components.sort(key=len, reverse=True)
+        largest_cc = set(components[0])
+        bridged_any = False
+        for comp in components[1:]:
+            bridge_candidates: List[Tuple[float, int, int]] = []
+            for u in comp:
+                ux, uy = candidate_nodes[u]
+                for v in largest_cc:
+                    vx, vy = candidate_nodes[v]
+                    d_px = math.hypot(vx - ux, vy - uy)
+                    if d_px <= radius_px:
+                        bridge_candidates.append((d_px, u, v))
+            bridge_candidates.sort(key=lambda item: item[0])
+            for d_px, u, v in bridge_candidates:
+                if _has_los(u, v):
+                    _add_edge(u, v, d_px)
+                    largest_cc.update(comp)
+                    bridged_any = True
+                    break
+        if bridged_any:
+            components = _compute_connected_components(valid_nodes, adj)
 
     print(f"Found {len(components)} connected component(s).")
     if len(components) > 1:
@@ -711,8 +850,9 @@ def extract_graph(
         json.dump(json_graph, f, indent=4)
     print(f"Graph exported to {json_path}")
 
-    # Re-snap places JSON only when writing default <map_base_name>_graph.json (output_json is None)
-    if output_json is None:
+    # Re-snap places JSON when writing the default <map_base_name>_graph.json (either implicitly or explicitly)
+    default_named_json = os.path.join(default_json_dir, f"{map_base_name}_graph.json")
+    if output_json is None or os.path.abspath(json_path) == os.path.abspath(default_named_json):
         places_path = os.path.join(default_json_dir, f"{map_base_name}_places.json")
         if os.path.exists(places_path):
             snapped = _snap_places_file(places_path, json_graph["nodes"])
@@ -748,7 +888,7 @@ def extract_graph(
     for u in valid_nodes:
         pt = (candidate_nodes[u][0], candidate_nodes[u][1])
         node_color = (0, 230, 80) if node_zone_by_old_idx.get(u) == "doorway" else (0, 0, 255)
-        cv2.circle(vis_img, pt, 2, node_color, -1)
+        cv2.circle(vis_img, pt, 1, node_color, -1)
 
     vis_path = output_vis or os.path.join(default_png_dir, f"{map_base_name}_graph_vis.png")
     os.makedirs(os.path.dirname(vis_path) or '.', exist_ok=True)
@@ -780,6 +920,11 @@ def extract_graph(
             "safety_margin": safety_margin,
             "min_clearance": min_clearance,
             "global_search_radius": global_search_radius,
+            "max_neighbors": max_neighbors,
+            "baseline_nodes": baseline_count,
+            "min_density_multiplier": min_density_multiplier,
+            "density_multiplier": round(len(valid_nodes) / max(1, baseline_count), 2),
+            "effective_steps_m": [eff_step_c, eff_step_m, eff_step_o],
             "avg_connectivity": round(len(json_graph["edges"]) / max(1, len(valid_nodes)), 2),
             "connected_components": len(components),
             "ml_segmentation_used": ml_segmentation_used,
@@ -796,10 +941,12 @@ if __name__ == "__main__":
     parser.add_argument("map_yaml", help="Path to the map .yaml file")
     parser.add_argument("--robot-radius", type=float, default=0.11, help="Robot footprint radius in meters")
     parser.add_argument("--safety-margin", type=float, default=0.09, help="Safety margin in meters")
-    parser.add_argument("--search-radius", type=float, default=2.5, help="Line of sight connection radius in meters")
-    parser.add_argument("--step-corridor", type=float, default=0.40, help="Corridor grid step in meters")
-    parser.add_argument("--step-medium", type=float, default=0.55, help="Medium space grid step in meters")
-    parser.add_argument("--step-open", type=float, default=0.85, help="Open space grid step in meters")
+    parser.add_argument("--search-radius", type=float, default=2.0, help="Line of sight connection radius in meters")
+    parser.add_argument("--step-corridor", type=float, default=0.20, help="Corridor grid step in meters")
+    parser.add_argument("--step-medium", type=float, default=0.25, help="Medium space grid step in meters")
+    parser.add_argument("--step-open", type=float, default=0.35, help="Open space grid step in meters")
+    parser.add_argument("--max-neighbors", type=int, default=12, help="Nearest LoS neighbors cap per node (0=uncapped)")
+    parser.add_argument("--min-density-multiplier", type=float, default=2.0, help="Minimum node multiplier over 0.40/0.55/0.85 baseline")
     parser.add_argument("--sync-default", action="store_true", help="Also copy to warehouse_graph.json in map dir")
     parser.add_argument("--output", type=str, default=None, help="Output JSON path")
     parser.add_argument("--output-vis", type=str, default=None, help="Output visualization PNG path")
@@ -816,6 +963,8 @@ if __name__ == "__main__":
         step_corridor=args.step_corridor,
         step_medium=args.step_medium,
         step_open=args.step_open,
+        max_neighbors=args.max_neighbors,
+        min_density_multiplier=args.min_density_multiplier,
         output_json=args.output,
         output_vis=args.output_vis,
         sync_default=args.sync_default,

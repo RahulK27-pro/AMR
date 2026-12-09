@@ -703,17 +703,35 @@ def test_mppi_tuner_gated_when_disabled_and_deadband_clamps_sub_0005(monkeypatch
         node.control_loop()
         assert cmds[-1] == (0.0, 0.0)
 
-        # Legitimate forward driving with tiny heading trim must NOT be zeroed
+        # Legitimate forward driving with tiny heading trim must NOT be zeroed (and respects 70% cap)
+        assert node.speed_cap_ratio == pytest.approx(0.70)
+        assert node.v_max == pytest.approx(0.196, abs=1e-6)
         node._is_pivoting = False
         node.path_plan = [(0.0, 0.0, 0.0), (0.50, 0.01, 0.0)]
         node.ema_alpha_v = 0.7
         node.ema_alpha_w = 0.65
         node.last_cmd_v = 0.08
+        node.last_pub_v = 0.08
         node.last_cmd_w = 0.02
         node.accel_lim_v = 0.20
         node.decel_lim_v = 0.30
         node.control_loop()
-        assert cmds[-1][0] >= node.min_linear_speed - 1e-6
+        assert node.min_linear_speed - 1e-6 <= cmds[-1][0] <= node.v_max + 1e-6
+
+        # Decelerating tail from active motion passes smoothly below min_linear_speed without floor snap
+        node.last_cmd_v = 0.025
+        node.last_pub_v = 0.025
+        node.last_target_v = 0.0
+        node.last_cmd_w = 0.0
+        node.last_pub_w = 0.0
+        node.last_target_w = 0.0
+        node._scurve_filter.reset(0.025, 0.0)
+        node._scurve_synced_v = 0.025
+        node._scurve_synced_w = 0.0
+        node.path_plan = [(0.0, 0.0, 0.0), (0.09, 0.0, 0.0)]
+        monkeypatch.setattr(node, "check_proximity_and_clearance", lambda: (0.19, 2.0))
+        node.control_loop()
+        assert 0.0 <= cmds[-1][0] < node.min_linear_speed
     finally:
         node.destroy_node()
 
@@ -778,5 +796,121 @@ def test_yielding_entry_consistent_across_seeds_and_congestion_aware_preemption(
         assert node.state == "IDLE"
         assert states_pub[-1] == "OBSTACLE_BLOCKED"
         assert missions_pub[-1]["state"] == "OBSTACLE_BLOCKED"
+    finally:
+        node.destroy_node()
+
+
+# ── Issue 6: False Detour Prevention (TF Timeout, Wall Margin, 5-Tick Persist) ─
+
+
+def test_false_detour_prevention_tf_timeout_wall_margin_and_5tick_persistence(monkeypatch):
+    """Verify scan_callback 0.030s TF timeout, 0.25m static wall margin, and >=5-tick corridor persistence."""
+    from geometry_msgs.msg import TransformStamped
+    from scipy.ndimage import distance_transform_edt
+    from sensor_msgs.msg import LaserScan
+
+    now_holder = [900.0]
+    node = _make_node(monkeypatch, now_holder)
+    try:
+        # 1. scan_callback uses 0.030s TF lookup timeout on the scan timestamp
+        tf_calls = []
+        tf_msg = TransformStamped()
+        tf_msg.transform.rotation.w = 1.0
+
+        def _spy_lookup(target_frame, source_frame, stamp, timeout=None):
+            tf_calls.append((target_frame, source_frame, timeout))
+            return tf_msg
+
+        node.tf_buffer = SimpleNamespace(lookup_transform=_spy_lookup)
+        node.enable_ml_perception = False
+        scan = LaserScan()
+        scan.header.frame_id = "base_link"
+        scan.angle_min = -math.pi
+        scan.angle_increment = math.pi / 180.0
+        scan.range_min = 0.08
+        scan.range_max = 8.0
+        scan.ranges = [2.0] * 360
+        node.scan_callback(scan)
+        assert len(tf_calls) == 1
+        assert tf_calls[0][0] == "map"
+        assert tf_calls[0][1] == "base_link"
+        assert tf_calls[0][2].nanoseconds == 30_000_000  # 0.030s
+
+        # 2. Static wall margin default is 0.25m in both is_near_static_wall and _unmapped_mask
+        res = 0.05
+        w, h = 40, 40
+        occ = np.zeros((h, w), dtype=bool)
+        occ[:, 0] = True  # wall along x in [-1.00, -0.95]
+        node.static_map_resolution = res
+        node.static_map_origin_x = -1.0
+        node.static_map_origin_y = -1.0
+        node.static_map_width = w
+        node.static_map_height = h
+        node.static_wall_mask = occ
+        node._static_wall_edt = distance_transform_edt(~occ).astype(np.float32) * np.float32(res)
+
+        # At x = -0.80 (4 cells = 0.20m from wall <= 0.25m margin) -> treated as static wall
+        assert node.is_near_static_wall(-0.80, 0.0) is True
+        # At x = -0.70 (6 cells = 0.30m from wall > 0.25m margin) -> treated as unmapped obstacle
+        assert node.is_near_static_wall(-0.70, 0.0) is False
+        mask = node._unmapped_mask(np.array([[-0.80, 0.0], [-0.70, 0.0]], dtype=np.float32))
+        assert list(mask) == [False, True]
+
+        # 3. Corridor obstacle requires >= 5 consecutive ticks (~0.5s) before triggering detour/replan:
+        #    a 1-3 tick flicker must NOT change path_plan or trigger active_detour/replan.
+        node.static_wall_mask = None
+        node._static_wall_edt = None
+        node.odom_ready = True
+        node.state = "NAVIGATING"
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.current_target_index = 0
+        node.final_goal_x = 2.0
+        node.final_goal_y = 0.0
+        orig_plan = [(0.1 * k, 0.0, 0.0) for k in range(21)]
+        node.path_plan = list(orig_plan)
+        node.dynamic_obstacles = []
+        node.active_detour = None
+        node._corridor_obs_persist_ticks = 0
+        monkeypatch.setattr(node, "check_proximity_and_clearance", lambda: (0.65, 2.0))
+
+        replan_calls = []
+        monkeypatch.setattr(node, "replan_around_obstacle", lambda ox, oy, r_safe=0.42: replan_calls.append((ox, oy)) or False)
+
+        corridor_obs_pts = np.array(
+            [[0.73, -0.05], [0.75, 0.0], [0.73, 0.05], [0.77, 0.0]], dtype=np.float32
+        )
+
+        # 3-tick flicker -> path_plan unchanged, no detour, no replan
+        node.obstacles = corridor_obs_pts
+        for tick in range(3):
+            now_holder[0] = 910.0 + 0.1 * tick
+            node.control_loop()
+            assert node._corridor_obs_persist_ticks == tick + 1
+            assert node.active_detour is None
+            assert node.path_plan == orig_plan
+            assert len(replan_calls) == 0
+
+        # 1 clear tick resets persistence counter to 0
+        node.obstacles = np.empty((0, 2), dtype=np.float32)
+        now_holder[0] = 910.3
+        node.control_loop()
+        assert node._corridor_obs_persist_ticks == 0
+        assert node.active_detour is None
+        assert node.path_plan == orig_plan
+
+        # 5 consecutive ticks of persistent obstacle -> triggers detour on tick 5 (modifies path_plan)
+        node.obstacles = corridor_obs_pts
+        for tick in range(4):
+            now_holder[0] = 911.0 + 0.1 * tick
+            node.control_loop()
+            assert node.active_detour is None
+            assert node.path_plan == orig_plan
+
+        now_holder[0] = 911.4
+        node.control_loop()
+        assert node.active_detour is not None
+        assert node.path_plan != orig_plan
     finally:
         node.destroy_node()

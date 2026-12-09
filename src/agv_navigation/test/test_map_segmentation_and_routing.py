@@ -241,6 +241,9 @@ def test_graph_extractor_ml_segmentation_and_place_reachability(tmp_path):
         assert all(m >= 1.0 for m in mults)
         assert all("base_cost" in e and "cost" in e for e in edges)
 
+        assert res["metrics"]["density_multiplier"] >= 2.0
+        assert res["metrics"]["max_neighbors"] == 12
+
         if map_label == "hospital_map":
             with open(places_path, "r", encoding="utf-8") as f:
                 places = json.load(f)
@@ -252,6 +255,20 @@ def test_graph_extractor_ml_segmentation_and_place_reachability(tmp_path):
                 snap_dist = math.hypot(nearest["x"] - px, nearest["y"] - py)
                 assert snap_dist <= 0.75, f"Place {place['id']} too far from graph ({snap_dist:.2f}m)"
                 assert nearest["id"] in visited
+
+    # Verify >=2x density mandate holds even when coarse legacy steps are explicitly passed
+    coarse_res = graph_extractor.extract_graph(
+        prakash_yaml,
+        step_corridor=0.40,
+        step_medium=0.55,
+        step_open=0.85,
+        output_json=str(tmp_path / "prakash_coarse_mandate.json"),
+        output_vis=str(tmp_path / "prakash_coarse_mandate.png"),
+        sync_default=False,
+    )
+    assert coarse_res["metrics"]["density_multiplier"] >= 2.0
+    assert coarse_res["total_nodes"] >= 2 * coarse_res["metrics"]["baseline_nodes"]
+    assert coarse_res["metrics"]["connected_components"] == 1
 
 
 # ── Test 4: RouteRunner Congestion-Aware Dijkstra Ablation & Online Decay ────

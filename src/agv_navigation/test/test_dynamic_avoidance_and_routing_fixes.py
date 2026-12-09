@@ -168,6 +168,12 @@ def test_corridor_longitudinal_filtering_enables_local_bypass_in_small_room(monk
         assert analysis["clearance_right"] > node.robot_radius + 0.05
 
         # control_loop must apply smooth local lateral bypass instead of calling global replan_around_obstacle
+        # after >= 5 consecutive ticks (~0.5s) of corridor obstacle persistence
+        for tick in range(4):
+            now_holder[0] = 100.0 + 0.1 * tick
+            node.control_loop()
+            assert node.active_detour is None
+        now_holder[0] = 100.4
         node.control_loop()
         assert node.active_detour is not None
         assert len(replan_calls) == 0
@@ -373,14 +379,15 @@ def test_start_search_expands_to_1_6m_and_failure_cooldown_blocks_10hz_spam(monk
         monkeypatch.setattr(node, "replan_around_obstacle", _spy_replan)
         # Keep robot navigating (do not transition to YIELDING) to stress-test 10 Hz corridor scan loop
         node._reroute_cooldown_time = 0.0
-        for step in range(15):
+        for step in range(20):
             now_holder[0] = 310.0 + 0.1 * step
             node.state = "NAVIGATING"
             node.control_loop()
 
-        # Over 1.5s at 10 Hz, replan_around_obstacle must fire only once per ~1.0s cooldown (<= 2 times, not 15)
-        assert len(replan_calls) <= 2
-        assert replan_calls[0] == pytest.approx(310.0)
+        # Over 2.0s at 10 Hz (5-tick persistence + ~1.0s failure cooldown), replan_around_obstacle fires
+        # on the 5th consecutive tick (310.4) and then only once per >= 1.0s cooldown (<= 2 times, not 20)
+        assert 1 <= len(replan_calls) <= 2
+        assert replan_calls[0] == pytest.approx(310.4)
         if len(replan_calls) == 2:
             assert (replan_calls[1] - replan_calls[0]) >= 1.0
     finally:
@@ -505,9 +512,12 @@ def test_mppi_executes_slower_collision_free_evasion_without_false_yield(monkeyp
             return arr
 
         monkeypatch.setattr(np.random, "normal", _controlled_normal)
-        node.control_loop()
+        for step in range(3):
+            now_holder[0] = 500.0 + 0.1 * step
+            node.control_loop()
         assert node.state == "NAVIGATING"
         assert cmds[-1][0] > 0.0
+        assert node.last_target_w > 0.05
         assert cmds[-1][1] > 0.05
     finally:
         node.destroy_node()
@@ -671,13 +681,14 @@ def test_dec8_real_room_pgm_local_bypass_and_goal_cooldown_reset(monkeypatch):
         node.current_x = -0.58
         node.current_y = -0.30
         node.current_yaw = -0.30
-        node.target_node = "N49"
+        target_nid = node.find_closest_node(0.18, -1.30)
+        node.target_node = target_nid
         node.final_goal_x = 0.18
         node.final_goal_y = -1.30
         node.state = "NAVIGATING"
         obs_cluster = np.array([[-0.51 + dx, -0.72 + dy] for dx, dy in [(-0.04, 0), (0, 0), (0.04, 0), (0, 0.04), (0, -0.04)]])
         node.obstacles = np.vstack([wall_pts, obs_cluster]).astype(np.float32)
-        node.node_path = [node.find_closest_node(node.current_x, node.current_y), "N49"]
+        node.node_path = [node.find_closest_node(node.current_x, node.current_y), target_nid]
         node._set_node_path_plan(node.node_path, node.node_path[0], 0.18, -1.30)
 
         analysis = node.get_corridor_obstacle_analysis(lookahead_horizon=1.2)
@@ -882,6 +893,51 @@ def test_corner_clearance_no_micro_bounce_and_close_corner_pivot(monkeypatch):
             node._execute_recovery()
         assert node.state == "IDLE"
         assert states_pub[-1] == "OBSTACLE_BLOCKED"
+    finally:
+        node.destroy_node()
+
+
+def test_proximity_uses_fresh_local_scan_over_stale_map_obstacles_and_arrival_precedes_escape(monkeypatch):
+    """Verify fresh _latest_prox_local prevents pose-desync phantom escapes and goal arrival precedes escape."""
+    import time as _time
+
+    now_holder = [1100.0]
+    node = _make_node(monkeypatch, now_holder)
+    cmds = []
+    states_pub = []
+    try:
+        node.cmd_pub = SimpleNamespace(publish=lambda m: cmds.append((float(m.linear.x), float(m.angular.z))))
+        node.agv_state_pub = SimpleNamespace(publish=lambda m: states_pub.append(m.data))
+        node.mission_pub = SimpleNamespace(publish=lambda m: None)
+
+        # 1. Stale self.obstacles puts phantom points 0.12m from jumped current_x/y,
+        #    while fresh _latest_prox_local has front points only at 0.32m.
+        node.current_x = -0.12
+        node.current_y = 0.06
+        node.current_yaw = 0.0
+        node.obstacles = np.array([[-0.01, 0.06], [-0.01, 0.08]], dtype=np.float32)
+        node._latest_prox_local = np.array([[0.32, 0.0], [0.32, 0.02]], dtype=np.float32)
+        node._latest_scan_stamp_wall = _time.monotonic()
+        d_front, d_rear = node.check_proximity_and_clearance()
+        assert d_front == pytest.approx(math.hypot(0.32, 0.02), abs=1e-4)
+        assert d_rear == 99.0
+
+        # 2. Close 0.15m local obstacle is still detected (< 0.18m)
+        node._latest_prox_local = np.array([[0.15, 0.0], [0.15, 0.02]], dtype=np.float32)
+        d_front_close, _ = node.check_proximity_and_clearance()
+        assert d_front_close == pytest.approx(math.hypot(0.15, 0.02), abs=1e-4)
+
+        # 3. When already inside goal_arrival_tolerance (< 0.08m), arrival wins over PROXIMITY_ESCAPE
+        node.odom_ready = True
+        node.state = "NAVIGATING"
+        node._recovery_phase = None
+        node.current_x = -0.14
+        node.current_y = 0.08
+        node.path_plan = [(-0.44, 0.0, 0.0), (-0.14, 0.11, 0.0)]
+        node.dynamic_obstacles = []
+        node.control_loop()
+        assert node.state == "IDLE"
+        assert states_pub[-1] == "ARRIVED"
     finally:
         node.destroy_node()
 

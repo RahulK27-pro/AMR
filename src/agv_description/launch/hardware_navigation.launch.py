@@ -63,9 +63,10 @@ def launch_setup(context, *args, **kwargs):
     init_x = float(LaunchConfiguration('initial_pose_x').perform(context).strip() or 0.0)
     init_y = float(LaunchConfiguration('initial_pose_y').perform(context).strip() or 0.0)
     init_yaw = float(LaunchConfiguration('initial_pose_yaw').perform(context).strip() or 0.0)
-    max_v = float(LaunchConfiguration('max_linear_speed').perform(context).strip() or 0.13)
-    max_w = float(LaunchConfiguration('max_angular_speed').perform(context).strip() or 0.40)
-    cruise_v = float(LaunchConfiguration('cruise_linear_speed').perform(context).strip() or 0.10)
+    max_v = float(LaunchConfiguration('max_linear_speed').perform(context).strip() or 0.28)
+    max_w = float(LaunchConfiguration('max_angular_speed').perform(context).strip() or 0.45)
+    cruise_v = float(LaunchConfiguration('cruise_linear_speed').perform(context).strip() or 0.20)
+    speed_cap_ratio = float(LaunchConfiguration('speed_cap_ratio').perform(context).strip() or 0.70)
     lookahead_d = float(LaunchConfiguration('lookahead_dist').perform(context).strip() or 0.25)
 
     # ── 1. Resolve Map YAML File ──────────────────────────────────────
@@ -130,7 +131,15 @@ def launch_setup(context, *args, **kwargs):
             cmd = [
                 sys.executable, extractor_script,
                 map_yaml_file,
-                '--output', target_graph_out
+                '--robot-radius', '0.11',
+                '--safety-margin', '0.09',
+                '--search-radius', '2.0',
+                '--step-corridor', '0.20',
+                '--step-medium', '0.25',
+                '--step-open', '0.35',
+                '--max-neighbors', '12',
+                '--min-density-multiplier', '2.0',
+                '--output', target_graph_out,
             ]
             subprocess.run(cmd, check=True)
             graph_file = target_graph_out
@@ -155,9 +164,10 @@ def launch_setup(context, *args, **kwargs):
     print("  [AMR PHYSICAL HARDWARE NAVIGATION SESSION]")
     print(f"  Active Map          : {map_stem} ({map_yaml_file})")
     print(f"  Roadmap Graph       : {graph_file}")
-    print(f"  Max Linear Speed    : {max_v:.2f} m/s (Calibrated Moving Crawl)")
+    print(f"  Max Linear Speed    : {max_v:.2f} m/s (cap {speed_cap_ratio:.0%}: {max_v * speed_cap_ratio:.3f} m/s)")
     print(f"  Max Angular Speed   : {max_w:.2f} rad/s (~{max_w * 57.2958:.0f} deg/s)")
-    print(f"  Cruise Speed        : {cruise_v:.2f} m/s")
+    print(f"  Cruise Speed        : {cruise_v:.2f} m/s (cap {speed_cap_ratio:.0%}: {cruise_v * speed_cap_ratio:.3f} m/s)")
+    print(f"  Speed Cap Ratio     : {speed_cap_ratio:.2f}")
     print(f"  Lookahead Distance  : {lookahead_d:.2f} m")
     print("  Auto-Localizer      : ZERO-PRIOR CORRELATIVE SCAN MATCHER (ACTIVE)")
     print("                        Auto-detects robot position anywhere on startup!")
@@ -262,6 +272,7 @@ def launch_setup(context, *args, **kwargs):
                     'max_linear_speed': max_v,
                     'max_angular_speed': max_w,
                     'cruise_linear_speed': cruise_v,
+                    'speed_cap_ratio': speed_cap_ratio,
                     'min_linear_speed': 0.04,
                     'lookahead_dist': lookahead_d,
                     'accel_lim_v': 0.35,
@@ -406,18 +417,23 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'max_linear_speed',
-            default_value='0.13',
-            description='Max physical linear speed in m/s (calibrated smooth crawl)'
+            default_value='0.28',
+            description='Unscaled max physical linear speed in m/s (70% cap -> 0.196 m/s)'
         ),
         DeclareLaunchArgument(
             'max_angular_speed',
-            default_value='0.40',
+            default_value='0.45',
             description='Max physical angular turning rate in rad/s'
         ),
         DeclareLaunchArgument(
             'cruise_linear_speed',
-            default_value='0.10',
-            description='Target physical linear cruising speed in m/s'
+            default_value='0.20',
+            description='Unscaled target physical linear cruising speed in m/s (70% cap -> 0.140 m/s)'
+        ),
+        DeclareLaunchArgument(
+            'speed_cap_ratio',
+            default_value='0.70',
+            description='Global speed cap ratio applied to linear speeds'
         ),
         DeclareLaunchArgument(
             'lookahead_dist',

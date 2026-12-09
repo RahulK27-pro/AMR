@@ -126,13 +126,15 @@ def test_drive_node_saturation_coupling_preserves_turn_and_pivot_independence():
         node.enable_saturation_coupling = True
         node.max_pwm_cap = 35.0
 
-        # 1. Forward left arc where right wheel saturates (>35%) and left wheel is unsaturated
-        node.target_vx = 0.24
+        # 1. Forward left arc within 70% speed cap where right wheel saturates (>35%) and left wheel stays unsaturated
+        node.target_vx = 0.19
         node.target_wz = 0.45
-        node._ramped_vx = 0.24
+        node._ramped_vx = 0.19
         node._ramped_wz = 0.45
-        node._wheel_pi["left"]["v_filt"] = 0.18
-        node._wheel_pi["right"]["v_filt"] = 0.20  # strong right lag -> pushes right PWM > 35%
+        node._wheel_pi["left"]["v_filt"] = 0.13
+        node._wheel_pi["right"]["v_filt"] = 0.11  # strong right lag -> pushes right PWM > 35%
+        node._wheel_pi["left"]["prev_sign"] = 1
+        node._wheel_pi["right"]["prev_sign"] = 1
         node._wheel_pi["left"]["integ"] = 0.01
         node._wheel_pi["right"]["integ"] = 0.08
 
@@ -167,15 +169,15 @@ def test_drive_node_saturation_coupling_preserves_turn_and_pivot_independence():
         assert node.target_v_l < 0.0 and node.target_v_r > 0.0
         assert node._last_sat_coupled is False
 
-        # 3. Kinematic max_speed priority trims vx_eff while preserving wz_eff
+        # 3. Kinematic max_speed (70%-capped) priority trims vx_eff while preserving wz_eff
         node.max_speed = 0.30
-        node.target_vx = 0.28
-        node.target_wz = 0.80  # half_diff = 0.096; vx_eff capped to 0.30 - 0.096 = 0.204
-        node._ramped_vx = 0.28
+        node.target_vx = 0.196
+        node.target_wz = 0.80  # half_diff = 0.096; eff_max_wheel_speed = 0.21 -> vx_eff capped to 0.21 - 0.096 = 0.114
+        node._ramped_vx = 0.196
         node._ramped_wz = 0.80
         node._apply_closed_loop_motors(0.02, 100.06)
         assert math.isclose(node.target_v_r - node.target_v_l, 0.80 * node.L, abs_tol=1e-6)
-        assert abs(node.target_v_r) <= 0.30 + 1e-6
+        assert abs(node.target_v_r) <= node._eff_max_wheel_speed() + 1e-6
     finally:
         node.destroy_node()
 
@@ -251,12 +253,16 @@ def test_route_runner_backup_yaw_hold_pi_and_deterministic_docking(monkeypatch):
         monkeypatch.setattr(node, "get_corridor_obstacle_analysis", lambda lookahead_horizon=1.2: None)
 
         # Two ticks with identical state must produce identical deterministic docking output (no MPPI randomness)
+        node.last_pub_v = 0.0
+        node.last_pub_w = 0.0
         node.control_loop()
         c1 = cmds[-1]
         node.last_target_v = 0.0
         node.last_target_w = 0.0
         node.last_cmd_v = 0.0
         node.last_cmd_w = 0.0
+        node.last_pub_v = 0.0
+        node.last_pub_w = 0.0
         node.control_loop()
         c2 = cmds[-1]
         assert math.isclose(c1[0], c2[0], abs_tol=1e-9)

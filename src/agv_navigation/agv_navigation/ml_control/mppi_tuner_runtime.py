@@ -205,12 +205,22 @@ class MPPITunerRuntime:
         base_static_rep_dist: float = 0.22,
         base_static_w_rep: float = 50.0,
         drift_derated: bool = False,
+        speed_cap_ratio: float = 1.0,
     ) -> Dict[str, Any]:
         """Compute smoothed, bounded MPPI controller parameters for one control tick."""
+        cap_ratio = float(np.clip(speed_cap_ratio, 0.0, 1.0)) if np.isfinite(speed_cap_ratio) else 1.0
+        eff_v_max = max(0.0, float(base_v_max) * cap_ratio)
+        eff_cruise_v = max(0.0, float(base_cruise_v) * cap_ratio)
+
         if not self.loaded:
+            fb_cruise = float(min(eff_v_max, eff_cruise_v))
+            fb_lookahead = float(base_lookahead)
+            if drift_derated:
+                fb_cruise = float(min(fb_cruise, eff_cruise_v * 0.65, eff_v_max * 0.65))
+                fb_lookahead = float(min(fb_lookahead, max(0.18, float(base_lookahead) * 0.80)))
             return {
-                "cruise_linear_speed": float(min(base_v_max, base_cruise_v)),
-                "lookahead_dist": float(base_lookahead),
+                "cruise_linear_speed": fb_cruise,
+                "lookahead_dist": fb_lookahead,
                 "w_cross_track": float(base_w_cross_track),
                 "w_heading": float(base_w_heading),
                 "static_rep_dist": float(base_static_rep_dist),
@@ -219,6 +229,7 @@ class MPPITunerRuntime:
                 "raw_action": [0.0] * ACTION_DIM,
                 "active": False,
                 "infer_ms": 0.0,
+                "speed_cap_ratio": cap_ratio,
             }
 
         t0 = time.perf_counter()
@@ -232,7 +243,7 @@ class MPPITunerRuntime:
 
         scales = self.scales_from_raw(raw)
 
-        cruise_linear_speed = float(min(base_v_max, float(scales[0]) * base_cruise_v))
+        cruise_linear_speed = float(np.clip(float(scales[0]) * eff_cruise_v, 0.0, eff_v_max))
         lookahead_dist = float(float(scales[1]) * base_lookahead)
         w_cross_track = float(float(scales[2]) * base_w_cross_track)
         w_heading = float(float(scales[3]) * base_w_heading)
@@ -240,8 +251,8 @@ class MPPITunerRuntime:
         static_w_rep = float(float(scales[5]) * base_static_w_rep)
 
         if drift_derated:
-            cruise_linear_speed = float(min(cruise_linear_speed, base_cruise_v * 0.65))
-            lookahead_dist = float(min(lookahead_dist, max(0.18, base_lookahead * 0.80)))
+            cruise_linear_speed = float(min(cruise_linear_speed, eff_cruise_v * 0.65, eff_v_max * 0.65))
+            lookahead_dist = float(min(lookahead_dist, max(0.18, float(base_lookahead) * 0.80)))
 
         infer_ms = float((time.perf_counter() - t0) * 1000.0)
 
@@ -256,4 +267,5 @@ class MPPITunerRuntime:
             "raw_action": [float(r) for r in raw],
             "active": True,
             "infer_ms": infer_ms,
+            "speed_cap_ratio": cap_ratio,
         }

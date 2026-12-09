@@ -65,6 +65,7 @@ class PlanTopologicalPath(py_trees.behaviour.Behaviour):
             msg.pose.position.y = next_goal[1]
             msg.pose.orientation.w = 1.0
             now_sec = self.node.get_clock().now().nanoseconds / 1e9
+            self.blackboard.set("mission_status", "IDLE")
             self.blackboard.set("awaiting_start_until", now_sec + 1.5)
             self.blackboard.get("goal_pub").publish(msg)
 
@@ -83,7 +84,7 @@ class ExecuteMPPINavigation(py_trees.behaviour.Behaviour):
     def update(self):
         status = self.blackboard.get("mission_status", "IDLE")
 
-        if status in ["NAVIGATING", "YIELDING", "PLANNING", "DETOURING", "RE_ROUTING", "RECOVERY"]:
+        if status in ["NAVIGATING", "YIELDING", "PLANNING", "DETOURING", "RE_ROUTING", "RECOVERY", "RECOVERING"]:
             return py_trees.common.Status.RUNNING
         elif status in ["WHEEL_SLIP", "MAP_MISMATCH", "OBSTACLE_BLOCKED", "MOTOR_STALL", "ESTOP"]:
             self.node.get_logger().error(
@@ -248,7 +249,7 @@ class BTManagerNode(Node):
             self.get_logger().error(f"BT Manager: Failed to parse /motor_fault: {e}")
 
     def create_tree(self):
-        root = py_trees.composites.Sequence(name="AGV_BT_Root", memory=True)
+        root = py_trees.composites.Sequence(name="AGV_BT_Root", memory=False)
 
         check_loc = CheckLocalization("Check_Localization", self, self.tf_buffer)
         check_goal = CheckGoalQueue("Check_Goal_Queue", self, self.blackboard)

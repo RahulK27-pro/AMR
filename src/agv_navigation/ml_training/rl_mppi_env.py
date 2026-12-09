@@ -33,6 +33,7 @@ from agv_navigation.ml_control.mppi_tuner_runtime import (
     DEFAULT_ACTION_LOW,
 )
 from agv_navigation.ml_control.obs_extractor import OBS_DIM, build_tuner_observation
+from agv_navigation.scurve_profiler import DifferentialSCurveFilter, SCurveLimits
 from ml_training.generate_rl_scenarios import CATEGORIES, generate_rl_scenarios
 
 # Nominal MPPI base weights matching `route_runner.py`
@@ -40,17 +41,23 @@ BASE_W_CROSS_TRACK: float = 8.0
 BASE_W_HEADING: float = 4.5
 BASE_STATIC_REP_DIST: float = 0.22
 BASE_STATIC_W_REP: float = 50.0
+SPEED_CAP_RATIO: float = 0.70
+W_VEL_OVERSHOOT: float = 40.0
 
-# Sim vs Hardware Pi 5 kinematic regime endpoints (from `route_runner.py`)
+# Sim vs Hardware Pi 5 kinematic regime endpoints (70% speed cap applied, matching `route_runner.py`)
 SIM_REGIME: Dict[str, float] = {
-    "v_max": 0.75,
-    "cruise_v": 0.45,
+    "v_max": 0.75 * SPEED_CAP_RATIO,
+    "cruise_v": 0.45 * SPEED_CAP_RATIO,
     "min_v": 0.08,
     "w_max": 1.80,
     "lookahead": 0.75,
     "accel_v": 0.60,
     "decel_v": 0.90,
+    "jerk_v": 1.50,
     "accel_w": 1.60,
+    "jerk_w": 4.00,
+    "w_vel": 6.0,
+    "lat_accel_max": 0.45,
     "kp_heading": 1.40,
     "noise_v": 0.30,
     "noise_w": 0.50,
@@ -61,17 +68,21 @@ SIM_REGIME: Dict[str, float] = {
 }
 
 PI5_REGIME: Dict[str, float] = {
-    "v_max": 0.13,
-    "cruise_v": 0.10,
+    "v_max": 0.28 * SPEED_CAP_RATIO,
+    "cruise_v": 0.20 * SPEED_CAP_RATIO,
     "min_v": 0.04,
-    "w_max": 0.40,
+    "w_max": 0.45,
     "lookahead": 0.25,
-    "accel_v": 0.18,
-    "decel_v": 0.30,
-    "accel_w": 0.60,
+    "accel_v": 0.25,
+    "decel_v": 0.38,
+    "jerk_v": 0.55,
+    "accel_w": 0.90,
+    "jerk_w": 1.80,
+    "w_vel": 18.0,
+    "lat_accel_max": 0.16,
     "kp_heading": 0.90,
     "noise_v": 0.04,
-    "noise_w": 0.08,
+    "noise_w": 0.24,
     "dyn_rep_dist": 0.42,
     "evasion_range": 0.80,
     "swerve_strength": 0.15,
@@ -234,7 +245,12 @@ class AdaptiveMPPIEnv:
         self.base_lookahead: float = SIM_REGIME["lookahead"]
         self.accel_lim_v: float = SIM_REGIME["accel_v"]
         self.decel_lim_v: float = SIM_REGIME["decel_v"]
+        self.jerk_lim_v: float = SIM_REGIME["jerk_v"]
         self.accel_lim_w: float = SIM_REGIME["accel_w"]
+        self.jerk_lim_w: float = SIM_REGIME["jerk_w"]
+        self.w_vel: float = SIM_REGIME["w_vel"]
+        self.w_vel_overshoot: float = W_VEL_OVERSHOOT
+        self.lat_accel_max: float = SIM_REGIME["lat_accel_max"]
         self.kp_heading: float = SIM_REGIME["kp_heading"]
         self.noise_v: float = SIM_REGIME["noise_v"]
         self.noise_w: float = SIM_REGIME["noise_w"]
@@ -243,6 +259,22 @@ class AdaptiveMPPIEnv:
         self.swerve_bias_strength: float = SIM_REGIME["swerve_strength"]
         self.person_social_margin: float = SIM_REGIME["person_social_margin"]
         self.swerve_lock_duration: int = 8
+        self._scurve_filter = DifferentialSCurveFilter(
+            v_limits=SCurveLimits(
+                v_min=0.0,
+                v_max=self.base_v_max,
+                accel_max=self.accel_lim_v,
+                decel_max=self.decel_lim_v,
+                jerk_max=self.jerk_lim_v,
+            ),
+            w_limits=SCurveLimits(
+                v_min=-self.base_w_max,
+                v_max=self.base_w_max,
+                accel_max=self.accel_lim_w,
+                decel_max=self.accel_lim_w,
+                jerk_max=self.jerk_lim_w,
+            ),
+        )
 
         # LiDAR noise parameters
         self.lidar_p_drop: float = 0.025
@@ -313,7 +345,11 @@ class AdaptiveMPPIEnv:
         self.base_lookahead = _interp("lookahead")
         self.accel_lim_v = _interp("accel_v")
         self.decel_lim_v = _interp("decel_v")
+        self.jerk_lim_v = _interp("jerk_v")
         self.accel_lim_w = _interp("accel_w")
+        self.jerk_lim_w = _interp("jerk_w")
+        self.w_vel = _interp("w_vel")
+        self.lat_accel_max = _interp("lat_accel_max")
         self.kp_heading = _interp("kp_heading")
         self.noise_v = _interp("noise_v")
         self.noise_w = _interp("noise_w")
@@ -321,6 +357,22 @@ class AdaptiveMPPIEnv:
         self.evasion_range = _interp("evasion_range")
         self.swerve_bias_strength = _interp("swerve_strength")
         self.person_social_margin = _interp("person_social_margin")
+        self._scurve_filter.update_limits(
+            v_limits=SCurveLimits(
+                v_min=0.0,
+                v_max=self.base_v_max,
+                accel_max=self.accel_lim_v,
+                decel_max=self.decel_lim_v,
+                jerk_max=self.jerk_lim_v,
+            ),
+            w_limits=SCurveLimits(
+                v_min=-self.base_w_max,
+                v_max=self.base_w_max,
+                accel_max=self.accel_lim_w,
+                decel_max=self.accel_lim_w,
+                jerk_max=self.jerk_lim_w,
+            ),
+        )
 
         if self.domain_randomize:
             self.lidar_p_drop = float(self.rng.uniform(0.0, 0.40))
@@ -690,6 +742,7 @@ class AdaptiveMPPIEnv:
         self.last_cmd_w = 0.0
         self.last_pub_v = 0.0
         self.last_pub_w = 0.0
+        self._scurve_filter.reset(0.0, 0.0)
         self._prev_action = nominal_raw_action()
 
         self._update_dyn_obstacles(0.0)
@@ -709,12 +762,12 @@ class AdaptiveMPPIEnv:
         static_w_rep: float,
     ) -> Tuple[float, float, float]:
         """Run vectorized 80x15 MPPI inner loop and return (pub_v, pub_w, heading_error)."""
-        tx, ty, target_idx, _ = self._get_lookahead_and_curvature(lookahead_dist)
+        tx, ty, target_idx, path_curv = self._get_lookahead_and_curvature(lookahead_dist)
         target_heading = math.atan2(ty - self.y, tx - self.x)
         heading_error = _wrap_angle(target_heading - self.yaw)
         dist_to_final = math.hypot(float(self._goal_pos[0]) - self.x, float(self._goal_pos[1]) - self.y)
 
-        approach_scale = max(0.35, dist_to_final / 0.35) if dist_to_final < 0.35 else 1.0
+        approach_scale = max(0.0, min(1.0, dist_to_final / 0.45)) if dist_to_final < 0.45 else 1.0
 
         # Dynamic obstacle predictive slowdown & swerve side commitment
         nd = len(self._dyn_pos)
@@ -742,23 +795,29 @@ class AdaptiveMPPIEnv:
 
         # Heading-velocity coupling with hysteresis pivot alignment
         abs_h_err = abs(heading_error)
-        heading_alignment = max(0.0, math.cos(heading_error))
-        pivot_enter = math.radians(25.0 if dist_to_final < 0.40 else 42.0)
-        pivot_exit = math.radians(12.0 if dist_to_final < 0.40 else 18.0)
+        pivot_enter = math.radians(28.0 if dist_to_final < 0.40 else 52.0)
+        pivot_exit = math.radians(14.0 if dist_to_final < 0.40 else 18.0)
         if self._is_pivoting:
             if abs_h_err <= pivot_exit:
                 self._is_pivoting = False
-        elif abs_h_err >= pivot_enter:
+        elif abs_h_err > pivot_enter:
             self._is_pivoting = True
 
+        # Approximate preview curvature kappa (1/m) from upcoming ~1.0m waypoint heading change
+        kappa_est = path_curv / max(0.35, float(lookahead_dist))
         if self._is_pivoting:
             corner_scale = 0.0
+            v_env = 0.0
         else:
-            frac = min(1.0, abs_h_err / math.radians(42.0))
-            corner_scale = 0.45 + 0.55 * 0.5 * (1.0 + math.cos(math.pi * frac))
+            frac = min(1.0, abs_h_err / max(math.radians(20.0), pivot_enter))
+            corner_scale = 0.35 + 0.65 * 0.5 * (1.0 + math.cos(math.pi * frac))
+            v_kappa = min(
+                math.sqrt(max(1e-4, self.lat_accel_max) / max(kappa_est, 1e-3)),
+                0.85 * self.base_w_max / max(kappa_est, 1e-3),
+            )
+            v_env = float(np.clip(min(cruise_v * corner_scale * approach_scale * dyn_slowdown, v_kappa), 0.0, self.base_v_max))
 
-        base_v = cruise_v * (heading_alignment ** 1.5) * corner_scale * approach_scale * dyn_slowdown
-        v_mean = 0.0 if corner_scale == 0.0 else max(self.min_linear_speed, base_v)
+        v_mean = v_env
 
         K = self.num_samples
         T = self.horizon
@@ -840,6 +899,14 @@ class AdaptiveMPPIEnv:
 
         # 3. Vectorized MPPI costs
         costs = np.zeros(K, dtype=np.float32)
+
+        # Velocity tracking cost J_vel against target envelope v_env
+        if T > 1:
+            v_err = v_seq[:, :-1] - v_env
+        else:
+            v_err = v_seq - v_env
+        v_over = np.maximum(0.0, v_err)
+        costs += self.w_vel * np.mean(v_err * v_err, axis=1) + self.w_vel_overshoot * np.mean(v_over * v_over, axis=1)
 
         # Terminal distance cost
         terminal_dists = np.hypot(x_rollout[:, -1] - tx, y_rollout[:, -1] - ty)
@@ -938,24 +1005,15 @@ class AdaptiveMPPIEnv:
         optimal_v = float(np.sum(weights * v_seq[:, 0]))
         optimal_w = float(np.sum(weights * w_seq[:, 0]))
 
-        # 5. EMA Low-Pass Filter + Slew-Rate Limiting + Motor Deadband (matching route_runner.py)
+        # 5. EMA Low-Pass Filter + Jerk-Limited S-Curve Filter + Motor Deadband (matching route_runner.py)
         target_v = self.ema_alpha_v * optimal_v + (1.0 - self.ema_alpha_v) * self.last_target_v
         target_w = self.ema_alpha_w * optimal_w + (1.0 - self.ema_alpha_w) * self.last_target_w
         self.last_target_v = target_v
         self.last_target_w = target_w
 
-        dv = target_v - self.last_cmd_v
-        if dv > 0.0:
-            cmd_v = self.last_cmd_v + min(dv, self.accel_lim_v * self.dt)
-        else:
-            cmd_v = self.last_cmd_v + max(dv, -self.decel_lim_v * self.dt)
-
-        dw = target_w - self.last_cmd_w
-        max_dw = self.accel_lim_w * self.dt
-        cmd_w = self.last_cmd_w + float(np.clip(dw, -max_dw, max_dw))
-
-        slew_v = float(np.clip(cmd_v, 0.0, self.base_v_max))
-        slew_w = float(np.clip(cmd_w, -self.base_w_max, self.base_w_max))
+        slew_v, slew_w = self._scurve_filter.step(target_v, target_w, self.dt, bypass=False)
+        slew_v = float(np.clip(slew_v, 0.0, self.base_v_max))
+        slew_w = float(np.clip(slew_w, -self.base_w_max, self.base_w_max))
         self.last_cmd_v = slew_v
         self.last_cmd_w = slew_w
 
@@ -967,8 +1025,17 @@ class AdaptiveMPPIEnv:
                 pub_w = 0.0
             elif 0.04 < abs(pub_w) < min(0.22, 0.7 * self.base_w_max):
                 pub_w = math.copysign(min(0.22, 0.7 * self.base_w_max), pub_w)
-        elif 0.015 < pub_v < self.min_linear_speed:
-            pub_v = self.min_linear_speed
+        elif (
+            abs(self.last_pub_v) < 0.015
+            and target_v >= self.min_linear_speed
+            and pub_v > 0.0
+            and pub_v < self.min_linear_speed
+        ):
+            pub_v = min(self.base_v_max, self.min_linear_speed)
+            self._scurve_filter.v_state.pos_v = pub_v
+            self.last_cmd_v = pub_v
+        elif abs(pub_v) <= 0.005:
+            pub_v = 0.0
 
         return pub_v, pub_w, heading_error
 

@@ -46,6 +46,11 @@ def generate_launch_description():
     enable_imu_wz_trim = LaunchConfiguration('enable_imu_wz_trim')
     enable_cross_wheel_coupling = LaunchConfiguration('enable_cross_wheel_coupling')
     enable_saturation_coupling = LaunchConfiguration('enable_saturation_coupling')
+    speed_cap_ratio = LaunchConfiguration('speed_cap_ratio')
+    max_linear_speed = LaunchConfiguration('max_linear_speed')
+    nominal_pwm_cap = LaunchConfiguration('nominal_pwm_cap')
+    hurdle_pwm_cap = LaunchConfiguration('hurdle_pwm_cap')
+    enable_hurdle_boost = LaunchConfiguration('enable_hurdle_boost')
 
     declare_lidar = DeclareLaunchArgument(
         'enable_lidar', default_value='true',
@@ -87,6 +92,26 @@ def generate_launch_description():
         'enable_saturation_coupling', default_value='true',
         description='Whether to couple L/R wheel saturation to preserve turn rate wz'
     )
+    declare_speed_cap_ratio = DeclareLaunchArgument(
+        'speed_cap_ratio', default_value='0.70',
+        description='Global speed safety cap ratio applied to max_linear_speed and max_wheel_speed'
+    )
+    declare_max_linear_speed = DeclareLaunchArgument(
+        'max_linear_speed', default_value='0.28',
+        description='Unscaled max linear speed in m/s (0.70 cap -> 0.196 m/s)'
+    )
+    declare_nominal_pwm_cap = DeclareLaunchArgument(
+        'nominal_pwm_cap', default_value='35.0',
+        description='Nominal closed-loop PWM ceiling (%) before temporary hurdle boost'
+    )
+    declare_hurdle_pwm_cap = DeclareLaunchArgument(
+        'hurdle_pwm_cap', default_value='60.0',
+        description='Temporary hurdle-boost PWM ceiling (%) for threshold/bump recovery'
+    )
+    declare_enable_hurdle_boost = DeclareLaunchArgument(
+        'enable_hurdle_boost', default_value='true',
+        description='Whether to enable automatic hurdle/threshold PWM boost FSM'
+    )
 
     # 1. Robot State Publisher (Static & Kinematic TFs from URDF)
     robot_state_publisher_node = Node(
@@ -115,9 +140,28 @@ def generate_launch_description():
             # Recommend verifying physical displacement with a 2 m tape-measure straight run.
             'ticks_per_rev': 4246,
             'max_wheel_speed': 0.65,
+            'speed_cap_ratio': ParameterValue(speed_cap_ratio, value_type=float),
+            'max_linear_speed': ParameterValue(max_linear_speed, value_type=float),
+            'linear_accel_lim': 0.35,
+            'linear_decel_lim': 0.45,
+            'linear_jerk_lim': 1.0,
+            'angular_accel_lim': 1.2,
+            'angular_jerk_lim': 3.5,
             'min_pwm': 18.0,
             'max_pwm': 100.0,
             'max_pwm_cap': 35.0,
+            'nominal_pwm_cap': ParameterValue(nominal_pwm_cap, value_type=float),
+            'hurdle_pwm_cap': ParameterValue(hurdle_pwm_cap, value_type=float),
+            'enable_hurdle_boost': ParameterValue(enable_hurdle_boost, value_type=bool),
+            'hurdle_vel_lag_ratio': 0.45,
+            'hurdle_min_cmd_v': 0.03,
+            'hurdle_trigger_sec': 0.12,
+            'hurdle_clear_vel_ratio': 0.75,
+            'hurdle_clear_sec': 0.10,
+            'hurdle_max_duration_sec': 1.2,
+            'hurdle_cooldown_sec': 0.8,
+            'hurdle_imu_accel_thresh': 1.2,
+            'hurdle_imu_pitch_rad': 0.06,
             'min_pivot_pwm': 16.0,
             'max_pivot_pwm': 22.0,
             'ff_offset': 0.0,
@@ -222,6 +266,11 @@ def generate_launch_description():
         declare_imu_wz_trim,
         declare_cross_wheel,
         declare_sat_coupling,
+        declare_speed_cap_ratio,
+        declare_max_linear_speed,
+        declare_nominal_pwm_cap,
+        declare_hurdle_pwm_cap,
+        declare_enable_hurdle_boost,
         LogInfo(msg="=== Launching AMR Physical Hardware Stack (Pi 5) ==="),
         robot_state_publisher_node,
         motor_drive_node,

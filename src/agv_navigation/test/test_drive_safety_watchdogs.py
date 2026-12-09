@@ -108,11 +108,12 @@ def test_dynamic_cmd_vel_timeout_switching_on_agv_state(monkeypatch):
 
         # 1. Idle / manual teleop: 0.60 s silence must NOT time out (< 1.5 s)
         _send_cmd(node, 0.15, 0.0)
-        clock.advance(0.02)
-        node.update_odometry()
+        for _ in range(6):
+            clock.advance(0.02)
+            node.update_odometry()
         assert node.active_duty_l > 0.0 and node.active_duty_r > 0.0
 
-        clock.advance(0.58)  # total silence = 0.60 s
+        clock.advance(0.48)  # total silence = 0.60 s
         node.update_odometry()
         assert node._watchdog_stopped is False
         assert node.active_duty_l > 0.0
@@ -267,8 +268,13 @@ def test_per_wheel_stall_detection_latches_fault_and_clears_on_estop_false(monke
         assert node._stall_elapsed == {"left": 0.0, "right": 0.0}
 
         _send_cmd(node, 0.15, 0.0)
-        clock.advance(0.05)  # trigger telemetry publish as well
-        node.update_odometry()
+        for _ in range(6):  # 0.12 s ramps 50 Hz S-curve past 0.005 m/s and triggers telemetry publish
+            clock.advance(0.02)
+            node.last_cmd_time = clock.now()
+            with node._enc_lock:
+                node.left_ticks += 10
+                node.right_ticks += 10
+            node.update_odometry()
         assert node.active_duty_l > 0.0 and node.active_duty_r > 0.0
         assert tel_msgs[-1]["stall_latched"] is False
         assert tel_msgs[-1]["stall_side"] is None
@@ -284,7 +290,8 @@ def test_stall_detection_no_false_trip_below_duty_or_when_ticks_resume(monkeypat
         node.use_ml_feedforward = False
         node._load_ff_model()
 
-        # Case A: Duty <= 20% (e.g. gentle start with max_pwm_cap=19.0) for 1.0 s with delta == 0 -> NO trip
+        # Case A: Duty <= 20% (e.g. gentle start with max_pwm_cap=19.0, hurdle boost disabled) for 1.0 s with delta == 0 -> NO trip
+        node.enable_hurdle_boost = False
         node.max_pwm_cap = 19.0
         _send_cmd(node, 0.10, 0.0)
         for _ in range(50):
@@ -297,6 +304,7 @@ def test_stall_detection_no_false_trip_below_duty_or_when_ticks_resume(monkeypat
         assert fault_msgs == []
 
         # Case B: Duty > 20%, delta == 0 for 0.50 s, then 1 tick resets timer, then 0.50 s again -> NO trip
+        node.enable_hurdle_boost = True
         node.max_pwm_cap = 35.0
         _send_cmd(node, 0.25, 0.0)
         for _ in range(25):

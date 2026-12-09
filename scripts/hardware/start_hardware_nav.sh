@@ -21,7 +21,10 @@ set -e
 
 PI_IP="${1:-10.244.248.208}"
 MAP_INPUT="${2:-prakash_room}"
-MAX_SPEED="${3:-0.13}"
+MAX_SPEED="${3:-0.28}"
+CRUISE_SPEED="${CRUISE_SPEED:-0.20}"
+MAX_ANGULAR_SPEED="${MAX_ANGULAR_SPEED:-0.45}"
+SPEED_CAP_RATIO="${SPEED_CAP_RATIO:-0.70}"
 
 # Detect laptop IP on the route to the Pi
 LAPTOP_IP=$(ip route get "$PI_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' || true)
@@ -34,7 +37,7 @@ echo "  AMR Physical Hardware Autonomous Navigation Session"
 echo "  Target Pi IP      : $PI_IP"
 echo "  Laptop Host IP    : ${LAPTOP_IP:-auto}"
 echo "  Selected Map      : $MAP_INPUT"
-echo "  Linear Speed Cap  : $MAX_SPEED m/s (Minimum Safe Crawl)"
+echo "  Linear Speed Cap  : $MAX_SPEED m/s (cruise=$CRUISE_SPEED m/s, w_max=$MAX_ANGULAR_SPEED rad/s, cap_ratio=$SPEED_CAP_RATIO)"
 echo "=================================================================="
 
 # 1. Source ROS 2 Core
@@ -273,8 +276,9 @@ ENABLE_CONGESTION_AWARE_ROUTING="${ENABLE_CONGESTION_AWARE_ROUTING:-false}"
 ros2 launch agv_description hardware_navigation.launch.py \
     map:="$MAP_INPUT" \
     max_linear_speed:="$MAX_SPEED" \
-    cruise_linear_speed:="0.10" \
-    max_angular_speed:="0.40" \
+    cruise_linear_speed:="$CRUISE_SPEED" \
+    max_angular_speed:="$MAX_ANGULAR_SPEED" \
+    speed_cap_ratio:="$SPEED_CAP_RATIO" \
     lookahead_dist:="0.25" \
     enable_ml_perception:="$ENABLE_ML_PERCEPTION" \
     enable_ml_drift:="$ENABLE_ML_DRIFT" \

@@ -27,7 +27,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, LogInfo, TimerAction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 
 
@@ -77,6 +77,10 @@ def generate_launch_description():
         'explore_params_file', default_value=default_explore_params,
         description='Full path to hardware exploration Nav2/explore_lite yaml file'
     )
+    declare_use_scurve_smoother = DeclareLaunchArgument(
+        'use_scurve_smoother', default_value='false',
+        description='Whether to chain agv_navigation/scurve_smoother after velocity_smoother'
+    )
 
     use_sim_time = LaunchConfiguration('use_sim_time')
     slam_params_file = LaunchConfiguration('slam_params_file')
@@ -85,6 +89,7 @@ def generate_launch_description():
     run_explore = LaunchConfiguration('run_explore')
     launch_slam = LaunchConfiguration('launch_slam')
     explore_params_file = LaunchConfiguration('explore_params_file')
+    use_scurve_smoother = LaunchConfiguration('use_scurve_smoother')
 
     # 1. SLAM Toolbox (Include official online_async_launch.py with Lifecycle Management & Autostart)
     slam_toolbox_launch = IncludeLaunchDescription(
@@ -115,7 +120,7 @@ def generate_launch_description():
     hw_nav2_explore_stack = TimerAction(
         period=4.0,
         actions=[
-            LogInfo(msg='[HW_MAPPING] Starting speed-capped Nav2 stack (vx<=0.15 m/s, wz<=0.45 rad/s) + collision_monitor...'),
+            LogInfo(msg='[HW_MAPPING] Starting speed-capped Nav2 stack (vx<=0.196 m/s, wz<=0.45 rad/s) + collision_monitor...'),
             Node(
                 package='nav2_controller',
                 executable='controller_server',
@@ -139,7 +144,34 @@ def generate_launch_description():
                 name='velocity_smoother',
                 parameters=[explore_params_file, {'use_sim_time': False}],
                 remappings=[('cmd_vel', 'cmd_vel_safe'), ('cmd_vel_smoothed', '/cmd_vel')],
-                condition=IfCondition(run_explore),
+                condition=IfCondition(PythonExpression([
+                    "'", run_explore, "'.lower() in ['true', '1'] and '",
+                    use_scurve_smoother, "'.lower() not in ['true', '1']"
+                ])),
+                output='screen',
+            ),
+            Node(
+                package='nav2_velocity_smoother',
+                executable='velocity_smoother',
+                name='velocity_smoother',
+                parameters=[explore_params_file, {'use_sim_time': False}],
+                remappings=[('cmd_vel', 'cmd_vel_safe'), ('cmd_vel_smoothed', 'cmd_vel_smoothed')],
+                condition=IfCondition(PythonExpression([
+                    "'", run_explore, "'.lower() in ['true', '1'] and '",
+                    use_scurve_smoother, "'.lower() in ['true', '1']"
+                ])),
+                output='screen',
+            ),
+            Node(
+                package='agv_navigation',
+                executable='scurve_smoother',
+                name='scurve_smoother',
+                parameters=[{'use_sim_time': False}],
+                remappings=[('cmd_vel_in', 'cmd_vel_smoothed'), ('cmd_vel_out', '/cmd_vel')],
+                condition=IfCondition(PythonExpression([
+                    "'", run_explore, "'.lower() in ['true', '1'] and '",
+                    use_scurve_smoother, "'.lower() in ['true', '1']"
+                ])),
                 output='screen',
             ),
             Node(
@@ -222,6 +254,7 @@ def generate_launch_description():
         declare_run_explore,
         declare_launch_slam,
         declare_explore_params,
+        declare_use_scurve_smoother,
         LogInfo(msg="================================================================"),
         LogInfo(msg="  Starting AMR Physical Hardware SLAM Mapping Session           "),
         LogInfo(msg="  Fixed Frame: map (slam_toolbox dynamic scan matching)         "),

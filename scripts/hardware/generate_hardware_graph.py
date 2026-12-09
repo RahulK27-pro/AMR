@@ -14,6 +14,7 @@ Examples:
   python3 scripts/hardware/generate_hardware_graph.py maps/yaml/my_clean_warehouse11_map.yaml
 """
 
+import argparse
 import os
 import sys
 from pathlib import Path
@@ -24,7 +25,25 @@ from graph_extractor import extract_graph
 
 
 def main():
-    map_input = sys.argv[1] if len(sys.argv) > 1 else "prakash_room"
+    parser = argparse.ArgumentParser(
+        description="Extract a 2.5x-density hw_room topological roadmap for physical hardware maps."
+    )
+    parser.add_argument(
+        "map_input",
+        nargs="?",
+        default="prakash_room",
+        help="Map name (e.g. prakash_room, hardware_map) or path to map .yaml file",
+    )
+    parser.add_argument("--robot-radius", type=float, default=0.11, help="Robot footprint radius in meters")
+    parser.add_argument("--safety-margin", type=float, default=0.09, help="Safety margin in meters")
+    parser.add_argument("--search-radius", type=float, default=2.0, help="Line-of-sight edge radius in meters")
+    parser.add_argument("--step-corridor", type=float, default=0.20, help="Corridor grid step in meters")
+    parser.add_argument("--step-medium", type=float, default=0.25, help="Transition zone grid step in meters")
+    parser.add_argument("--step-open", type=float, default=0.35, help="Open space grid step in meters")
+    parser.add_argument("--max-neighbors", type=int, default=12, help="Nearest LoS neighbors cap per node")
+    parser.add_argument("--min-density-multiplier", type=float, default=2.0, help="Minimum node multiplier over baseline")
+    args = parser.parse_args()
+    map_input = args.map_input
 
     ws_maps = os.path.join(ws_dir, "maps")
     pkg_maps = os.path.join(ws_dir, "src", "agv_description", "maps")
@@ -72,16 +91,18 @@ def main():
     print(f"  Target Preview  : {output_vis}")
     print("==================================================================")
 
-    # 2. Extract topological graph using the calibrated parameters
+    # 2. Extract topological graph enforcing >=2x node density with k-NN LoS edge capping
     # Robot radius: 0.11m (22cm chassis diameter), Safety margin: 0.09m (Total 0.20m clearance)
     graph_data = extract_graph(
         map_yaml_path=yaml_path,
-        robot_radius=0.11,
-        safety_margin=0.09,
-        global_search_radius=2.5,
-        step_corridor=0.40,
-        step_medium=0.55,
-        step_open=0.85,
+        robot_radius=args.robot_radius,
+        safety_margin=args.safety_margin,
+        global_search_radius=args.search_radius,
+        step_corridor=args.step_corridor,
+        step_medium=args.step_medium,
+        step_open=args.step_open,
+        max_neighbors=args.max_neighbors,
+        min_density_multiplier=args.min_density_multiplier,
         output_json=output_json,
         output_vis=output_vis
     )

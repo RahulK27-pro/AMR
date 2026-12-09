@@ -88,9 +88,9 @@ class AMRAutoLocalizer(Node):
         self.cand_y = None
         self.cand_yaws = np.linspace(0, 2 * np.pi, 72, endpoint=False)  # 5 deg steps (72 orientations)
 
-        # TF Buffer and Listener to monitor active AMCL localization
+        # TF Buffer and Listener on its own dedicated node/spin thread to avoid executor contention
         self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.tf_listener = TransformListener(self.tf_buffer, None, spin_thread=True)
 
         # Publishers & Services
         # Nav2 AMCL requires TRANSIENT_LOCAL durability with depth=1
@@ -381,7 +381,6 @@ class AMRAutoLocalizer(Node):
     def relocalize_service_cb(self, request, response):
         """Service callback to manually or programmatically trigger global relocalization anytime."""
         self.amcl_confirmed = False
-        self.has_localized = False
         success, msg = self.find_and_publish_global_pose()
         if success:
             self.has_localized = True
@@ -652,12 +651,7 @@ class AMRAutoLocalizer(Node):
             )
             pose_stamp = odom_tf.header.stamp
         except Exception:
-            if self.latest_scan is not None and (
-                self.latest_scan.header.stamp.sec != 0 or self.latest_scan.header.stamp.nanosec != 0
-            ):
-                pose_stamp = self.latest_scan.header.stamp
-            else:
-                pose_stamp = Time().to_msg()
+            pose_stamp = Time().to_msg()
         msg.header.stamp = pose_stamp
         msg.header.frame_id = 'map'
 

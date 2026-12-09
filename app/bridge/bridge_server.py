@@ -256,9 +256,12 @@ HW_MAPPING_TELEOP_LIMITS = {
     ],
 }
 HW_NAV_LIMITS = {
-    'max_linear_speed': 0.13,
-    'cruise_linear_speed': 0.10,
-    'max_angular_speed': 0.40,
+    'max_linear_speed': 0.28,
+    'cruise_linear_speed': 0.20,
+    'max_angular_speed': 0.45,
+    'speed_cap_ratio': 0.70,
+    'effective_max_linear_speed': 0.196,
+    'effective_cruise_linear_speed': 0.140,
     'lookahead_dist': 0.25,
     'use_bt': False,
 }
@@ -2045,6 +2048,7 @@ class SystemLaunchManager:
                 f"max_linear_speed:={HW_NAV_LIMITS['max_linear_speed']} "
                 f"cruise_linear_speed:={HW_NAV_LIMITS['cruise_linear_speed']} "
                 f"max_angular_speed:={HW_NAV_LIMITS['max_angular_speed']} "
+                f"speed_cap_ratio:={HW_NAV_LIMITS['speed_cap_ratio']} "
                 f"lookahead_dist:={HW_NAV_LIMITS['lookahead_dist']} "
                 f"use_bt:={bt_flag} "
                 f"enable_ml_perception:={ml_perc_flag} "
@@ -3567,11 +3571,11 @@ class SaveMapRequest(BaseModel):
 class ExtractGraphRequest(BaseModel):
     map_name: Optional[str] = None
     robot_radius: float = 0.11
-    safety_margin: float = 0.10
-    search_radius: float = 2.5
-    step_corridor: float = 0.40
-    step_medium: float = 0.50
-    step_open: float = 0.80
+    safety_margin: float = 0.09
+    search_radius: float = 2.0
+    step_corridor: float = 0.20
+    step_medium: float = 0.25
+    step_open: float = 0.35
     use_ml_segmentation: bool = False
     use_congestion_costs: bool = False
     congestion_weight: float = 1.0
@@ -4433,7 +4437,11 @@ async def post_plan_route(req: PlanRouteRequest):
             })
 
         tot_dist = round(dist[req.goal_node], 2)
-        cruise_v = HW_NAV_LIMITS['cruise_linear_speed'] if AMR_MODE == 'hardware' else 0.4
+        cruise_v = (
+            HW_NAV_LIMITS['cruise_linear_speed'] * HW_NAV_LIMITS['speed_cap_ratio']
+            if AMR_MODE == 'hardware'
+            else 0.315
+        )
         return {
             'ok': True,
             'start_node': req.start_node,

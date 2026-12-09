@@ -320,13 +320,19 @@ def test_hardware_drive_fallbacks_and_telemetry_mock_publish():
         cmd.linear.x = 0.10
         cmd.angular.z = 0.20
         node.cmd_vel_callback(cmd)
-        # Force an odometry tick with non-zero dt
-        node.last_odom_time = rclpy.time.Time(
-            nanoseconds=max(0, node.get_clock().now().nanoseconds - 20_000_000),
-            clock_type=node.get_clock().clock_type,
-        )
-        node._last_telemetry_sec = 0.0
-        node.update_odometry()
+        # Force 50 Hz odometry ticks with non-zero dt so the S-curve ramps past the 0.005 m/s deadband
+        for idx in range(10):
+            node.last_odom_time = rclpy.time.Time(
+                nanoseconds=max(0, node.get_clock().now().nanoseconds - 20_000_000),
+                clock_type=node.get_clock().clock_type,
+            )
+            node.last_cmd_time = node.get_clock().now()
+            if idx == 9:
+                published.clear()
+                node._last_telemetry_sec = 0.0
+            else:
+                node._last_telemetry_sec = node.get_clock().now().nanoseconds / 1e9
+            node.update_odometry()
         assert len(published) == 1
         tel = published[0]
         for k in ("v_tgt_l", "v_tgt_r", "v_meas_l", "v_meas_r", "duty_l", "duty_r", "ff_l", "ff_r", "integ_l", "integ_r", "ml_ff_active"):
