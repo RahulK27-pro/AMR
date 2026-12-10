@@ -275,7 +275,7 @@ def launch_setup(context, *args, **kwargs):
                     'speed_cap_ratio': speed_cap_ratio,
                     'min_linear_speed': 0.04,
                     'lookahead_dist': lookahead_d,
-                    'accel_lim_v': 0.35,
+                    'accel_lim_v': 0.18,
                     'decel_lim_v': 0.50,
                     'accel_lim_w': 1.20,
                     'kp_heading': 1.20,

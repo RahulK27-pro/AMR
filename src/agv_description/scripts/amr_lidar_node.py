@@ -30,7 +30,7 @@ class AMRLidarNode(Node):
         self.declare_parameter('port', '/dev/ttyUSB0')
         self.declare_parameter('baudrate', 115200)
         self.declare_parameter('frame_id', 'laser_frame')
-        self.declare_parameter('range_min', 0.15)
+        self.declare_parameter('range_min', 0.12)
         self.declare_parameter('range_max', 8.0)
         self.declare_parameter('num_bins', 360)
         self.declare_parameter('inverted', True)
