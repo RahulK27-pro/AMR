@@ -30,8 +30,8 @@ amcl:
     save_pose_rate: -1.0
     sigma_hit: 0.10
     tf_broadcast: true
-    # Reduced from 0.50s so map->odom corrections apply promptly once clocks are synced
-    transform_tolerance: 0.15
+    # Absorbs Pi 5 scheduling jitter + 10 Hz scan backdating
+    transform_tolerance: 0.25
     update_min_a: 0.05
     update_min_d: 0.03
     z_hit: 0.85

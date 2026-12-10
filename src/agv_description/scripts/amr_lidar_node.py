@@ -342,7 +342,9 @@ class AMRLidarNode(Node):
 
             except Exception as e:
                 self.get_logger().warn(f"LiDAR serial read error ({e}); attempting port reconnect...")
-                self._reopen_serial()
+                if not self._reopen_serial():
+                    return
+                last_pkt_time = time.monotonic()
 
     def _create_scan_msg(self, ranges, scan_duration=0.1) -> LaserScan:
         scan = LaserScan()
@@ -388,6 +390,9 @@ class AMRLidarNode(Node):
                 self.ser.close()
             except Exception:
                 pass
+        if getattr(self, 'thread', None) is not None and self.thread.is_alive():
+            if threading.current_thread() is not self.thread:
+                self.thread.join(timeout=2.0)
         super().destroy_node()
 
 

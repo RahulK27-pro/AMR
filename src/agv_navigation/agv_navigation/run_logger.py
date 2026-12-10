@@ -49,10 +49,34 @@ class AMRRunLogger(Node):
         if not self.has_parameter('use_sim_time'):
             self.declare_parameter('use_sim_time', False)
 
-        # Prepare log directory
-        workspace_root = os.environ.get('AMR_WS', os.path.expanduser('~/AMR/AMR-main'))
+        # Prepare log directory (honor AMR_WS, else fall back across ~/AMR/AMR-main and ~/AMR)
+        env_ws = os.environ.get('AMR_WS', '').strip()
+        if env_ws:
+            workspace_root = env_ws
+        else:
+            ws_candidates = [
+                os.path.expanduser('~/AMR/AMR-main'),
+                os.path.expanduser('~/AMR'),
+            ]
+            workspace_root = next(
+                (
+                    cand for cand in ws_candidates
+                    if os.path.exists(os.path.join(cand, 'src', 'agv_description'))
+                    or os.path.exists(os.path.join(cand, 'maps'))
+                    or os.path.exists(os.path.join(cand, 'logs'))
+                ),
+                ws_candidates[0],
+            )
         self.log_dir = os.path.join(workspace_root, 'logs')
-        os.makedirs(self.log_dir, exist_ok=True)
+        self._logging_disabled = False
+        self._disk_error_logged = False
+        self._last_idle_csv_mono = None
+        try:
+            os.makedirs(self.log_dir, exist_ok=True)
+        except OSError as exc:
+            self._logging_disabled = True
+            self._disk_error_logged = True
+            self.get_logger().warn(f"[RUN_LOGGER] Disabling disk logging (makedirs failed): {exc}")
 
         timestamp_str = datetime.now().strftime('%Y%m%d_%H%M%S')
         base_stem = f'navigation_run_{timestamp_str}'
@@ -69,29 +93,36 @@ class AMRRunLogger(Node):
         self.has_map_tf = False
         self.has_amcl_pose = False
 
-        # CSV Writer setup
-        self.csv_file = open(self.csv_path, 'w', newline='', buffering=1)
-        self.csv_writer = csv.writer(self.csv_file)
-        self.csv_writer.writerow([
-            'ros_time_sec', 'state',
-            'map_x', 'map_y', 'map_yaw_deg',
-            'amcl_x', 'amcl_y', 'amcl_yaw_deg', 'amcl_cov_xx', 'amcl_cov_yy', 'amcl_cov_yaw',
-            'ekf_x', 'ekf_y', 'ekf_vx', 'ekf_wz',
-            'cmd_v', 'cmd_w',
-            'path_len', 'current_target_idx', 'dist_to_goal',
-            'min_scan_dist_m', 'num_valid_beams',
-            'ml_person_count', 'ml_clutter_count', 'ml_wall_count', 'ml_infer_ms',
-            'v_tgt_l', 'v_tgt_r', 'v_meas_l', 'v_meas_r',
-            'duty_l', 'duty_r', 'ff_l', 'ff_r', 'integ_l', 'integ_r',
-            'drift_score', 'drift_level'
-        ])
+        # CSV Writer & Text logger setup
+        self.csv_file = None
+        self.csv_writer = None
+        self.text_file = None
+        if not self._logging_disabled:
+            try:
+                self.csv_file = open(self.csv_path, 'w', newline='', buffering=1)
+                self.csv_writer = csv.writer(self.csv_file)
+                self.csv_writer.writerow([
+                    'ros_time_sec', 'state',
+                    'map_x', 'map_y', 'map_yaw_deg',
+                    'amcl_x', 'amcl_y', 'amcl_yaw_deg', 'amcl_cov_xx', 'amcl_cov_yy', 'amcl_cov_yaw',
+                    'ekf_x', 'ekf_y', 'ekf_vx', 'ekf_wz',
+                    'cmd_v', 'cmd_w',
+                    'path_len', 'current_target_idx', 'dist_to_goal',
+                    'min_scan_dist_m', 'num_valid_beams',
+                    'ml_person_count', 'ml_clutter_count', 'ml_wall_count', 'ml_infer_ms',
+                    'v_tgt_l', 'v_tgt_r', 'v_meas_l', 'v_meas_r',
+                    'duty_l', 'duty_r', 'ff_l', 'ff_r', 'integ_l', 'integ_r',
+                    'drift_score', 'drift_level'
+                ])
 
-        # Text logger
-        self.text_file = open(self.log_path, 'w', buffering=1)
-        self._write_milestone("SESSION_START", f"AMR Navigation Run Logging Started | Target CSV: {self.csv_path}")
+                # Text logger
+                self.text_file = open(self.log_path, 'w', buffering=1)
+                self._write_milestone("SESSION_START", f"AMR Navigation Run Logging Started | Target CSV: {self.csv_path}")
 
-        # Symlinks to latest
-        self._update_latest_symlinks()
+                # Symlinks to latest
+                self._update_latest_symlinks()
+            except OSError as exc:
+                self._handle_disk_error(exc)
 
         # TF Buffer
         self.tf_buffer = Buffer()
@@ -180,7 +211,24 @@ class AMRRunLogger(Node):
         except Exception:
             pass
 
+    def _handle_disk_error(self, exc: OSError):
+        self._logging_disabled = True
+        if not self._disk_error_logged:
+            self._disk_error_logged = True
+            self.get_logger().warn(f"[RUN_LOGGER] Disk I/O error — disabling telemetry writes: {exc}")
+        for fh in (self.csv_file, self.text_file):
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+        self.csv_file = None
+        self.csv_writer = None
+        self.text_file = None
+
     def _write_milestone(self, event_name: str, message: str):
+        if self._logging_disabled or self.text_file is None:
+            return
         now_str = datetime.now().strftime('%H:%M:%S.%f')[:-3]
         mono_s = time.monotonic() - self._mono_start
         line = (
@@ -188,13 +236,17 @@ class AMRRunLogger(Node):
             f"[has_map_tf={self.has_map_tf} has_amcl_pose={self.has_amcl_pose}] "
             f"[{event_name:18s}] {message}\n"
         )
-        self.text_file.write(line)
-        self.text_file.flush()
+        try:
+            self.text_file.write(line)
+            self.text_file.flush()
+        except OSError as exc:
+            self._handle_disk_error(exc)
 
     def state_cb(self, msg: String):
         prev_state = self.current_state
         self.current_state = msg.data.strip()
         if self.current_state != prev_state:
+            self._last_idle_csv_mono = None
             pose_str = (
                 f"Pose=({self.map_x:.2f}, {self.map_y:.2f}, {math.degrees(self.map_yaw):.1f}°)"
                 if self.has_map_tf
@@ -340,36 +392,60 @@ class AMRRunLogger(Node):
             self.dist_to_goal = 0.0
             self.current_target_idx = 0
 
-        # 3. Write CSV row
+        # 3. Write CSV row (skip rapid duplicate stationary IDLE writes at > 1 Hz to reduce SD wear)
+        if self._logging_disabled or self.csv_writer is None:
+            return
+        now_mono = time.monotonic()
+        is_stationary_idle = (
+            self.current_state == "IDLE"
+            and abs(self.cmd_v) < 1e-4
+            and abs(self.cmd_w) < 1e-4
+            and abs(self.ekf_vx) < 1e-4
+            and abs(self.ekf_wz) < 1e-4
+        )
+        if is_stationary_idle:
+            if self._last_idle_csv_mono is not None and (now_mono - self._last_idle_csv_mono) < 1.0:
+                return
+            self._last_idle_csv_mono = now_mono
+        else:
+            self._last_idle_csv_mono = None
+
         ros_time_sec = self.get_clock().now().nanoseconds / 1e9
-        self.csv_writer.writerow([
-            f"{ros_time_sec:.3f}",
-            self.current_state,
-            f"{self.map_x:.3f}", f"{self.map_y:.3f}", f"{math.degrees(self.map_yaw):.1f}",
-            f"{self.amcl_x:.3f}", f"{self.amcl_y:.3f}", f"{math.degrees(self.amcl_yaw):.1f}",
-            f"{self.amcl_cov_xx:.4f}", f"{self.amcl_cov_yy:.4f}", f"{self.amcl_cov_yaw:.4f}",
-            f"{self.ekf_x:.3f}", f"{self.ekf_y:.3f}", f"{self.ekf_vx:.3f}", f"{self.ekf_wz:.3f}",
-            f"{self.cmd_v:.3f}", f"{self.cmd_w:.3f}",
-            len(self.path_points), self.current_target_idx, f"{self.dist_to_goal:.3f}",
-            f"{self.min_scan_dist:.3f}", self.valid_beams,
-            self.ml_person_count, self.ml_clutter_count, self.ml_wall_count, f"{self.ml_infer_ms:.3f}",
-            f"{self.v_tgt_l:.4f}", f"{self.v_tgt_r:.4f}",
-            f"{self.v_meas_l:.4f}", f"{self.v_meas_r:.4f}",
-            f"{self.duty_l:.3f}", f"{self.duty_r:.3f}",
-            f"{self.ff_l:.3f}", f"{self.ff_r:.3f}",
-            f"{self.integ_l:.5f}", f"{self.integ_r:.5f}",
-            f"{self.drift_score:.4f}", self.drift_level
-        ])
-        self._flush_count = getattr(self, '_flush_count', 0) + 1
-        if self._flush_count % 10 == 0:
-            self.csv_file.flush()
-            self.text_file.flush()
+        try:
+            self.csv_writer.writerow([
+                f"{ros_time_sec:.3f}",
+                self.current_state,
+                f"{self.map_x:.3f}", f"{self.map_y:.3f}", f"{math.degrees(self.map_yaw):.1f}",
+                f"{self.amcl_x:.3f}", f"{self.amcl_y:.3f}", f"{math.degrees(self.amcl_yaw):.1f}",
+                f"{self.amcl_cov_xx:.4f}", f"{self.amcl_cov_yy:.4f}", f"{self.amcl_cov_yaw:.4f}",
+                f"{self.ekf_x:.3f}", f"{self.ekf_y:.3f}", f"{self.ekf_vx:.3f}", f"{self.ekf_wz:.3f}",
+                f"{self.cmd_v:.3f}", f"{self.cmd_w:.3f}",
+                len(self.path_points), self.current_target_idx, f"{self.dist_to_goal:.3f}",
+                f"{self.min_scan_dist:.3f}", self.valid_beams,
+                self.ml_person_count, self.ml_clutter_count, self.ml_wall_count, f"{self.ml_infer_ms:.3f}",
+                f"{self.v_tgt_l:.4f}", f"{self.v_tgt_r:.4f}",
+                f"{self.v_meas_l:.4f}", f"{self.v_meas_r:.4f}",
+                f"{self.duty_l:.3f}", f"{self.duty_r:.3f}",
+                f"{self.ff_l:.3f}", f"{self.ff_r:.3f}",
+                f"{self.integ_l:.5f}", f"{self.integ_r:.5f}",
+                f"{self.drift_score:.4f}", self.drift_level
+            ])
+            self._flush_count = getattr(self, '_flush_count', 0) + 1
+            if self._flush_count % 10 == 0:
+                if self.csv_file is not None:
+                    self.csv_file.flush()
+                if self.text_file is not None:
+                    self.text_file.flush()
+        except OSError as exc:
+            self._handle_disk_error(exc)
 
     def destroy_node(self):
         try:
             self._write_milestone("SESSION_END", "Navigation Run Ended. Closing log files.")
-            self.csv_file.close()
-            self.text_file.close()
+            if self.csv_file is not None:
+                self.csv_file.close()
+            if self.text_file is not None:
+                self.text_file.close()
         except Exception:
             pass
         super().destroy_node()

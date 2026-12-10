@@ -261,17 +261,27 @@ html, body, #root {
   font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.05em;
-  border: 1px solid;
+  color: var(--text-secondary);
+  border: 1px solid var(--border-bright);
+  background: rgba(74,85,128,0.12);
   transition: all 0.3s ease;
 }
-.nav-state--IDLE       { color: var(--status-idle);       border-color: var(--status-idle);       background: rgba(74,85,128,0.15); }
-.nav-state--PLANNING   { color: var(--status-planning);   border-color: var(--status-planning);   background: rgba(59,130,246,0.15); box-shadow: 0 0 12px rgba(59,130,246,0.2); }
-.nav-state--NAVIGATING { color: var(--status-navigating); border-color: var(--status-navigating); background: rgba(0,255,157,0.1);  box-shadow: var(--shadow-glow-green); }
-.nav-state--ARRIVED    { color: var(--status-arrived);    border-color: var(--status-arrived);    background: rgba(255,215,0,0.1);  }
-.nav-state--YIELDING     { color: var(--status-yielding);   border-color: var(--status-yielding);   background: rgba(255,140,0,0.1);  }
-.nav-state--WHEEL_SLIP   { color: #f59e0b;                 border-color: #f59e0b;                 background: rgba(245,158,11,0.18); }
-.nav-state--MAP_MISMATCH { color: var(--status-estop);      border-color: var(--status-estop);      background: rgba(255,51,85,0.2); }
-.nav-state--ESTOP        { color: var(--status-estop);      border-color: var(--status-estop);      background: rgba(255,51,85,0.2);  box-shadow: var(--shadow-glow-red); animation: estop-flash 1s infinite; }
+.nav-state--IDLE             { color: var(--status-idle);       border-color: var(--status-idle);       background: rgba(74,85,128,0.15); }
+.nav-state--PLANNING         { color: var(--status-planning);   border-color: var(--status-planning);   background: rgba(59,130,246,0.15); box-shadow: 0 0 12px rgba(59,130,246,0.2); }
+.nav-state--NAVIGATING       { color: var(--status-navigating); border-color: var(--status-navigating); background: rgba(0,255,157,0.1);  box-shadow: var(--shadow-glow-green); }
+.nav-state--DETOURING        { color: #06b6d4;                  border-color: #06b6d4;                  background: rgba(6,182,212,0.16);  box-shadow: 0 0 12px rgba(6,182,212,0.22); }
+.nav-state--RE_ROUTING       { color: #38bdf8;                  border-color: #38bdf8;                  background: rgba(56,189,248,0.16); box-shadow: 0 0 12px rgba(56,189,248,0.22); }
+.nav-state--RECOVERY,
+.nav-state--RECOVERING       { color: var(--accent-purple);     border-color: var(--accent-purple);     background: rgba(168,85,247,0.18); box-shadow: 0 0 12px rgba(168,85,247,0.25); }
+.nav-state--ARRIVED          { color: var(--status-arrived);    border-color: var(--status-arrived);    background: rgba(255,215,0,0.1);  }
+.nav-state--YIELDING         { color: var(--status-yielding);   border-color: var(--status-yielding);   background: rgba(255,140,0,0.1);  }
+.nav-state--PREEMPTED        { color: #f59e0b;                  border-color: #f59e0b;                  background: rgba(245,158,11,0.16); }
+.nav-state--CANCELLED        { color: #94a3b8;                  border-color: #64748b;                  background: rgba(100,116,139,0.16); }
+.nav-state--WHEEL_SLIP       { color: #f59e0b;                  border-color: #f59e0b;                  background: rgba(245,158,11,0.18); }
+.nav-state--MAP_MISMATCH     { color: var(--status-estop);      border-color: var(--status-estop);      background: rgba(255,51,85,0.2); }
+.nav-state--OBSTACLE_BLOCKED { color: var(--status-estop);      border-color: var(--status-estop);      background: rgba(255,51,85,0.2);  box-shadow: var(--shadow-glow-red); }
+.nav-state--MOTOR_STALL      { color: var(--status-estop);      border-color: var(--status-estop);      background: rgba(255,51,85,0.24); box-shadow: var(--shadow-glow-red); animation: estop-flash 1s infinite; }
+.nav-state--ESTOP            { color: var(--status-estop);      border-color: var(--status-estop);      background: rgba(255,51,85,0.2);  box-shadow: var(--shadow-glow-red); animation: estop-flash 1s infinite; }
 
 @keyframes estop-flash {
   0%,100% { box-shadow: var(--shadow-glow-red); }
@@ -775,7 +785,62 @@ html, body, #root {
 .badge--cyan   { background: rgba(0, 212, 255, 0.15); color: var(--accent-cyan); border: 1px solid rgba(0, 212, 255, 0.4); }
 .badge--yellow { background: rgba(255, 215, 0, 0.15); color: var(--accent-yellow); border: 1px solid rgba(255, 215, 0, 0.4); }
 .badge--green  { background: rgba(0, 255, 157, 0.15); color: var(--accent-green); border: 1px solid rgba(0, 255, 157, 0.4); }
-.badge--red    { background: rgba(255, 51, 85, 0.15); color: var(--accent-red); border: 1px solid rgba(255, 51, 85, 0.4); }
+.badge--red,
+.badge--fail   { background: rgba(255, 51, 85, 0.15); color: var(--accent-red); border: 1px solid rgba(255, 51, 85, 0.4); }
+.badge--purple { background: rgba(168, 85, 247, 0.18); color: var(--accent-purple); border: 1px solid rgba(168, 85, 247, 0.45); }
+
+/* Map viewport safety/alert state rings */
+.map-viewport--critical {
+  border-color: var(--accent-red) !important;
+  box-shadow: 0 0 0 1px rgba(255, 51, 85, 0.35), var(--shadow-glow-red);
+}
+.map-viewport--warn {
+  border-color: #f59e0b !important;
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.3);
+}
+.map-viewport--recovery {
+  border-color: var(--accent-purple) !important;
+  box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.3);
+}
+.map-state-alert-banner {
+  position: absolute;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 20px;
+  font-family: var(--text-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+.map-state-alert-banner--critical {
+  background: rgba(153, 27, 27, 0.92);
+  border: 1px solid #f87171;
+  color: #ffffff;
+}
+.map-state-alert-banner--warn {
+  background: rgba(146, 64, 14, 0.92);
+  border: 1px solid #fbbf24;
+  color: #fef3c7;
+}
+.map-state-alert-banner--recovery {
+  background: rgba(88, 28, 135, 0.92);
+  border: 1px solid #c084fc;
+  color: #f3e8ff;
+}
+.map-state-alert-banner--info {
+  background: rgba(12, 74, 110, 0.92);
+  border: 1px solid #38bdf8;
+  color: #e0f2fe;
+}
 
 /* ---- Waypoint Queue ---- */
 .waypoint-queue-container {
@@ -2753,10 +2818,17 @@ html, body, #root {
   border: 1px solid #fde68a;
 }
 
-[data-theme="light"] .badge--red {
+[data-theme="light"] .badge--red,
+[data-theme="light"] .badge--fail {
   background: #fee2e2;
   color: #b91c1c;
   border: 1px solid #fecaca;
+}
+
+[data-theme="light"] .badge--purple {
+  background: #f3e8ff;
+  color: #6d28d9;
+  border: 1px solid #d8b4fe;
 }
 
 [data-theme="light"] .badge--gray {
@@ -2786,6 +2858,28 @@ html, body, #root {
   box-shadow: 0 0 10px rgba(5, 150, 105, 0.15);
 }
 
+[data-theme="light"] .nav-state--DETOURING {
+  color: #0891b2;
+  border-color: #67e8f9;
+  background: #ecfeff;
+  box-shadow: 0 0 10px rgba(8, 145, 178, 0.15);
+}
+
+[data-theme="light"] .nav-state--RE_ROUTING {
+  color: #0284c7;
+  border-color: #7dd3fc;
+  background: #f0f9ff;
+  box-shadow: 0 0 10px rgba(2, 132, 199, 0.15);
+}
+
+[data-theme="light"] .nav-state--RECOVERY,
+[data-theme="light"] .nav-state--RECOVERING {
+  color: #7c3aed;
+  border-color: #c4b5fd;
+  background: #f5f3ff;
+  box-shadow: 0 0 10px rgba(124, 58, 237, 0.16);
+}
+
 [data-theme="light"] .nav-state--ARRIVED {
   color: #b45309;
   border-color: #fde68a;
@@ -2798,13 +2892,22 @@ html, body, #root {
   background: #fffbeb;
 }
 
+[data-theme="light"] .nav-state--PREEMPTED,
 [data-theme="light"] .nav-state--WHEEL_SLIP {
   color: #b45309;
   border-color: #f59e0b;
   background: #fef3c7;
 }
 
+[data-theme="light"] .nav-state--CANCELLED {
+  color: #475569;
+  border-color: #cbd5e1;
+  background: #f1f5f9;
+}
+
 [data-theme="light"] .nav-state--MAP_MISMATCH,
+[data-theme="light"] .nav-state--OBSTACLE_BLOCKED,
+[data-theme="light"] .nav-state--MOTOR_STALL,
 [data-theme="light"] .nav-state--ESTOP {
   color: #dc2626;
   border-color: #fca5a5;

@@ -127,7 +127,15 @@ class RouteRunner(Node):
         if not self.map_path:
             raise FileNotFoundError(f"Could not find valid graph file for '{map_name_param}'")
 
-        self._loaded_map_name = map_name_param or os.path.splitext(os.path.basename(self.map_path))[0].replace('_graph', '')
+        raw_loaded_name = map_name_param or os.path.splitext(os.path.basename(self.map_path))[0]
+        norm_loaded = raw_loaded_name.strip().lower()
+        for suf in ('_graph.json', '.json', '.yaml', '.yml', '_graph'):
+            if norm_loaded.endswith(suf):
+                norm_loaded = norm_loaded[: -len(suf)]
+                break
+        if norm_loaded in ('warehouse', 'warehouse_graph'):
+            norm_loaded = 'warehouse_map'
+        self._loaded_map_name = norm_loaded or raw_loaded_name
 
         with open(self.map_path, 'r') as f:
             raw_data = json.load(f)
@@ -207,6 +215,7 @@ class RouteRunner(Node):
         self.goal_queue = []           # List of (goal_x, goal_y) tuples to visit in order
         self.mission_total = 0         # Total goals in the current mission
         self.mission_current = 0       # Index of the goal currently being executed (1-based)
+        self._internal_seq_dispatch = False
 
         self.current_x = 0.0
         self.current_y = 0.0
@@ -379,6 +388,7 @@ class RouteRunner(Node):
         self.dt = 1.0 / self.control_rate_hz
         self.mppi_dt = 0.1
         default_horizon = 20
+        self.declare_parameter('use_bt_coordinator', False)
         self.declare_parameter('enable_ml_perception', True)
         self.declare_parameter('enable_ml_drift', True)
         self.declare_parameter('enable_rl_mppi_tuner', True)
@@ -400,6 +410,7 @@ class RouteRunner(Node):
         self.declare_parameter('amcl_cov_crit_yaw_var', 0.30)
         self.declare_parameter('amcl_cov_relocalize_cooldown', 15.0)
 
+        self.use_bt_coordinator = bool(self.get_parameter('use_bt_coordinator').value)
         self.enable_ml_perception = bool(self.get_parameter('enable_ml_perception').value)
         self.enable_ml_drift = bool(self.get_parameter('enable_ml_drift').value)
         self.enable_rl_mppi_tuner = bool(self.get_parameter('enable_rl_mppi_tuner').value)
@@ -707,6 +718,8 @@ class RouteRunner(Node):
         width = int(getattr(self, 'static_map_width', 0))
         height = int(getattr(self, 'static_map_height', 0))
         map_name = getattr(self, '_loaded_map_name', '')
+        if str(map_name).strip().lower() in ('warehouse', 'warehouse_graph'):
+            map_name = 'warehouse_map'
 
         mults = self.edge_cost_runtime.score_graph_edges(
             nodes=self.map_data,
@@ -881,7 +894,7 @@ class RouteRunner(Node):
                     self.static_map_origin_y,
                 )
             if getattr(self, 'edge_cost_runtime', None) is not None:
-                self._score_edge_multipliers(only_missing=False)
+                self._score_edge_multipliers(only_missing=True)
             self.get_logger().info(f"[MAP_MASK] Updated static wall mask from /map topic ({w}x{h}).")
         except Exception as e:
             self.get_logger().warn(f"[MAP_MASK] Error parsing /map: {e}")
@@ -926,6 +939,26 @@ class RouteRunner(Node):
 
     def _is_on_mapped_wall(self, x, y):
         """Strict check: True only if (x, y) is inside map bounds AND within <= 0.14m of a mapped wall cell."""
+        if isinstance(x, np.ndarray) or isinstance(y, np.ndarray):
+            xs = np.asarray(x, dtype=np.float32)
+            ys = np.asarray(y, dtype=np.float32)
+            if len(xs) == 0:
+                return np.zeros(0, dtype=bool)
+            if self._static_wall_edt is None and self.static_wall_mask is None:
+                return np.zeros(len(xs), dtype=bool)
+            gxs = np.floor((xs - self.static_map_origin_x) / self.static_map_resolution).astype(np.int32)
+            gys = np.floor((ys - self.static_map_origin_y) / self.static_map_resolution).astype(np.int32)
+            in_b = (
+                (gxs >= 0) & (gxs < self.static_map_width)
+                & (gys >= 0) & (gys < self.static_map_height)
+            )
+            out = np.zeros(len(xs), dtype=bool)
+            if np.any(in_b):
+                if self._static_wall_edt is not None:
+                    out[in_b] = self._static_wall_edt[gys[in_b], gxs[in_b]] <= 0.14
+                else:
+                    out[in_b] = self.static_wall_mask[gys[in_b], gxs[in_b]]
+            return out
         if self._static_wall_edt is not None:
             gx = int((x - self.static_map_origin_x) / self.static_map_resolution)
             gy = int((y - self.static_map_origin_y) / self.static_map_resolution)
@@ -1329,6 +1362,7 @@ class RouteRunner(Node):
             for edge in self.map_data[current_node]["edges"]:
                 neighbor = edge["to_node"]
                 weight = self._effective_edge_weight(current_node, edge, now)
+                weight += self._static_clearance_penalty(current_node, neighbor)
                 if obs_centers and neighbor in self.map_data:
                     weight += self._compute_obstacle_edge_penalty(
                         u_x, u_y, self.map_data[neighbor]["x"], self.map_data[neighbor]["y"], centers=obs_centers
@@ -1553,14 +1587,21 @@ class RouteRunner(Node):
 
     def _publish_ml_obstacle_outputs(self, now: float):
         """Publish RViz MarkerArray, bridge /obstacle_alert, and /agv_obstacles_ml JSON."""
-        stamp = self.get_clock().now().to_msg()
-        markers = MarkerArray()
+        sub_fn = getattr(self.obs_marker_pub, 'count_subscribers', None)
+        has_marker_subs = (sub_fn() > 0) if callable(sub_fn) else True
+        publish_markers = (self.state != 'IDLE') and has_marker_subs
 
-        clear_m = Marker()
-        clear_m.header.frame_id = "map"
-        clear_m.header.stamp = stamp
-        clear_m.action = Marker.DELETEALL
-        markers.markers.append(clear_m)
+        markers = None
+        stamp = None
+        if publish_markers:
+            stamp = self.get_clock().now().to_msg()
+            markers = MarkerArray()
+
+            clear_m = Marker()
+            clear_m.header.frame_id = "map"
+            clear_m.header.stamp = stamp
+            clear_m.action = Marker.DELETEALL
+            markers.markers.append(clear_m)
 
         counts = {"WALL": 0, "CLUTTER": 0, "PERSON": 0}
         nearest_alert = None
@@ -1575,6 +1616,9 @@ class RouteRunner(Node):
             if tr.class_id in (CLASS_PERSON, CLASS_CLUTTER) and d_robot < nearest_alert_dist:
                 nearest_alert_dist = d_robot
                 nearest_alert = tr
+
+            if not publish_markers:
+                continue
 
             # Bounding cylinder marker
             m = Marker()
@@ -1655,7 +1699,8 @@ class RouteRunner(Node):
                         unc.color.r, unc.color.g, unc.color.b, unc.color.a = 0.1, 0.85, 1.0, 0.28
                         markers.markers.append(unc)
 
-        self.obs_marker_pub.publish(markers)
+        if publish_markers and markers is not None:
+            self.obs_marker_pub.publish(markers)
 
         # Publish /obstacle_alert for bridge_server.py (Flutter & Web UI)
         if nearest_alert is not None:
@@ -1727,6 +1772,8 @@ class RouteRunner(Node):
         Each node ID is snapped to that graph node's (x, y) world coordinates.
         An empty array '[]' cancels the active mission and halts the robot.
         """
+        if getattr(self, 'use_bt_coordinator', False):
+            return
         if self._estop_active:
             self._stop_robot()
             self._publish_agv_state("ESTOP")
@@ -1815,6 +1862,8 @@ class RouteRunner(Node):
         if not self.goal_queue:
             self.get_logger().info("All mission goals completed! Robot idle.")
             self._publish_mission_progress("MISSION_COMPLETE")
+            self.mission_total = 0
+            self.mission_current = 0
             return
 
         goal_x, goal_y = self.goal_queue.pop(0)
@@ -1827,7 +1876,11 @@ class RouteRunner(Node):
         synthetic = PoseStamped()
         synthetic.pose.position.x = goal_x
         synthetic.pose.position.y = goal_y
-        self.goal_callback(synthetic)
+        self._internal_seq_dispatch = True
+        try:
+            self.goal_callback(synthetic)
+        finally:
+            self._internal_seq_dispatch = False
 
     def _publish_mission_progress(self, status_override=None):
         """Publish a JSON mission progress string to /mission_progress."""
@@ -1893,11 +1946,13 @@ class RouteRunner(Node):
                 zones.append((float(item[0]), float(item[1]), float(item[2])))
         if len(self.obstacles) > 0:
             step = max(1, len(self.obstacles) // 180)
-            for p in self.obstacles[::step]:
-                if self.static_wall_mask is not None and self.is_near_static_wall(p[0], p[1]):
-                    continue
-                if math.hypot(p[0] - self.current_x, p[1] - self.current_y) < 3.0:
-                    zones.append((float(p[0]), float(p[1]), 0.24))
+            pts = self.obstacles[::step]
+            d_sq = (pts[:, 0] - self.current_x) ** 2 + (pts[:, 1] - self.current_y) ** 2
+            pts = pts[d_sq < 9.0]
+            if len(pts) > 0 and (self.static_wall_mask is not None or self._static_wall_edt is not None):
+                pts = pts[self._unmapped_mask(pts)]
+            for p in pts:
+                zones.append((float(p[0]), float(p[1]), 0.24))
         return zones
 
     def _is_segment_clear_static(self, x1, y1, x2, y2, min_clearance_m=0.19, avoid_zones=None):
@@ -1919,11 +1974,55 @@ class RouteRunner(Node):
             if np.any(self._static_wall_edt[gys, gxs] < float(min_clearance_m)):
                 return False
 
-        if avoid_zones:
-            for cx, cy, cr in avoid_zones:
-                if self._dist_point_to_segment(cx, cy, x1, y1, x2, y2) < cr:
-                    return False
+        if avoid_zones is not None and len(avoid_zones) > 0:
+            if isinstance(avoid_zones, np.ndarray):
+                az = avoid_zones
+            else:
+                cache = getattr(self, '_avoid_zones_arr_cache', None)
+                if cache is not None and cache[0] is avoid_zones and cache[1] == len(avoid_zones):
+                    az = cache[2]
+                else:
+                    az = np.asarray(avoid_zones, dtype=np.float64)
+                    self._avoid_zones_arr_cache = (avoid_zones, len(avoid_zones), az)
+            dx = x2 - x1
+            dy = y2 - y1
+            l2 = dx * dx + dy * dy
+            if l2 == 0.0:
+                d2 = (az[:, 0] - x1) ** 2 + (az[:, 1] - y1) ** 2
+            else:
+                t = np.clip(((az[:, 0] - x1) * dx + (az[:, 1] - y1) * dy) / l2, 0.0, 1.0)
+                px = x1 + t * dx
+                py = y1 + t * dy
+                d2 = (az[:, 0] - px) ** 2 + (az[:, 1] - py) ** 2
+            if np.any(d2 < (az[:, 2] * az[:, 2])):
+                return False
         return True
+
+    def _segment_min_clearance_static(self, x1, y1, x2, y2) -> Optional[float]:
+        """Return minimum static wall EDT clearance (m) along segment (x1, y1)->(x2, y2), or None if unavailable."""
+        if self._static_wall_edt is None:
+            return None
+        dist = math.hypot(x2 - x1, y2 - y1)
+        n_steps = max(2, int(math.ceil(dist / 0.03)))
+        ts = np.linspace(0.0, 1.0, n_steps + 1)
+        xs = x1 + ts * (x2 - x1)
+        ys = y1 + ts * (y2 - y1)
+        gxs = ((xs - self.static_map_origin_x) / self.static_map_resolution).astype(int)
+        gys = ((ys - self.static_map_origin_y) / self.static_map_resolution).astype(int)
+        in_bounds = (
+            (gxs >= 0) & (gxs < self.static_map_width)
+            & (gys >= 0) & (gys < self.static_map_height)
+        )
+        if not np.all(in_bounds):
+            return 0.0
+        return float(np.min(self._static_wall_edt[gys, gxs]))
+
+    def _approach_clearance_penalty(self, sx: float, sy: float) -> float:
+        """Soft clearance penalty for tight (<0.24m) start-approach segments instead of hard candidate drop."""
+        clr = self._segment_min_clearance_static(self.current_x, self.current_y, sx, sy)
+        if clr is None or clr >= 0.24:
+            return 0.0
+        return 0.35 * (0.24 - clr) / 0.08
 
     def _edt_clearance_at(self, x: float, y: float) -> Optional[float]:
         """Look up static wall EDT clearance (m) at world (x, y), or None if no EDT is loaded."""
@@ -2010,6 +2109,7 @@ class RouteRunner(Node):
         exclude_same_node=False,
         obstacle_centers=None,
         reject_core_collision=False,
+        max_start_goal_dist=None,
     ):
         """Select optimal start node + Dijkstra path minimizing (approach + heading turn + graph cost)."""
         blocked_nodes = blocked_nodes or set()
@@ -2026,12 +2126,12 @@ class RouteRunner(Node):
 
         def _cand_priority(item):
             d_to_s, s_node = item
-            ang = math.atan2(
-                self.map_data[s_node]["y"] - self.current_y,
-                self.map_data[s_node]["x"] - self.current_x,
-            )
+            sx = self.map_data[s_node]["x"]
+            sy = self.map_data[s_node]["y"]
+            ang = math.atan2(sy - self.current_y, sx - self.current_x)
             turn_rad = abs(math.atan2(math.sin(ang - self.current_yaw), math.cos(ang - self.current_yaw)))
-            return d_to_s + 0.65 * turn_rad
+            turn_weight = 0.25 if d_to_s < 0.40 else 0.65
+            return d_to_s + turn_weight * turn_rad + self._approach_clearance_penalty(sx, sy)
 
         def _evaluate_candidates(cand_list, max_eval=None):
             nonlocal best_score, best_path, best_start
@@ -2043,7 +2143,12 @@ class RouteRunner(Node):
                     break
                 tested_nodes.add(s_node)
                 path = self.calculate_dijkstra_avoiding(
-                    s_node, target_node, blocked_nodes, blocked_edges, obstacle_centers=obstacle_centers
+                    s_node,
+                    target_node,
+                    blocked_nodes,
+                    blocked_edges,
+                    obstacle_centers=obstacle_centers,
+                    exclude_core_pos=(ox, oy) if (reject_core_collision and ox is not None and oy is not None) else None,
                 )
                 if not path or (exclude_same_node and len(path) <= 1):
                     continue
@@ -2070,13 +2175,15 @@ class RouteRunner(Node):
                     self.map_data[ref_nid]["x"] - self.current_x,
                 )
                 turn_rad = abs(math.atan2(math.sin(ang - self.current_yaw), math.cos(ang - self.current_yaw)))
+                turn_corner = 0.0
                 if d_to_s > 0.10 and len(path) >= 2 and path[1] in self.map_data:
                     seg_ang = math.atan2(
                         self.map_data[path[1]]["y"] - self.map_data[s_node]["y"],
                         self.map_data[path[1]]["x"] - self.map_data[s_node]["x"],
                     )
                     turn_corner = abs(math.atan2(math.sin(seg_ang - ang), math.cos(seg_ang - ang)))
-                    turn_rad += 0.6 * turn_corner
+                turn_weight = 0.25 if (d_to_s < 0.40 and turn_corner <= 0.5 * math.pi) else 0.65
+                turn_pen = turn_weight * turn_rad + 0.65 * (0.6 * turn_corner)
                 approach_pen = (
                     self._compute_obstacle_edge_penalty(
                         self.current_x, self.current_y,
@@ -2086,7 +2193,10 @@ class RouteRunner(Node):
                     if obs_centers
                     else 0.0
                 )
-                score = d_to_s + approach_pen + 0.65 * turn_rad + self._path_total_cost(
+                approach_clr_pen = self._approach_clearance_penalty(
+                    self.map_data[s_node]["x"], self.map_data[s_node]["y"]
+                )
+                score = d_to_s + approach_pen + approach_clr_pen + turn_pen + self._path_total_cost(
                     path, obstacle_centers=obstacle_centers
                 )
                 if score < best_score:
@@ -2094,12 +2204,31 @@ class RouteRunner(Node):
                     best_path = path
                     best_start = s_node
 
+        use_kdtree = (
+            getattr(self, 'node_kdtree', None) is not None
+            and len(getattr(self, 'node_ids', ())) == len(self.map_data)
+        )
         for max_r in (1.0, 1.6):
             cands = []
-            for nid, data in self.map_data.items():
+            if use_kdtree:
+                cand_nids = [
+                    self.node_ids[idx_k]
+                    for idx_k in self.node_kdtree.query_ball_point([self.current_x, self.current_y], max_r)
+                ]
+            else:
+                cand_nids = list(self.map_data.keys())
+            for nid in cand_nids:
+                data = self.map_data[nid]
                 if nid in tested_nodes or nid in blocked_nodes:
                     continue
                 if exclude_same_node and nid == target_node:
+                    continue
+                if (
+                    max_start_goal_dist is not None
+                    and self.final_goal_x is not None
+                    and self.final_goal_y is not None
+                    and math.hypot(data["x"] - self.final_goal_x, data["y"] - self.final_goal_y) > max_start_goal_dist
+                ):
                     continue
                 dist = math.hypot(data["x"] - self.current_x, data["y"] - self.current_y)
                 if dist > max_r:
@@ -2120,27 +2249,16 @@ class RouteRunner(Node):
                 cands.append((dist, nid))
 
             if self._static_wall_edt is not None and len(cands) > 1:
-                wide_clear = [
+                wall_clear = [
                     (d, nid) for (d, nid) in cands
                     if self._is_segment_clear_static(
                         self.current_x, self.current_y,
                         self.map_data[nid]["x"], self.map_data[nid]["y"],
-                        min_clearance_m=0.24,
+                        min_clearance_m=0.16,
                     )
                 ]
-                if wide_clear:
-                    cands = wide_clear
-                else:
-                    wall_clear = [
-                        (d, nid) for (d, nid) in cands
-                        if self._is_segment_clear_static(
-                            self.current_x, self.current_y,
-                            self.map_data[nid]["x"], self.map_data[nid]["y"],
-                            min_clearance_m=0.16,
-                        )
-                    ]
-                    if wall_clear:
-                        cands = wall_clear
+                if wall_clear:
+                    cands = wall_clear
 
             if cands:
                 _evaluate_candidates(cands)
@@ -2152,19 +2270,111 @@ class RouteRunner(Node):
             if not fb:
                 fb = self.find_closest_node(self.current_x, self.current_y)
             if fb and fb not in tested_nodes and fb not in blocked_nodes and (not exclude_same_node or fb != target_node):
-                d_fb = math.hypot(self.map_data[fb]["x"] - self.current_x, self.map_data[fb]["y"] - self.current_y)
-                _evaluate_candidates([(d_fb, fb)])
+                if (
+                    max_start_goal_dist is None
+                    or self.final_goal_x is None
+                    or self.final_goal_y is None
+                    or math.hypot(
+                        self.map_data[fb]["x"] - self.final_goal_x,
+                        self.map_data[fb]["y"] - self.final_goal_y,
+                    ) <= max_start_goal_dist
+                ):
+                    d_fb = math.hypot(self.map_data[fb]["x"] - self.current_x, self.map_data[fb]["y"] - self.current_y)
+                    _evaluate_candidates([(d_fb, fb)])
 
         return best_path, best_start
 
+    def _smooth_polyline_chaikin_edt(self, pts, min_clearance_m=0.19, avoid_zones=None):
+        """Apply EDT-verified 2-pass Chaikin corner filleting per corner, falling back on violation."""
+        clean = []
+        for p in pts:
+            px, py = float(p[0]), float(p[1])
+            if not clean or math.hypot(px - clean[-1][0], py - clean[-1][1]) >= 1e-4:
+                clean.append((px, py))
+        if len(clean) < 3:
+            return clean
+
+        def _chaikin_clamped(poly, passes=2):
+            cur = list(poly)
+            for _ in range(passes):
+                if len(cur) < 2:
+                    break
+                nxt = [cur[0]]
+                for idx in range(len(cur) - 1):
+                    x0, y0 = cur[idx]
+                    x1, y1 = cur[idx + 1]
+                    nxt.append((0.75 * x0 + 0.25 * x1, 0.75 * y0 + 0.25 * y1))
+                    nxt.append((0.25 * x0 + 0.75 * x1, 0.25 * y0 + 0.75 * y1))
+                nxt.append(cur[-1])
+                cur = nxt
+            dedup = [cur[0]]
+            for qx, qy in cur[1:-1]:
+                if math.hypot(qx - dedup[-1][0], qy - dedup[-1][1]) >= 0.01:
+                    dedup.append((qx, qy))
+            if math.hypot(cur[-1][0] - dedup[-1][0], cur[-1][1] - dedup[-1][1]) >= 1e-4:
+                dedup.append(cur[-1])
+            return dedup
+
+        smoothed = [clean[0]]
+        for k in range(1, len(clean) - 1):
+            p_prev = clean[k - 1]
+            p_curr = clean[k]
+            p_next = clean[k + 1]
+            vx_in, vy_in = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
+            vx_out, vy_out = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+            d_in = math.hypot(vx_in, vy_in)
+            d_out = math.hypot(vx_out, vy_out)
+            if d_in < 0.05 or d_out < 0.05:
+                smoothed.append(p_curr)
+                continue
+            ux_in, uy_in = vx_in / d_in, vy_in / d_in
+            ux_out, uy_out = vx_out / d_out, vy_out / d_out
+            cos_ang = ux_in * ux_out + uy_in * uy_out
+            if cos_ang > 0.996:
+                smoothed.append(p_curr)
+                continue
+
+            accepted_fillet = None
+            for r_fillet in (0.35, 0.18):
+                s_in = min(0.45 * d_in, r_fillet)
+                s_out = min(0.45 * d_out, r_fillet)
+                if s_in < 0.04 or s_out < 0.04:
+                    continue
+                pt_a = (p_curr[0] - s_in * ux_in, p_curr[1] - s_in * uy_in)
+                pt_b = (p_curr[0] + s_out * ux_out, p_curr[1] + s_out * uy_out)
+                mid_in = (0.5 * (pt_a[0] + p_curr[0]), 0.5 * (pt_a[1] + p_curr[1]))
+                mid_out = (0.5 * (p_curr[0] + pt_b[0]), 0.5 * (p_curr[1] + pt_b[1]))
+                fillet = _chaikin_clamped([pt_a, mid_in, mid_out, pt_b], passes=2)
+                if len(fillet) < 3:
+                    continue
+                if all(
+                    self._is_segment_clear_static(
+                        fillet[m][0], fillet[m][1],
+                        fillet[m + 1][0], fillet[m + 1][1],
+                        min_clearance_m=min_clearance_m,
+                        avoid_zones=avoid_zones,
+                    )
+                    for m in range(len(fillet) - 1)
+                ):
+                    accepted_fillet = fillet
+                    break
+
+            if accepted_fillet is not None:
+                for fx, fy in accepted_fillet:
+                    if math.hypot(fx - smoothed[-1][0], fy - smoothed[-1][1]) >= 1e-4:
+                        smoothed.append((fx, fy))
+            else:
+                if math.hypot(p_curr[0] - smoothed[-1][0], p_curr[1] - smoothed[-1][1]) >= 1e-4:
+                    smoothed.append(p_curr)
+
+        if math.hypot(clean[-1][0] - smoothed[-1][0], clean[-1][1] - smoothed[-1][1]) >= 1e-4:
+            smoothed.append(clean[-1])
+        return smoothed
+
     def _set_node_path_plan(self, node_path, start_node, goal_x, goal_y, extra_avoid=None):
-        """Assemble densified trajectory with LoS string-pulling when static wall EDT is available."""
+        """Assemble densified trajectory with LoS string-pulling and EDT-verified Chaikin smoothing."""
         self._unpruned_node_path = list(node_path)
-        if (
-            self._static_wall_edt is None
-            or len(node_path) == 0
-            or getattr(self, "enable_congestion_aware_routing", False)
-        ):
+        if self._static_wall_edt is None or len(node_path) == 0:
             self.node_path = node_path
             base_plan = self.densify_path(self.node_path, step_m=0.15)
             next_node = node_path[1] if len(node_path) >= 2 else None
@@ -2192,44 +2402,71 @@ class RouteRunner(Node):
             anchors.append(((goal_x, goal_y), None))
 
         avoid_zones = self._collect_avoid_zones(extra_avoid=extra_avoid)
-        pruned = [anchors[0]]
-        i = 0
-        while i < len(anchors) - 1:
-            next_i = i + 1
-            x1, y1 = anchors[i][0]
-            for j in range(len(anchors) - 1, i + 1, -1):
-                x2, y2 = anchors[j][0]
-                if self._is_segment_clear_static(x1, y1, x2, y2, min_clearance_m=0.27, avoid_zones=avoid_zones):
-                    next_i = j
-                    break
-                # If target_node sits closer to a static wall than the direct final leg (e.g. N48 at 0.18m vs Goal at 0.25m),
-                # allow the final-goal shortcut whenever it keeps >=0.23m wall clearance and strictly beats stepping via target_node.
+        los_min_clr = 0.19 if not avoid_zones else 0.20
+
+        if getattr(self, "enable_congestion_aware_routing", False):
+            # Keep congestion-selected topological waypoints intact (do not collapse via LoS shortcuts)
+            # while still dropping backward start_node if already passed and smoothing corners with Chaikin+EDT.
+            pruned = list(anchors)
+            if len(pruned) >= 3 and pruned[1][1] is not None:
+                p0x, p0y = pruned[0][0]
+                p1x, p1y = pruned[1][0]
+                p2x, p2y = pruned[2][0]
+                dot = (p1x - p0x) * (p2x - p0x) + (p1y - p0y) * (p2y - p0y)
+                seg_d = self._dist_point_to_segment(p0x, p0y, p1x, p1y, p2x, p2y)
                 if (
-                    j == len(anchors) - 1
-                    and goal_x is not None
-                    and goal_y is not None
-                    and self._is_segment_clear_static(x1, y1, x2, y2, min_clearance_m=0.23, avoid_zones=avoid_zones)
+                    dot < -0.01
+                    and seg_d < 0.35
+                    and self._is_segment_clear_static(p0x, p0y, p2x, p2y, min_clearance_m=los_min_clr, avoid_zones=avoid_zones)
                 ):
-                    px_prev, py_prev = anchors[j - 1][0]
-                    gx_p = int((px_prev - self.static_map_origin_x) / self.static_map_resolution)
-                    gy_p = int((py_prev - self.static_map_origin_y) / self.static_map_resolution)
-                    if (
-                        0 <= gx_p < self.static_map_width
-                        and 0 <= gy_p < self.static_map_height
-                        and float(self._static_wall_edt[gy_p, gx_p]) < 0.22
-                    ):
+                    pruned = [pruned[0]] + pruned[2:]
+            surviving_nodes = [nid for (_, nid) in pruned if nid is not None]
+            self.node_path = surviving_nodes if surviving_nodes else [node_path[-1]]
+        else:
+            pruned = [anchors[0]]
+            i = 0
+            while i < len(anchors) - 1:
+                next_i = i + 1
+                x1, y1 = anchors[i][0]
+                for j in range(len(anchors) - 1, i + 1, -1):
+                    x2, y2 = anchors[j][0]
+                    if self._is_segment_clear_static(x1, y1, x2, y2, min_clearance_m=los_min_clr, avoid_zones=avoid_zones):
                         next_i = j
                         break
-            pruned.append(anchors[next_i])
-            i = next_i
+                    # If target_node sits closer to a static wall than the direct final leg,
+                    # allow the final-goal shortcut whenever it keeps >=0.19m wall clearance.
+                    if (
+                        j == len(anchors) - 1
+                        and goal_x is not None
+                        and goal_y is not None
+                        and self._is_segment_clear_static(x1, y1, x2, y2, min_clearance_m=0.19, avoid_zones=avoid_zones)
+                    ):
+                        px_prev, py_prev = anchors[j - 1][0]
+                        gx_p = int((px_prev - self.static_map_origin_x) / self.static_map_resolution)
+                        gy_p = int((py_prev - self.static_map_origin_y) / self.static_map_resolution)
+                        if (
+                            0 <= gx_p < self.static_map_width
+                            and 0 <= gy_p < self.static_map_height
+                            and float(self._static_wall_edt[gy_p, gx_p]) < 0.22
+                        ):
+                            next_i = j
+                            break
+                pruned.append(anchors[next_i])
+                i = next_i
 
-        surviving_nodes = [nid for (_, nid) in pruned if nid is not None]
-        self.node_path = surviving_nodes if surviving_nodes else [node_path[-1]]
+            surviving_nodes = [nid for (_, nid) in pruned if nid is not None]
+            self.node_path = surviving_nodes if surviving_nodes else [node_path[-1]]
+
+        smoothed_pts = self._smooth_polyline_chaikin_edt(
+            [pt for (pt, _) in pruned],
+            min_clearance_m=los_min_clr,
+            avoid_zones=avoid_zones,
+        )
 
         dense = []
-        for idx in range(len(pruned) - 1):
-            x1, y1 = pruned[idx][0]
-            x2, y2 = pruned[idx + 1][0]
+        for idx in range(len(smoothed_pts) - 1):
+            x1, y1 = smoothed_pts[idx]
+            x2, y2 = smoothed_pts[idx + 1]
             seg_len = math.hypot(x2 - x1, y2 - y1)
             if seg_len < 1e-4:
                 continue
@@ -2299,7 +2536,19 @@ class RouteRunner(Node):
                 )
             self._stop_robot()
             self.active_detour = None
+            if not getattr(self, 'use_bt_coordinator', False) and not getattr(self, '_internal_seq_dispatch', False):
+                self.goal_queue = []
+                self.mission_total = 0
+                self.mission_current = 0
             self._publish_agv_state("PREEMPTED")
+        elif (
+            self.goal_queue
+            and not getattr(self, 'use_bt_coordinator', False)
+            and not getattr(self, '_internal_seq_dispatch', False)
+        ):
+            self.goal_queue = []
+            self.mission_total = 0
+            self.mission_current = 0
 
         self.final_goal_x = goal_x
         self.final_goal_y = goal_y
@@ -2349,10 +2598,21 @@ class RouteRunner(Node):
         if dist_direct < self.goal_arrival_tolerance:
             self.get_logger().info(f"[BRAIN] Already at target destination ({dist_direct:.3f}m < {self.goal_arrival_tolerance:.2f}m). Arrival complete.")
             self.state = "IDLE"
+            self.path_plan = []
+            self.node_path = []
+            self._unpruned_node_path = []
+            self.active_detour = None
             self._restore_nominal_mppi_params()
             self.mppi_tuner.reset()
             self._stop_robot()
+            self.publish_active_path()
             self._publish_agv_state("ARRIVED")
+            if self.goal_queue:
+                self._dispatch_next_goal()
+            elif self.mission_total > 0:
+                self._publish_mission_progress("MISSION_COMPLETE")
+                self.mission_total = 0
+                self.mission_current = 0
             return
 
         if any(math.hypot(goal_x - h['pos'][0], goal_y - h['pos'][1]) < 0.28 for h in self.hazard_zones):
@@ -2372,18 +2632,25 @@ class RouteRunner(Node):
             self._dist_point_to_segment(h['pos'][0], h['pos'][1], self.current_x, self.current_y, goal_x, goal_y) >= h['radius']
             for h in self.hazard_zones
         )
+        direct_min_clr = 0.19 if not avoid_zones else 0.20
         direct_clear = (
             use_smart_planner
             and self._static_wall_edt is not None
             and dist_direct <= 2.5
-            and self._is_segment_clear_static(self.current_x, self.current_y, goal_x, goal_y, min_clearance_m=0.27, avoid_zones=avoid_zones)
+            and self._is_segment_clear_static(
+                self.current_x,
+                self.current_y,
+                goal_x,
+                goal_y,
+                min_clearance_m=direct_min_clr,
+                avoid_zones=avoid_zones,
+            )
         )
         same_node_clear = (
             start_node == self.target_node
             and direct_hazard_clear
             and (
-                not use_smart_planner
-                or self._static_wall_edt is None
+                self._static_wall_edt is None
                 or self._is_segment_clear_static(
                     self.current_x, self.current_y, goal_x, goal_y,
                     min_clearance_m=0.16, avoid_zones=avoid_zones,
@@ -2411,10 +2678,21 @@ class RouteRunner(Node):
             self._is_pivoting = False
         else:
             blocked_nodes = set()
+            use_kdtree_hz = (
+                getattr(self, 'node_kdtree', None) is not None
+                and len(getattr(self, 'node_ids', ())) == len(self.map_data)
+            )
             for h in self.hazard_zones:
-                for nid, data in self.map_data.items():
-                    if math.hypot(data["x"] - h['pos'][0], data["y"] - h['pos'][1]) < h['radius']:
-                        if nid == self.target_node and math.hypot(goal_x - h['pos'][0], goal_y - h['pos'][1]) >= 0.28:
+                hx, hy, hr = float(h['pos'][0]), float(h['pos'][1]), float(h['radius'])
+                cand_nids = (
+                    [self.node_ids[idx_k] for idx_k in self.node_kdtree.query_ball_point([hx, hy], hr)]
+                    if use_kdtree_hz
+                    else list(self.map_data.keys())
+                )
+                for nid in cand_nids:
+                    data = self.map_data[nid]
+                    if math.hypot(data["x"] - hx, data["y"] - hy) < hr:
+                        if nid == self.target_node and math.hypot(goal_x - hx, goal_y - hy) >= 0.28:
                             continue
                         blocked_nodes.add(nid)
             blocked_edges = set(self.blocked_edges.keys())
@@ -2426,13 +2704,31 @@ class RouteRunner(Node):
                     blocked_edges=blocked_edges,
                     exclude_same_node=False,
                 )
-            elif blocked_nodes or blocked_edges or getattr(self, "_obstacle_memory", None):
-                node_path = self.calculate_dijkstra_avoiding(
-                    start_node, self.target_node, blocked_nodes, blocked_edges
-                )
-                chosen_start = start_node
             else:
-                node_path, chosen_start = [], start_node
+                start_wall_clear = (
+                    start_node is not None
+                    and start_node in self.map_data
+                    and (
+                        self._static_wall_edt is None
+                        or self._is_segment_clear_static(
+                            self.current_x, self.current_y,
+                            self.map_data[start_node]["x"], self.map_data[start_node]["y"],
+                            min_clearance_m=0.16,
+                        )
+                    )
+                )
+                if start_wall_clear and start_node not in blocked_nodes:
+                    node_path = self.calculate_dijkstra_avoiding(
+                        start_node, self.target_node, blocked_nodes, blocked_edges
+                    )
+                    chosen_start = start_node
+                else:
+                    node_path, chosen_start = self._plan_best_node_path(
+                        self.target_node,
+                        blocked_nodes=blocked_nodes,
+                        blocked_edges=blocked_edges,
+                        exclude_same_node=False,
+                    )
 
             if not node_path and (
                 self.target_node in blocked_nodes
@@ -2443,6 +2739,13 @@ class RouteRunner(Node):
                 )
                 return
 
+            if not node_path:
+                node_path, chosen_start = self._plan_best_node_path(
+                    self.target_node,
+                    blocked_nodes=blocked_nodes,
+                    blocked_edges=blocked_edges,
+                    exclude_same_node=False,
+                )
             if not node_path:
                 node_path = self.calculate_dijkstra(start_node, self.target_node)
                 chosen_start = start_node
@@ -3043,6 +3346,14 @@ class RouteRunner(Node):
                     bx, by, bth = self.path_plan[s_idx + k]
                     sx = bx + nx_left * cand_lat * bell
                     sy = by + ny_left * cand_lat * bell
+                    if s_idx <= self.current_target_index + 2 and 1 <= k <= 2:
+                        dot_fwd = (
+                            (sx - self.current_x) * (x_r - self.current_x)
+                            + (sy - self.current_y) * (y_r - self.current_y)
+                        )
+                        if dot_fwd < -0.05 * seg_len:
+                            valid = False
+                            break
                     if self._static_wall_edt is not None:
                         gx = int((sx - self.static_map_origin_x) / self.static_map_resolution)
                         gy = int((sy - self.static_map_origin_y) / self.static_map_resolution)
@@ -3122,7 +3433,17 @@ class RouteRunner(Node):
         active_mem = list(getattr(self, "_obstacle_memory", []) or [])
 
         raw_candidates = []
-        for nid, data in self.map_data.items():
+        use_kdtree_rr = (
+            getattr(self, 'node_kdtree', None) is not None
+            and len(getattr(self, 'node_ids', ())) == len(self.map_data)
+        )
+        cand_nids_rr = (
+            [self.node_ids[idx_k] for idx_k in self.node_kdtree.query_ball_point([rx, ry], 1.3)]
+            if use_kdtree_rr
+            else list(self.map_data.keys())
+        )
+        for nid in cand_nids_rr:
+            data = self.map_data[nid]
             if nid in blocked_nodes:
                 continue
             dist = math.hypot(data["x"] - rx, data["y"] - ry)
@@ -3183,7 +3504,14 @@ class RouteRunner(Node):
         return candidates[0][2]
 
     def calculate_dijkstra_avoiding(
-        self, start_node, target_node, blocked_nodes, blocked_edges, obstacle_centers=None
+        self,
+        start_node,
+        target_node,
+        blocked_nodes,
+        blocked_edges,
+        obstacle_centers=None,
+        exclude_core_pos=None,
+        core_r: float = 0.22,
     ):
         """Calculates shortest topological node path avoiding blocked nodes/edges with soft obstacle penalties."""
         if start_node in blocked_nodes or target_node in blocked_nodes:
@@ -3230,6 +3558,16 @@ class RouteRunner(Node):
                 weight = self._effective_edge_weight(current_node, edge, now)
                 weight += self._static_clearance_penalty(current_node, neighbor)
                 n_data = self.map_data.get(neighbor)
+                if (
+                    exclude_core_pos is not None
+                    and n_data is not None
+                    and target_node not in (current_node, neighbor)
+                ):
+                    if self._dist_point_to_segment(
+                        exclude_core_pos[0], exclude_core_pos[1],
+                        u_x, u_y, n_data["x"], n_data["y"],
+                    ) < core_r:
+                        continue
                 if obs_centers and n_data is not None:
                     weight += self._compute_obstacle_edge_penalty(
                         u_x, u_y, n_data["x"], n_data["y"], centers=obs_centers
@@ -3274,6 +3612,33 @@ class RouteRunner(Node):
 
         unmapped_obs = (self.static_wall_mask is None) or (not self.is_near_static_wall(ox, oy))
         goal_obs_blocked = unmapped_obs and self._is_final_goal_obstructed(ox, oy, thresh=0.28)
+        dist_to_goal = (
+            math.hypot(self.final_goal_x - self.current_x, self.final_goal_y - self.current_y)
+            if (self.final_goal_x is not None and self.final_goal_y is not None)
+            else float('inf')
+        )
+        near_goal_unblocked = (
+            dist_to_goal < 0.45
+            and not goal_obs_blocked
+            and self.final_goal_x is not None
+            and self.final_goal_y is not None
+        )
+        max_sgd = (dist_to_goal + 0.15) if near_goal_unblocked else None
+
+        def _reject_core_hits(path_cand):
+            if not path_cand or len(path_cand) <= 1:
+                return path_cand
+            for u, v in zip(path_cand[:-1], path_cand[1:]):
+                if u not in self.map_data or v not in self.map_data:
+                    continue
+                d_seg = self._dist_point_to_segment(
+                    ox, oy,
+                    self.map_data[u]["x"], self.map_data[u]["y"],
+                    self.map_data[v]["x"], self.map_data[v]["y"],
+                )
+                if d_seg < 0.22 and self.target_node not in (u, v):
+                    return []
+            return path_cand
 
         for safe_radius in [r_clamped, 0.28]:
             # 1. Only hard-block target_node if the final goal coordinates themselves are obstructed,
@@ -3303,36 +3668,97 @@ class RouteRunner(Node):
                 ox=ox,
                 oy=oy,
                 safe_radius=safe_radius,
-                exclude_same_node=True,
+                exclude_same_node=(not near_goal_unblocked),
                 obstacle_centers=obs_centers,
                 reject_core_collision=True,
+                max_start_goal_dist=max_sgd,
             )
+            new_path = _reject_core_hits(new_path)
 
-            # Reject paths that still pass straight through the obstacle core (<0.22m) on non-target edges
-            if new_path and len(new_path) > 1:
-                hits_obs_core = False
-                for u, v in zip(new_path[:-1], new_path[1:]):
-                    if u not in self.map_data or v not in self.map_data:
-                        continue
-                    d_seg = self._dist_point_to_segment(
-                        ox, oy,
-                        self.map_data[u]["x"], self.map_data[u]["y"],
-                        self.map_data[v]["x"], self.map_data[v]["y"],
+            used_direct_goal = False
+            if not new_path and near_goal_unblocked:
+                if self.target_node and self.target_node in self.map_data and self.target_node not in blocked_nodes:
+                    tn = self.map_data[self.target_node]
+                    d_tn_goal = math.hypot(tn["x"] - self.final_goal_x, tn["y"] - self.final_goal_y)
+                    if (
+                        d_tn_goal <= max_sgd
+                        and self._segment_clears_disc(ox, oy, safe_radius, self.current_x, self.current_y, tn["x"], tn["y"])
+                        and all(
+                            self._segment_clears_disc(
+                                h['pos'][0], h['pos'][1], h['radius'],
+                                self.current_x, self.current_y, tn["x"], tn["y"],
+                            )
+                            for h in self.hazard_zones
+                        )
+                        and (
+                            self._static_wall_edt is None
+                            or self._is_segment_clear_static(self.current_x, self.current_y, tn["x"], tn["y"], min_clearance_m=0.16)
+                        )
+                    ):
+                        new_path = [self.target_node]
+                        chosen_start = self.target_node
+
+                if not new_path:
+                    direct_ok = (
+                        self._segment_clears_disc(ox, oy, safe_radius, self.current_x, self.current_y, self.final_goal_x, self.final_goal_y)
+                        and all(
+                            self._segment_clears_disc(
+                                h['pos'][0], h['pos'][1], h['radius'],
+                                self.current_x, self.current_y, self.final_goal_x, self.final_goal_y,
+                            )
+                            for h in self.hazard_zones
+                        )
+                        and (
+                            self._static_wall_edt is None
+                            or self._is_segment_clear_static(
+                                self.current_x, self.current_y,
+                                self.final_goal_x, self.final_goal_y,
+                                min_clearance_m=0.18,
+                            )
+                        )
                     )
-                    if d_seg < 0.22 and self.target_node not in (u, v):
-                        hits_obs_core = True
-                        break
-                if hits_obs_core:
-                    new_path = []
+                    if direct_ok:
+                        used_direct_goal = True
+                        num_pts = max(3, int(math.ceil(dist_to_goal / 0.08)))
+                        direct_th = math.atan2(self.final_goal_y - self.current_y, self.final_goal_x - self.current_x)
+                        self.node_path = [self.target_node] if self.target_node else []
+                        self._unpruned_node_path = list(self.node_path)
+                        self.path_plan = [
+                            (
+                                self.current_x + (k / float(num_pts)) * (self.final_goal_x - self.current_x),
+                                self.current_y + (k / float(num_pts)) * (self.final_goal_y - self.current_y),
+                                direct_th,
+                            )
+                            for k in range(1, num_pts + 1)
+                        ]
+                        self.current_target_index = 0
+                        self._visited_plan_nodes = set()
+                        self._next_plan_node_idx = 0
+                        self._is_pivoting = False
 
-            if new_path and len(new_path) > 1:
-                self._set_node_path_plan(
-                    new_path,
-                    chosen_start,
-                    self.final_goal_x,
-                    self.final_goal_y,
-                    extra_avoid=[(ox, oy, safe_radius)],
-                )
+                if not new_path and not used_direct_goal:
+                    new_path, chosen_start = self._plan_best_node_path(
+                        self.target_node,
+                        blocked_nodes=blocked_nodes,
+                        blocked_edges=blocked_edges,
+                        ox=ox,
+                        oy=oy,
+                        safe_radius=safe_radius,
+                        exclude_same_node=True,
+                        obstacle_centers=obs_centers,
+                        reject_core_collision=True,
+                    )
+                    new_path = _reject_core_hits(new_path)
+
+            if used_direct_goal or (new_path and (len(new_path) > 1 or (near_goal_unblocked and len(new_path) == 1))):
+                if not used_direct_goal:
+                    self._set_node_path_plan(
+                        new_path,
+                        chosen_start,
+                        self.final_goal_x,
+                        self.final_goal_y,
+                        extra_avoid=[(ox, oy, safe_radius)],
+                    )
                 self._reroute_cooldown_time = now + 3.5  # Lock path for 3.5s to prevent flip-flopping
                 self._last_reroute_time = now
                 self.active_detour = None
@@ -3389,7 +3815,17 @@ class RouteRunner(Node):
             graph_best_dist = float('inf')
             cyaw = math.cos(self.current_yaw)
             syaw = math.sin(self.current_yaw)
-            for a, data in self.map_data.items():
+            use_kdtree_edge = (
+                getattr(self, 'node_kdtree', None) is not None
+                and len(getattr(self, 'node_ids', ())) == len(self.map_data)
+            )
+            cand_a_nids = (
+                [self.node_ids[idx_k] for idx_k in self.node_kdtree.query_ball_point([ref_x, ref_y], 2.5)]
+                if use_kdtree_edge
+                else list(self.map_data.keys())
+            )
+            for a in cand_a_nids:
+                data = self.map_data[a]
                 ax, ay = data["x"], data["y"]
                 if math.hypot(ax - ref_x, ay - ref_y) > 2.5:
                     continue
@@ -3462,8 +3898,8 @@ class RouteRunner(Node):
             if np.any(front_mask):
                 cand_pts = self.obstacles[front_mask]
                 cand_dists = np.sqrt(x_rel[front_mask]**2 + y_rel[front_mask]**2)
-                if self.static_wall_mask is not None:
-                    unmapped = np.array([not self.is_near_static_wall(p[0], p[1]) for p in cand_pts], dtype=bool)
+                if self.static_wall_mask is not None or self._static_wall_edt is not None:
+                    unmapped = self._unmapped_mask(cand_pts)
                     cand_pts = cand_pts[unmapped]
                     cand_dists = cand_dists[unmapped]
                 if len(cand_pts) > 0:
@@ -3489,8 +3925,46 @@ class RouteRunner(Node):
         # Fallback if no specific obstacle cluster was found or replan_around_obstacle failed:
         ref_x, ref_y = (ox, oy) if (ox is not None and oy is not None) else (self.current_x, self.current_y)
         edge_pair = self._select_blocked_edge_near(ref_x, ref_y, has_obstacle=(ox is not None))
+        edges_to_block = []
         if edge_pair is not None:
-            u, v = edge_pair
+            edges_to_block.append(edge_pair)
+
+        unmapped_obs_fb = (
+            ox is not None
+            and oy is not None
+            and ((self.static_wall_mask is None) or (not self.is_near_static_wall(ox, oy)))
+        )
+        goal_obs_blocked_fb = unmapped_obs_fb and self._is_final_goal_obstructed(ox, oy, thresh=0.28)
+        if ox is not None and oy is not None:
+            use_kdtree_fb = (
+                getattr(self, 'node_kdtree', None) is not None
+                and len(getattr(self, 'node_ids', ())) == len(self.map_data)
+            )
+            cand_fb = (
+                [self.node_ids[idx_k] for idx_k in self.node_kdtree.query_ball_point([ox, oy], 2.5)]
+                if use_kdtree_fb
+                else list(self.map_data.keys())
+            )
+            for a in cand_fb:
+                data_a = self.map_data[a]
+                ax, ay = data_a["x"], data_a["y"]
+                for edge in data_a["edges"]:
+                    b = edge["to_node"]
+                    if b not in self.map_data:
+                        continue
+                    if (self.target_node in (a, b)) and not goal_obs_blocked_fb:
+                        continue
+                    bx, by = self.map_data[b]["x"], self.map_data[b]["y"]
+                    if self._dist_point_to_segment(ox, oy, ax, ay, bx, by) < 0.34:
+                        edges_to_block.append((a, b))
+
+        blocked_now_pairs = []
+        seen_block_pairs = set()
+        for u, v in edges_to_block:
+            key_uv = (min(u, v), max(u, v))
+            if key_uv in seen_block_pairs or u not in self.map_data or v not in self.map_data:
+                continue
+            seen_block_pairs.add(key_uv)
             for edge in self.map_data[u]["edges"]:
                 if edge["to_node"] == v:
                     orig_cost = float(edge.get("base_cost", edge.get("distance_m", 1.0)))
@@ -3502,10 +3976,12 @@ class RouteRunner(Node):
                     orig_cost = float(edge.get("base_cost", edge.get("distance_m", 1.0)))
                     edge["distance_m"] = 999.0
                     self.blocked_edges[(v, u)] = (orig_cost, now + 8.0)
+            blocked_now_pairs.append(f"({u} <-> {v})")
 
+        if blocked_now_pairs:
             self.get_logger().warn(
                 f"[BRAIN: DIJKSTRA_ROUTER] Commanded ROUTE CHANGE to avoid blockage! "
-                f"Blocked edge ({u} <-> {v}) temporarily penalized (+999.0 for 8s)."
+                f"Blocked edge(s) {', '.join(blocked_now_pairs[:5])} temporarily penalized (+999.0 for 8s)."
             )
 
         blocked_nodes = set()
@@ -3580,9 +4056,14 @@ class RouteRunner(Node):
                 self._dist_point_to_segment(h['pos'][0], h['pos'][1], self.current_x, self.current_y, self.final_goal_x, self.final_goal_y) >= h['radius']
                 for h in self.hazard_zones
             )
-            static_direct_clear = (
-                self._static_wall_edt is None
-                or self._is_segment_clear_static(self.current_x, self.current_y, self.final_goal_x, self.final_goal_y, min_clearance_m=0.18)
+            avoid_zones_direct = self._collect_avoid_zones()
+            static_direct_clear = self._is_segment_clear_static(
+                self.current_x,
+                self.current_y,
+                self.final_goal_x,
+                self.final_goal_y,
+                min_clearance_m=0.18,
+                avoid_zones=avoid_zones_direct,
             )
             if dist_direct >= self.goal_arrival_tolerance and d_obs_direct >= 0.30 and haz_clear and static_direct_clear:
                 num_pts = max(3, int(math.ceil(dist_direct / 0.08)))
@@ -3960,7 +4441,7 @@ class RouteRunner(Node):
             self._map_mismatch_strikes = 0
             return False
 
-        hits = sum(1 for p in bounded if self._is_on_mapped_wall(p[0], p[1]))
+        hits = int(np.count_nonzero(self._is_on_mapped_wall(bounded[:, 0], bounded[:, 1])))
         hit_frac = hits / float(len(bounded))
         if hit_frac < 0.16:
             self._map_mismatch_strikes += 1
@@ -4259,6 +4740,9 @@ class RouteRunner(Node):
         if dist_to_final < self.goal_arrival_tolerance:
             self._stop_robot()
             self.state = "IDLE"
+            self.path_plan = []
+            self.node_path = []
+            self._unpruned_node_path = []
             self.active_detour = None
             self._corridor_obs_persist_ticks = 0
             self.yield_start_time = None
@@ -4272,6 +4756,7 @@ class RouteRunner(Node):
             self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=True)
             self._restore_nominal_mppi_params()
             self.mppi_tuner.reset()
+            self.publish_active_path()
             self._publish_agv_state("ARRIVED")
             if self.goal_queue:
                 # More goals remain — dequeue and navigate to next waypoint
@@ -4336,7 +4821,19 @@ class RouteRunner(Node):
         # Proactive ahead-of-path corridor scan: require consecutive-tick persistence before detour/replan
         corridor_obs = self.get_corridor_obstacle_analysis(lookahead_horizon=1.2)
         persist_thresh = max(4, int(round(0.5 * self.control_rate_hz)))
-        if corridor_obs is not None and not corridor_obs.get('is_dynamic', False) and dist_to_final > 0.35:
+        obs_within_detour_range = (
+            corridor_obs is not None
+            and (
+                corridor_obs.get('min_dist_to_robot', 99.0) <= 0.95
+                or corridor_obs.get('dist_along_path', 99.0) <= 0.85
+            )
+        )
+        if (
+            not self._is_pivoting
+            and obs_within_detour_range
+            and not corridor_obs.get('is_dynamic', False)
+            and dist_to_final > 0.35
+        ):
             self._corridor_obs_persist_ticks += 1
             if self._corridor_obs_persist_ticks >= persist_thresh:
                 if self.active_detour is None and self._try_local_detour(corridor_obs, now):
@@ -4437,8 +4934,8 @@ class RouteRunner(Node):
             # Distance from each LiDAR point to robot
             dists_to_robot = np.linalg.norm(self.obstacles - np.array([self.current_x, self.current_y]), axis=-1)
             # Ignore distant mapped static walls (>0.45m from chassis) so room boundaries don't weaken path tracking
-            if self.static_wall_mask is not None:
-                is_unmapped = np.array([not self.is_near_static_wall(p[0], p[1]) for p in self.obstacles], dtype=bool)
+            if self.static_wall_mask is not None or self._static_wall_edt is not None:
+                is_unmapped = self._unmapped_mask(self.obstacles)
             else:
                 is_unmapped = np.ones(len(self.obstacles), dtype=bool)
             block_mask = (dists_to_path < block_path_thresh) & is_unmapped & (dists_to_robot < block_robot_range)
@@ -4803,18 +5300,23 @@ class RouteRunner(Node):
         v_seq = np.clip(v_seq, 0.0, self.v_max)
         w_seq = np.clip(w_seq, -self.w_max, self.w_max)
 
-        # 2. Rollout AGV Trajectories (using fixed 0.1s mppi_dt)
-        x_rollout = np.full((self.num_samples, self.horizon), self.current_x)
-        y_rollout = np.full((self.num_samples, self.horizon), self.current_y)
-        yaw_rollout = np.full((self.num_samples, self.horizon), self.current_yaw)
+        # 2. Rollout AGV Trajectories (using fixed 0.1s mppi_dt, float32 for Pi 5 speed)
+        v_seq32 = np.asarray(v_seq, dtype=np.float32)
+        w_seq32 = np.asarray(w_seq, dtype=np.float32)
+        mppi_dt32 = np.float32(self.mppi_dt)
+        x_rollout = np.full((self.num_samples, self.horizon), self.current_x, dtype=np.float32)
+        y_rollout = np.full((self.num_samples, self.horizon), self.current_y, dtype=np.float32)
+        yaw_rollout = np.full((self.num_samples, self.horizon), self.current_yaw, dtype=np.float32)
 
         for t in range(1, self.horizon):
-            yaw_rollout[:, t] = yaw_rollout[:, t-1] + w_seq[:, t-1] * self.mppi_dt
-            x_rollout[:, t] = x_rollout[:, t-1] + v_seq[:, t-1] * np.cos(yaw_rollout[:, t-1]) * self.mppi_dt
-            y_rollout[:, t] = y_rollout[:, t-1] + v_seq[:, t-1] * np.sin(yaw_rollout[:, t-1]) * self.mppi_dt
+            prev_yaw = yaw_rollout[:, t - 1]
+            prev_v = v_seq32[:, t - 1]
+            yaw_rollout[:, t] = prev_yaw + w_seq32[:, t - 1] * mppi_dt32
+            x_rollout[:, t] = x_rollout[:, t - 1] + prev_v * np.cos(prev_yaw) * mppi_dt32
+            y_rollout[:, t] = y_rollout[:, t - 1] + prev_v * np.sin(prev_yaw) * mppi_dt32
 
         # 3. Evaluate Costs
-        costs = np.zeros(self.num_samples)
+        costs = np.zeros(self.num_samples, dtype=np.float64)
 
         # Velocity tracking cost J_vel against target envelope v_env (with asymmetric overshoot penalty)
         if self.horizon > 1:
@@ -4825,31 +5327,29 @@ class RouteRunner(Node):
         costs += self.w_vel * np.mean(v_err * v_err, axis=1) + self.w_vel_overshoot * np.mean(v_over * v_over, axis=1)
 
         # Terminal distance cost
-        terminal_dists = np.sqrt((x_rollout[:, -1] - target_x)**2 + (y_rollout[:, -1] - target_y)**2)
+        terminal_dists = np.sqrt((x_rollout[:, -1] - np.float32(target_x))**2 + (y_rollout[:, -1] - np.float32(target_y))**2)
         costs += self.w_dist * terminal_dists
 
         # Horizon-wide heading cost (evaluate alignment to target_heading)
-        for t in range(self.horizon):
-            h_err = np.arctan2(
-                np.sin(target_heading - yaw_rollout[:, t]),
-                np.cos(target_heading - yaw_rollout[:, t])
-            )
-            costs += (self.w_heading / self.horizon) * np.abs(h_err)
+        h_err_all = np.arctan2(
+            np.sin(np.float32(target_heading) - yaw_rollout),
+            np.cos(np.float32(target_heading) - yaw_rollout),
+        )
+        costs += (self.w_heading / self.horizon) * np.sum(np.abs(h_err_all), axis=1)
 
-        # Cross-track error cost
+        # Cross-track error cost (float32 squared distances; sqrt only after min)
         local_path_full = self.path_plan[self.current_target_index : target_idx + 2]
-        local_path = np.array([(p[0], p[1]) for p in local_path_full])
+        local_path = np.array([(p[0], p[1]) for p in local_path_full], dtype=np.float32)
         if len(local_path) > 0:
-            rollout_pts = np.stack((x_rollout, y_rollout), axis=-1)[:, :, np.newaxis, :]
-            path_pts = local_path[np.newaxis, np.newaxis, :, :]
-            dists = np.linalg.norm(rollout_pts - path_pts, axis=-1)
-            min_dists = np.min(dists, axis=-1)
+            dx_ct = x_rollout[:, :, None] - local_path[None, None, :, 0]
+            dy_ct = y_rollout[:, :, None] - local_path[None, None, :, 1]
+            min_dists = np.sqrt(np.min(dx_ct * dx_ct + dy_ct * dy_ct, axis=-1))
             costs += self.w_cross_track * np.mean(min_dists, axis=-1)
 
         # Collision & Uncertainty-Aware Repulsion from Dynamic Moving Obstacles (Kalman-NN 1-2s Rollout)
         if len(self.dynamic_obstacles) > 0:
-            rollout_xy = np.stack([x_rollout, y_rollout], axis=-1)  # (K, T, 2)
-            t_vec = (np.arange(1, self.horizon + 1, dtype=np.float32) * self.mppi_dt)[:, None]
+            rollout_xy = np.stack([x_rollout, y_rollout], axis=-1)  # (K, T, 2) float32
+            t_vec = (np.arange(1, self.horizon + 1, dtype=np.float32) * mppi_dt32)[:, None]
             for dyn_obs in self.dynamic_obstacles:
                 obs_pos = np.asarray(dyn_obs['pos'], dtype=np.float32)
                 obs_vel = np.asarray(dyn_obs['vel'], dtype=np.float32)
@@ -4858,46 +5358,48 @@ class RouteRunner(Node):
                 pred_std = dyn_obs.get('pred_std')
 
                 if pred_traj is not None and len(pred_traj) >= self.horizon:
-                    traj_t = pred_traj[:self.horizon]
-                    std_t = pred_std[:self.horizon] if (pred_std is not None and len(pred_std) >= self.horizon) else np.full((self.horizon, 2), 0.10, dtype=np.float32)
+                    traj_t = np.asarray(pred_traj[:self.horizon], dtype=np.float32)
+                    std_t = np.asarray(pred_std[:self.horizon], dtype=np.float32) if (pred_std is not None and len(pred_std) >= self.horizon) else np.full((self.horizon, 2), 0.10, dtype=np.float32)
                 else:
                     traj_t = obs_pos[None, :] + obs_vel[None, :] * t_vec
                     std_t = np.full((self.horizon, 2), 0.08, dtype=np.float32) + 0.12 * t_vec
 
-                diff = rollout_xy - traj_t[None, :, :]  # (K, T, 2)
-                dists = np.linalg.norm(diff, axis=-1)   # (K, T)
+                diff = rollout_xy - traj_t[None, :, :]  # (K, T, 2) float32
+                d2_dyn = diff[:, :, 0] ** 2 + diff[:, :, 1] ** 2
 
                 # Effective collision clearance accounts for robot radius + physical obstacle radius + bounded uncertainty pad
                 # Add +0.05m hysteresis margin while holding YIELDING to prevent chatter exit.
                 yield_dyn_hyst = 0.05 if is_yielding_hold else 0.0
                 sigma_mag = np.hypot(std_t[:, 0], std_t[:, 1])
                 sigma_pad = np.minimum(0.16, 0.40 * sigma_mag)
-                eff_coll_r = (self.robot_radius + 0.04 + r_obs + sigma_pad + yield_dyn_hyst)[None, :]
-                col_any = np.any(dists < eff_coll_r, axis=1)
+                eff_coll_r = (self.robot_radius + 0.04 + r_obs + sigma_pad + yield_dyn_hyst).astype(np.float32)[None, :]
+                col_any = np.any(d2_dyn < (eff_coll_r * eff_coll_r), axis=1)
                 costs[col_any] += self.w_collision
 
                 # Smooth uncertainty-expanded social repulsion + anisotropic Gaussian risk
                 eff_bubble = np.maximum(
-                    self.dynamic_repulsive_dist,
-                    eff_coll_r + self.person_social_margin + 0.20 + np.mean(std_t, axis=-1)[None, :],
+                    np.float32(self.dynamic_repulsive_dist),
+                    eff_coll_r + np.float32(self.person_social_margin + 0.20) + np.mean(std_t, axis=-1)[None, :],
                 )
-                rep_mask = dists < eff_bubble
+                rep_mask = d2_dyn < (eff_bubble * eff_bubble)
                 if np.any(rep_mask):
-                    pen = np.where(rep_mask, eff_bubble - dists, 0.0)
-                    costs += self.dynamic_w_repulsive * np.sum(pen + 0.75 * pen * pen, axis=1)
+                    dists_dyn = np.sqrt(d2_dyn)
+                    pen = np.where(rep_mask, eff_bubble - dists_dyn, np.float32(0.0))
+                    costs += self.dynamic_w_repulsive * np.sum(pen + np.float32(0.75) * pen * pen, axis=1)
 
                 # Mild probabilistic Mahalanobis risk over predicted covariance envelope
-                sx2 = (std_t[:, 0] + r_obs + self.robot_radius) ** 2 + 1e-4
-                sy2 = (std_t[:, 1] + r_obs + self.robot_radius) ** 2 + 1e-4
+                sx2 = (std_t[:, 0] + r_obs + self.robot_radius) ** 2 + np.float32(1e-4)
+                sy2 = (std_t[:, 1] + r_obs + self.robot_radius) ** 2 + np.float32(1e-4)
                 maha2 = (diff[:, :, 0] ** 2) / sx2[None, :] + (diff[:, :, 1] ** 2) / sy2[None, :]
                 costs += 18.0 * np.sum(np.exp(-0.5 * np.minimum(maha2, 20.0)), axis=1)
 
-        # Collision & Repulsion from Static Obstacles (Walls, Shelves)
+        # Collision & Repulsion from Static Obstacles (Walls, Shelves) using float32 squared distances
         if len(self.obstacles) > 0:
+            obs_arr = np.asarray(self.obstacles, dtype=np.float32)
             # Spatial pre-filter: keep only obstacles within 3.5m radius of the robot
-            obs_dists_sq = (self.obstacles[:, 0] - self.current_x)**2 + (self.obstacles[:, 1] - self.current_y)**2
+            obs_dists_sq = (obs_arr[:, 0] - np.float32(self.current_x))**2 + (obs_arr[:, 1] - np.float32(self.current_y))**2
             near_mask = obs_dists_sq < 12.25  # 3.5^2
-            near_obs = self.obstacles[near_mask]
+            near_obs = obs_arr[near_mask]
 
             # Exclude points belonging to active moving PERSON obstacles at t >= 2 so they aren't frozen as walls
             static_only_obs = near_obs
@@ -4906,7 +5408,7 @@ class RouteRunner(Node):
                 for dob in self.dynamic_obstacles:
                     dp = np.asarray(dob['pos'], dtype=np.float32)
                     dr = float(dob.get('radius', 0.30)) + 0.14
-                    keep_static &= (np.linalg.norm(near_obs - dp[None, :], axis=-1) > dr)
+                    keep_static &= (((near_obs[:, 0] - dp[0]) ** 2 + (near_obs[:, 1] - dp[1]) ** 2) > (dr * dr))
                 static_only_obs = near_obs[keep_static]
 
             if len(near_obs) > 0:
@@ -4916,33 +5418,40 @@ class RouteRunner(Node):
                         unmapped_imm = self._unmapped_mask(near_obs)
                     else:
                         unmapped_imm = np.ones(len(near_obs), dtype=bool)
-                    col_r_imm = np.where(unmapped_imm, self.collision_radius + 0.05, self.collision_radius)
-                    col_r_fut = col_r_imm[keep_static] if len(static_only_obs) > 0 else None
+                    col_r_imm2 = (np.where(unmapped_imm, self.collision_radius + 0.05, self.collision_radius).astype(np.float32)) ** 2
+                    col_r_fut2 = col_r_imm2[keep_static] if len(static_only_obs) > 0 else None
                 else:
-                    col_r_imm = None
-                    col_r_fut = None
+                    col_r_imm2 = None
+                    col_r_fut2 = None
 
-                obs_imm = near_obs[np.newaxis, :, :]
-                obs_fut = static_only_obs[np.newaxis, :, :] if len(static_only_obs) > 0 else None
+                obs_imm_x = near_obs[:, 0][None, :]
+                obs_imm_y = near_obs[:, 1][None, :]
+                obs_fut_x = static_only_obs[:, 0][None, :] if len(static_only_obs) > 0 else None
+                obs_fut_y = static_only_obs[:, 1][None, :] if len(static_only_obs) > 0 else None
+                coll_r2 = np.float32(self.collision_radius * self.collision_radius)
+                rep_d2 = np.float32(self.static_repulsive_dist * self.static_repulsive_dist)
                 for t in range(1, self.horizon):
-                    obs_t = obs_imm if t < 2 else obs_fut
-                    if obs_t is None:
+                    ox_t = obs_imm_x if t < 2 else obs_fut_x
+                    oy_t = obs_imm_y if t < 2 else obs_fut_y
+                    if ox_t is None:
                         continue
-                    pts = np.stack([x_rollout[:, t], y_rollout[:, t]], axis=-1)[:, np.newaxis, :]
-                    dists_t = np.linalg.norm(pts - obs_t, axis=-1)
-                    min_dists = np.min(dists_t, axis=1)
+                    dx_s = x_rollout[:, t][:, None] - ox_t
+                    dy_s = y_rollout[:, t][:, None] - oy_t
+                    d2_s = dx_s * dx_s + dy_s * dy_s
+                    min_d2 = np.min(d2_s, axis=1)
 
                     # Hard collision (with unmapped hysteresis while YIELDING)
-                    col_r_t = col_r_imm if t < 2 else col_r_fut
-                    if col_r_t is not None:
-                        col_mask = np.any(dists_t < col_r_t[None, :], axis=1)
+                    col_r2_t = col_r_imm2 if t < 2 else col_r_fut2
+                    if col_r2_t is not None:
+                        col_mask = np.any(d2_s < col_r2_t[None, :], axis=1)
                     else:
-                        col_mask = min_dists < self.collision_radius
+                        col_mask = min_d2 < coll_r2
                     costs[col_mask] += self.w_collision
 
-                    # Graduated repulsion field
-                    rep_mask = min_dists < self.static_repulsive_dist
-                    costs[rep_mask] += self.static_w_repulsive * ((self.static_repulsive_dist - min_dists[rep_mask]) ** 2)
+                    # Graduated repulsion field (sqrt only on samples within repulsion bubble)
+                    rep_mask = min_d2 < rep_d2
+                    if np.any(rep_mask):
+                        costs[rep_mask] += self.static_w_repulsive * ((self.static_repulsive_dist - np.sqrt(min_d2[rep_mask])) ** 2)
 
         # --- Traffic & Yielding Decision ---
         best_cost = np.min(costs)
@@ -4955,6 +5464,7 @@ class RouteRunner(Node):
             and v_mean > 0.0
             and costs[0] >= self.w_collision
             and len(non_col_idx) <= max(4, int(0.08 * self.num_samples))
+            and not (dist_to_final < 0.50 and best_cost < 100.0)
         ):
             mean_v_nc = np.mean(v_seq[non_col_idx, :-1], axis=1)
             dx_nc = x_rollout[non_col_idx, :] - self.current_x
@@ -4984,11 +5494,28 @@ class RouteRunner(Node):
 
         current_yield_timeout = self.yield_timeout_dynamic if is_dynamic_block else self.yield_timeout_static
 
-        if all_colliding and obstacle_blocking_path:
-            # If an active detour is underway, allow MPPI to continue tracking along the detour arc
-            if self.active_detour is not None and self.current_target_index < self.active_detour['rejoin_idx']:
+        detour_underway = (
+            self.active_detour is not None
+            and self.current_target_index < self.active_detour['rejoin_idx']
+        )
+        detour_tight_or_blocked = (
+            d_front < (self.critical_proximity + 0.06)
+            or (
+                obstacle_blocking_path
+                and (
+                    _blocking_diag is None
+                    or _blocking_diag[2] < 0.13
+                    or _blocking_diag[3] < 0.55
+                )
+            )
+        )
+        if all_colliding and (obstacle_blocking_path or (detour_underway and d_front < (self.critical_proximity + 0.06))):
+            # If an active detour is underway and clear, allow MPPI to continue tracking along the detour arc;
+            # otherwise enter YIELDING when d_front is critically tight or an obstacle blocks the detour arc.
+            if detour_underway and not detour_tight_or_blocked:
                 pass
             elif self.state == "NAVIGATING":
+                self.active_detour = None
                 self.state = "YIELDING"
                 self._publish_agv_state("YIELDING")
                 # Preserve existing yield_start_time on momentary exit/re-entry before sustained progress

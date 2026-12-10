@@ -14,6 +14,12 @@ class _ConnectScreenState extends State<ConnectScreen> {
   bool _checking = false;
   String? _error;
 
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
   Future<void> _connect() async {
     setState(() {
       _checking = true;
@@ -22,13 +28,17 @@ class _ConnectScreenState extends State<ConnectScreen> {
     final url = _controller.text.trim();
     final service = AmrBridgeService(url);
     final ok = await service.testConnection();
+    if (!mounted) {
+      service.dispose();
+      return;
+    }
     setState(() => _checking = false);
 
     if (!ok) {
+      service.dispose();
       setState(() => _error = 'Could not reach bridge at $url — is bridge_server.py running?');
       return;
     }
-    if (!mounted) return;
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(builder: (_) => HomeScreen(service: service)),
     );

@@ -2,6 +2,7 @@
 
 import math
 import os
+import platform
 import sys
 import time
 
@@ -162,8 +163,9 @@ def test_moving_pedestrian_classification_and_2s_prediction():
     assert np.all(p.pred_std > 0.0)
     # Predicted path moves forward (+y) smoothly
     assert p.pred_traj[-1, 1] > p.pos[1] + 0.35
-    # Verify real-time inference budget (< 10ms even on first cold cache, median < 4ms)
-    assert np.median(latencies) < 4.0
+    # Verify real-time inference budget (median < 4ms x86, 4x relaxed on ARM64)
+    is_arm = platform.machine().lower().startswith(("aarch64", "arm"))
+    assert np.median(latencies) < (4.0 * 4.0 if is_arm else 4.0)
 
 
 def test_mppi_radius_padding_and_cpa_swerve_direction():

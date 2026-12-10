@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import bridge from '../services/amrBridge';
 
 // ── Map constants (warehouse_map.yaml calibration) ──────────────────────────
@@ -125,6 +125,34 @@ function createLightMapCanvas(image, mapName = '', mode = 'sim') {
   }
 }
 
+const NAV_STATE_COLORS = {
+  NAVIGATING: '#00ff9d',
+  PLANNING: '#3b82f6',
+  DETOURING: '#06b6d4',
+  RE_ROUTING: '#38bdf8',
+  RECOVERY: '#a855f7',
+  RECOVERING: '#a855f7',
+  YIELDING: '#ff8c00',
+  PREEMPTED: '#f59e0b',
+  ARRIVED: '#ffd700',
+  WHEEL_SLIP: '#f59e0b',
+  OBSTACLE_BLOCKED: '#ff3355',
+  MAP_MISMATCH: '#ff3355',
+  MOTOR_STALL: '#ff3355',
+  ESTOP: '#ff3355',
+  CANCELLED: '#64748b',
+  IDLE: '#4a5580',
+};
+
+function resolveNavState(t) {
+  if (!t) return 'IDLE';
+  if (t.estop_active || t.nav_state === 'ESTOP') return 'ESTOP';
+  if (t.motor_fault && typeof t.motor_fault === 'object' && t.motor_fault.fault === 'MOTOR_STALL') {
+    return 'MOTOR_STALL';
+  }
+  return t.nav_state || 'IDLE';
+}
+
 export default function MapView({ telemetry, selectedNodes = [], onSelectNode, activeMap = 'hospital_map', theme = 'dark', mode = 'sim' }) {
   const canvasRef = useRef(null);
   const containerRef = useRef(null);
@@ -138,12 +166,14 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
     height: MAP_HEIGHT_PX,
   });
   const [graphNodes, setGraphNodes] = useState([]);
+  const [graphEdges, setGraphEdges] = useState([]);
   const [mapImage, setMapImage] = useState(null);
   const [lightMapCanvas, setLightMapCanvas] = useState(null);
 
   // ── Viewport (pan & zoom) ─────────────────────────────────────────────────
   const [zoom, setZoom] = useState(1.8);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const panRef = useRef({ x: 0, y: 0 });
   const isDraggingRef = useRef(false);
   const dragStartRef = useRef({ x: 0, y: 0 });
   const panStartRef = useRef({ x: 0, y: 0 });
@@ -225,8 +255,38 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
   // ── Pulsing goal animation ────────────────────────────────────────────────
   const pulseRef = useRef(0); // incremented each frame
 
-  // ── Auto-follow pan ref (mutated by render loop, applied in state) ────────
+  // ── Auto-follow pan ref (mutated by render loop, synced on toggle/drag end)
   const autoFollowPanRef = useRef(null);
+  const prevNavStateRef = useRef(null);
+  const graphCacheRef = useRef({ key: null, canvas: null });
+  const selectedNodesRef = useRef(selectedNodes);
+  selectedNodesRef.current = selectedNodes;
+
+  const graphNodeById = useMemo(() => {
+    const map = new Map();
+    for (const n of graphNodes) {
+      map.set(n.id, n);
+    }
+    return map;
+  }, [graphNodes]);
+
+  // Clear pulsed goal marker when goal reaches terminal state
+  useEffect(() => {
+    const st = resolveNavState(telemetry);
+    const prev = prevNavStateRef.current;
+    prevNavStateRef.current = st;
+    if (!st || st === prev) return;
+    if (st === 'ARRIVED' || st === 'IDLE' || st === 'CANCELLED' || st === 'PREEMPTED' || st === 'ESTOP') {
+      setLastGoal(null);
+    }
+  }, [telemetry?.nav_state, telemetry?.estop_active, telemetry?.motor_fault]);
+
+  // Sync React pan state when autoFollow turns off
+  useEffect(() => {
+    if (!autoFollow) {
+      setPan({ ...panRef.current });
+    }
+  }, [autoFollow]);
 
   // ─────────────────────────────────────────────────────────────────────────
   // 1. Load metadata, graph & places when activeMap changes (preserve on theme switch)
@@ -236,6 +296,8 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
     trailRef.current = []; // Reset trail so it doesn't carry old coordinates
     smoothPoseRef.current = { x: 0, y: 0, yaw: 0 };
     rawPoseRef.current = { x: 0, y: 0, yaw: 0 };
+    graphCacheRef.current = { key: null, canvas: null };
+    setLastGoal(null);
 
     bridge.getMapMetadata(activeMap).then((data) => {
       if (data && mounted) {
@@ -248,6 +310,7 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
         };
         setMeta(nextMeta);
         setZoom(computeFitZoom(nextMeta.width, nextMeta.height));
+        panRef.current = { x: 0, y: 0 };
         setPan({ x: 0, y: 0 });
       }
     });
@@ -255,6 +318,8 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
     bridge.getGraphData(activeMap).then((data) => {
       if (mounted) {
         setGraphNodes(data?.nodes || []);
+        setGraphEdges(data?.edges || []);
+        graphCacheRef.current = { key: null, canvas: null };
       }
     });
 
@@ -371,8 +436,8 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
     (sx, sy, canvas) => {
       if (!canvas) return null;
       const rect = canvas.getBoundingClientRect();
-      const centerOffsetX = canvas.clientWidth / 2 + pan.x;
-      const centerOffsetY = canvas.clientHeight / 2 + pan.y;
+      const centerOffsetX = canvas.clientWidth / 2 + panRef.current.x;
+      const centerOffsetY = canvas.clientHeight / 2 + panRef.current.y;
       const px = (sx - rect.left - centerOffsetX) / zoom + meta.width / 2;
       const py = (sy - rect.top - centerOffsetY) / zoom + meta.height / 2;
       return {
@@ -381,7 +446,7 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
         px, py,
       };
     },
-    [meta, zoom, pan]
+    [meta, zoom]
   );
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -424,7 +489,7 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
 
       const { px: rx, py: ry } = worldToPixel(sp.x, sp.y);
 
-      // ── Auto-follow: adjust pan so robot stays centred ─────────────────
+      // ── Auto-follow: adjust panRef so robot stays centred (zero React re-renders)
       if (autoFollow) {
         // Where robot is in screen space (before pan applied)
         const targetPanX = -(rx - meta.width / 2) * zoom;
@@ -436,18 +501,14 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
         const fp = autoFollowPanRef.current;
         fp.x += (targetPanX - fp.x) * 0.05;
         fp.y += (targetPanY - fp.y) * 0.05;
-        // Apply to actual pan state only if noticeably different (avoids render storm)
-        setPan(prev => {
-          const dx = Math.abs(fp.x - prev.x);
-          const dy = Math.abs(fp.y - prev.y);
-          return (dx > 0.5 || dy > 0.5) ? { x: fp.x, y: fp.y } : prev;
-        });
+        panRef.current.x = fp.x;
+        panRef.current.y = fp.y;
       } else {
         autoFollowPanRef.current = null;
       }
 
       // ── Apply pan & zoom ────────────────────────────────────────────────
-      ctx.translate(w / 2 + pan.x, h / 2 + pan.y);
+      ctx.translate(w / 2 + panRef.current.x, h / 2 + panRef.current.y);
       ctx.scale(zoom, zoom);
       ctx.translate(-meta.width / 2, -meta.height / 2);
 
@@ -485,24 +546,87 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       const curHoveredNode = hoveredNodeRef.current;
       const curHoveredPlace = hoveredPlaceRef.current;
 
-      // ── Layer 2: Topological Graph Nodes ───────────────────────────────
+      // ── Layer 2: Topological Graph Nodes & Edges (Offscreen Cached) ────
       if (showGraph && graphNodes.length > 0) {
         const denseScale = graphNodes.length > 800 ? 0.85 : 1.0;
-        const baseR = Math.min(1.05, (4.8 * denseScale) / zoom);
+        const zoomBucket = Math.max(0.5, Math.round(zoom * 4) / 4);
+        const baseR = Math.min(1.05, (4.8 * denseScale) / zoomBucket);
         const hoverR = Math.min(1.8, 6.4 / zoom);
         const selR = Math.min(2.2, 7.2 / zoom);
-        for (const n of graphNodes) {
-          const isSel = selectedNodes.includes(n.id);
-          const isHover = curHoveredNode?.id === n.id;
-          ctx.beginPath();
-          ctx.arc(n.px, n.py, isSel ? selR : isHover ? hoverR : baseR, 0, Math.PI * 2);
-          ctx.fillStyle = isSel ? (isWhiteFloor ? '#2563eb' : '#00f0ff') : isHover ? '#ffaa00' : (isWhiteFloor ? 'rgba(2, 132, 199, 0.75)' : 'rgba(0,240,255,0.45)');
-          ctx.fill();
-          if (isSel) {
-            ctx.strokeStyle = isWhiteFloor ? '#0f172a' : '#ffffff';
-            ctx.lineWidth = 1.2 / zoom;
-            ctx.stroke();
+        const cacheKey = `${activeMap}|${isWhiteFloor ? 'light' : 'dark'}|${graphNodes.length}|${graphEdges.length}|${zoomBucket}|${meta.width}x${meta.height}`;
+
+        if (graphCacheRef.current.key !== cacheKey || !graphCacheRef.current.canvas) {
+          const maxDim = 4096;
+          const mapW = Math.max(1, meta.width || MAP_WIDTH_PX);
+          const mapH = Math.max(1, meta.height || MAP_HEIGHT_PX);
+          const cacheScale = Math.max(1, Math.min(4, zoomBucket, maxDim / Math.max(mapW, mapH)));
+          const offCanvas = graphCacheRef.current.canvas || document.createElement('canvas');
+          offCanvas.width = Math.max(1, Math.round(mapW * cacheScale));
+          offCanvas.height = Math.max(1, Math.round(mapH * cacheScale));
+          const offCtx = offCanvas.getContext('2d');
+          offCtx.setTransform(cacheScale, 0, 0, cacheScale, 0, 0);
+          offCtx.clearRect(0, 0, mapW, mapH);
+
+          // Static edges batched into a single path
+          if (graphEdges.length > 0) {
+            offCtx.beginPath();
+            for (let i = 0; i < graphEdges.length; i++) {
+              const e = graphEdges[i];
+              const a = graphNodeById.get(e.from);
+              const b = graphNodeById.get(e.to);
+              if (!a || !b) continue;
+              const ax = a.px != null ? a.px : worldToPixel(a.x, a.y).px;
+              const ay = a.py != null ? a.py : worldToPixel(a.x, a.y).py;
+              const bx = b.px != null ? b.px : worldToPixel(b.x, b.y).px;
+              const by = b.py != null ? b.py : worldToPixel(b.x, b.y).py;
+              offCtx.moveTo(ax, ay);
+              offCtx.lineTo(bx, by);
+            }
+            offCtx.strokeStyle = isWhiteFloor ? 'rgba(2, 132, 199, 0.16)' : 'rgba(0, 212, 255, 0.13)';
+            offCtx.lineWidth = Math.min(0.65, 1.0 / zoomBucket);
+            offCtx.stroke();
           }
+
+          // Static nodes batched into a single path
+          offCtx.beginPath();
+          for (let i = 0; i < graphNodes.length; i++) {
+            const n = graphNodes[i];
+            const npx = n.px != null ? n.px : worldToPixel(n.x, n.y).px;
+            const npy = n.py != null ? n.py : worldToPixel(n.x, n.y).py;
+            offCtx.moveTo(npx + baseR, npy);
+            offCtx.arc(npx, npy, baseR, 0, Math.PI * 2);
+          }
+          offCtx.fillStyle = isWhiteFloor ? 'rgba(2, 132, 199, 0.75)' : 'rgba(0,240,255,0.45)';
+          offCtx.fill();
+
+          graphCacheRef.current = { key: cacheKey, canvas: offCanvas };
+        }
+
+        // Single blit for all static graph edges & nodes
+        ctx.drawImage(graphCacheRef.current.canvas, 0, 0, meta.width, meta.height);
+
+        // Draw only hovered and selected nodes dynamically
+        const curSelected = selectedNodesRef.current;
+        if (curHoveredNode && !curSelected.includes(curHoveredNode.id)) {
+          const hpx = curHoveredNode.px != null ? curHoveredNode.px : worldToPixel(curHoveredNode.x, curHoveredNode.y).px;
+          const hpy = curHoveredNode.py != null ? curHoveredNode.py : worldToPixel(curHoveredNode.x, curHoveredNode.y).py;
+          ctx.beginPath();
+          ctx.arc(hpx, hpy, hoverR, 0, Math.PI * 2);
+          ctx.fillStyle = '#ffaa00';
+          ctx.fill();
+        }
+        for (let i = 0; i < curSelected.length; i++) {
+          const sn = graphNodeById.get(curSelected[i]);
+          if (!sn) continue;
+          const spx = sn.px != null ? sn.px : worldToPixel(sn.x, sn.y).px;
+          const spy = sn.py != null ? sn.py : worldToPixel(sn.x, sn.y).py;
+          ctx.beginPath();
+          ctx.arc(spx, spy, selR, 0, Math.PI * 2);
+          ctx.fillStyle = isWhiteFloor ? '#2563eb' : '#00f0ff';
+          ctx.fill();
+          ctx.strokeStyle = isWhiteFloor ? '#0f172a' : '#ffffff';
+          ctx.lineWidth = 1.2 / zoom;
+          ctx.stroke();
         }
       }
 
@@ -688,17 +812,9 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       // ── Layer 8: Robot — Body, Arrow & Status Beacon ───────────────────
       const robotRadiusPx = 0.18 / meta.resolution;
 
-      // Determine status colour from nav_state
-      const navState = curTelemetry?.nav_state || 'IDLE';
-      const statusClr =
-        navState === 'NAVIGATING' ? '#00ff9d' :
-          navState === 'YIELDING' ? '#ff8c00' :
-            navState === 'ESTOP' ? '#ff3355' :
-              navState === 'MAP_MISMATCH' ? '#ff3355' :
-                navState === 'WHEEL_SLIP' ? '#f59e0b' :
-                  navState === 'ARRIVED' ? '#ffd700' :
-                    navState === 'PLANNING' ? '#3b82f6' :
-                      '#4a5580'; // IDLE
+      // Determine status colour from nav_state / motor_fault / estop
+      const navState = resolveNavState(curTelemetry);
+      const statusClr = NAV_STATE_COLORS[navState] || '#4a5580';
 
       ctx.save();
 
@@ -894,10 +1010,10 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
     animId = requestAnimationFrame(render);
     return () => cancelAnimationFrame(animId);
   }, [
-    mapImage, lightMapCanvas, theme, mode, meta, zoom, pan,
+    mapImage, lightMapCanvas, theme, mode, activeMap, meta, zoom,
     showPlaces, showGraph, showPath, showTrail, showScan,
     showObstacle, isDropObstacleMode, isSetPoseMode,
-    graphNodes, selectedNodes, namedPlaces,
+    graphNodes, graphEdges, graphNodeById, namedPlaces,
     lastGoal, autoFollow, worldToPixel,
   ]);
 
@@ -921,7 +1037,7 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       e.preventDefault();
       isDraggingRef.current = true;
       dragStartRef.current = { x: e.clientX, y: e.clientY };
-      panStartRef.current = { ...pan };
+      panStartRef.current = { ...panRef.current };
     }
   };
 
@@ -929,10 +1045,10 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
     const canvas = canvasRef.current;
     if (!canvas) return;
     if (isDraggingRef.current) {
-      setPan({
+      panRef.current = {
         x: panStartRef.current.x + e.clientX - dragStartRef.current.x,
         y: panStartRef.current.y + e.clientY - dragStartRef.current.y,
-      });
+      };
       return;
     }
     const world = screenToWorld(e.clientX, e.clientY, canvas);
@@ -948,8 +1064,10 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
           const d = Math.hypot(px - world.px, py - world.py);
           if (d < minPlaceDist) { minPlaceDist = d; nearestPlace = p; }
         }
-        setHoveredPlace(nearestPlace);
-      } else {
+        if ((nearestPlace?.id ?? null) !== (hoveredPlaceRef.current?.id ?? null)) {
+          setHoveredPlace(nearestPlace);
+        }
+      } else if (hoveredPlaceRef.current !== null) {
         setHoveredPlace(null);
       }
 
@@ -960,8 +1078,10 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
           const d = Math.hypot(n.px - world.px, n.py - world.py);
           if (d < minDist) { minDist = d; nearest = n; }
         }
-        setHoveredNode(nearest);
-      } else {
+        if ((nearest?.id ?? null) !== (hoveredNodeRef.current?.id ?? null)) {
+          setHoveredNode(nearest);
+        }
+      } else if (hoveredNodeRef.current !== null) {
         setHoveredNode(null);
       }
     }
@@ -984,15 +1104,21 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       setTimeout(() => setGoalFeedback(null), 3000);
       return;
     }
-    if (isDraggingRef.current && e.button === 0) {
-      suppressNextClickRef.current = true;
-      setTimeout(() => { suppressNextClickRef.current = false; }, 100);
+    if (isDraggingRef.current) {
+      if (e.button === 0) {
+        suppressNextClickRef.current = true;
+        setTimeout(() => { suppressNextClickRef.current = false; }, 100);
+      }
+      isDraggingRef.current = false;
+      setPan({ ...panRef.current });
     }
-    isDraggingRef.current = false;
   };
 
   const handleMouseLeave = () => {
-    isDraggingRef.current = false;
+    if (isDraggingRef.current) {
+      isDraggingRef.current = false;
+      setPan({ ...panRef.current });
+    }
     setPoseDragRef.current = null;
     cursorWorldRef.current = null;
     setCursorWorld(null);
@@ -1046,21 +1172,41 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       return;
     }
 
-    if (telemetryRef.current?.estop_active || telemetryRef.current?.nav_state === 'ESTOP') {
-      setGoalFeedback('🛑 E-STOP active — clear E-STOP before dispatching goals');
+    const curState = resolveNavState(telemetryRef.current);
+    const curLocStatus = telemetryRef.current?.localization_status?.status;
+    if (
+      curState === 'ESTOP' ||
+      curState === 'MOTOR_STALL' ||
+      curState === 'OBSTACLE_BLOCKED' ||
+      curState === 'WHEEL_SLIP' ||
+      curState === 'MAP_MISMATCH' ||
+      curLocStatus === 'MAP_MISMATCH' ||
+      curLocStatus === 'MAP_MISSING' ||
+      curLocStatus === 'SCAN_MISSING'
+    ) {
+      setGoalFeedback(`🛑 ${curState !== 'IDLE' ? curState : curLocStatus} active — clear fault or re-localize before dispatching goals`);
       setTimeout(() => setGoalFeedback(null), 3000);
       return;
     }
 
     setLastGoal({ x: world.wx, y: world.wy });
     setGoalFeedback(`Dispatching goal (${world.wx.toFixed(2)}, ${world.wy.toFixed(2)})…`);
-    const ok = await bridge.sendGoal(world.wx, world.wy);
-    setGoalFeedback(ok ? `Goal active → (${world.wx.toFixed(2)}, ${world.wy.toFixed(2)})` : 'Goal rejected');
+    try {
+      const ok = await bridge.sendGoal(world.wx, world.wy);
+      if (!ok) {
+        setLastGoal(null);
+      }
+      setGoalFeedback(ok ? `Goal active → (${world.wx.toFixed(2)}, ${world.wy.toFixed(2)})` : 'Goal rejected');
+    } catch (err) {
+      setLastGoal(null);
+      setGoalFeedback(`Goal rejected: ${err?.message || 'network error'}`);
+    }
     setTimeout(() => setGoalFeedback(null), 3000);
   };
 
   const handleResetView = () => {
     setZoom(computeFitZoom(meta.width, meta.height));
+    panRef.current = { x: 0, y: 0 };
     setPan({ x: 0, y: 0 });
   };
 
@@ -1077,10 +1223,67 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
   // ─────────────────────────────────────────────────────────────────────────
   // Render
   // ─────────────────────────────────────────────────────────────────────────
+  const effectiveNavState = resolveNavState(telemetry);
+  const locStatus = telemetry?.localization_status?.status;
+  const isCriticalFault =
+    effectiveNavState === 'ESTOP' ||
+    effectiveNavState === 'MOTOR_STALL' ||
+    effectiveNavState === 'OBSTACLE_BLOCKED' ||
+    effectiveNavState === 'MAP_MISMATCH' ||
+    locStatus === 'MAP_MISMATCH';
+  const isWarnState =
+    effectiveNavState === 'WHEEL_SLIP' ||
+    effectiveNavState === 'YIELDING' ||
+    effectiveNavState === 'PREEMPTED';
+  const isRecoveryState =
+    effectiveNavState === 'RECOVERY' ||
+    effectiveNavState === 'RECOVERING';
+  const isDetourState =
+    effectiveNavState === 'DETOURING' ||
+    effectiveNavState === 'RE_ROUTING';
+  const viewportAlertClass = isCriticalFault
+    ? 'map-viewport--critical'
+    : isRecoveryState
+    ? 'map-viewport--recovery'
+    : isWarnState
+    ? 'map-viewport--warn'
+    : '';
+  const alertSeverity = isCriticalFault
+    ? 'critical'
+    : isRecoveryState
+    ? 'recovery'
+    : isWarnState
+    ? 'warn'
+    : isDetourState
+    ? 'info'
+    : null;
+  const alertMessage =
+    effectiveNavState === 'ESTOP'
+      ? '🛑 E-STOP ACTIVE — Robot halted'
+      : effectiveNavState === 'MOTOR_STALL'
+      ? `🛑 MOTOR_STALL (${telemetry?.motor_fault?.side || 'drive'} wheel) — Clear E-STOP to reset`
+      : effectiveNavState === 'OBSTACLE_BLOCKED'
+      ? '🛑 OBSTACLE_BLOCKED — Path blocked & recovery exhausted'
+      : effectiveNavState === 'MAP_MISMATCH' || locStatus === 'MAP_MISMATCH'
+      ? '🛑 MAP_MISMATCH — LiDAR scan does not match floorplan'
+      : effectiveNavState === 'WHEEL_SLIP'
+      ? '⚠️ WHEEL_SLIP HALT — Encoder/LiDAR mismatch'
+      : effectiveNavState === 'RECOVERY' || effectiveNavState === 'RECOVERING'
+      ? `🔄 ${effectiveNavState} — LiDAR-guarded recovery maneuver`
+      : effectiveNavState === 'DETOURING'
+      ? '↪️ DETOURING — Dynamic obstacle bypass active'
+      : effectiveNavState === 'RE_ROUTING'
+      ? '🧭 RE_ROUTING — Recomputing global path'
+      : effectiveNavState === 'YIELDING'
+      ? '⚠️ YIELDING — Slowing/holding for dynamic obstacle'
+      : effectiveNavState === 'PREEMPTED'
+      ? '⚡ PREEMPTED — Goal superseded'
+      : null;
+
   return (
     <div
       ref={containerRef}
-      className="map-viewport"
+      className={`map-viewport ${viewportAlertClass}`}
       onContextMenu={(e) => e.preventDefault()}
       onMouseDown={handleMouseDown}
       onMouseMove={handleMouseMove}
@@ -1102,7 +1305,13 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       {/* ── Top HUD bar ── */}
       <div className="map-hud-top">
         <div className="hud-badge" style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-          <span className="hud-dot" />
+          <span
+            className="hud-dot"
+            style={{
+              background: NAV_STATE_COLORS[effectiveNavState] || 'var(--accent-cyan)',
+              boxShadow: `0 0 8px ${NAV_STATE_COLORS[effectiveNavState] || 'var(--accent-cyan)'}`,
+            }}
+          />
           <span>Live Map · 60 FPS</span>
           <span
             style={{
@@ -1202,6 +1411,33 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
           )}
         </div>
       </div>
+
+      {/* ── Nav/Fault State Alert Banner ── */}
+      {alertSeverity && alertMessage && !isSetPoseMode && !isDropObstacleMode && (
+        <div
+          className={`map-state-alert-banner map-state-alert-banner--${alertSeverity}`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <span>{alertMessage}</span>
+          {(isCriticalFault || effectiveNavState === 'WHEEL_SLIP') && (
+            <button
+              type="button"
+              className="btn btn--xs btn--ghost"
+              onClick={() => bridge.clearEstop()}
+              style={{
+                padding: '2px 7px',
+                fontSize: 10,
+                fontWeight: 700,
+                background: 'rgba(255,255,255,0.16)',
+                color: '#ffffff',
+                borderColor: 'rgba(255,255,255,0.35)',
+              }}
+            >
+              Clear Fault
+            </button>
+          )}
+        </div>
+      )}
 
       {/* ── Set Initial Pose Active Banner ── */}
       {isSetPoseMode && (

@@ -229,17 +229,23 @@ class AMRAutoLocalizer(Node):
         occ = (arr < 50).astype(np.uint8)
         self.occ_grid = (occ == 1)
 
-        # Distance transform: distance in meters to nearest wall
-        self.dist_map = distance_transform_edt(occ == 0) * self.map_res
-        self.likelihood_map = np.exp(-0.5 * (self.dist_map / self.sigma) ** 2)
+        # Distance transform: distance in meters to nearest wall (float32 for Pi 5 memory efficiency)
+        self.dist_map = (distance_transform_edt(occ == 0) * self.map_res).astype(np.float32)
+        self.likelihood_map = np.exp(-0.5 * (self.dist_map / np.float32(self.sigma)) ** 2).astype(np.float32)
         # Wall cells have peak likelihood 1.0
-        self.likelihood_map[occ == 1] = 1.0
+        self.likelihood_map[occ == 1] = np.float32(1.0)
 
-        # Candidate free-space poses with sufficient physical clearance from walls
-        valid_y, valid_x = np.where((is_free == 1) & (self.dist_map >= self.min_clearance))
-        # Downsample candidate positions to every 2nd cell (~10cm grid) for speed
-        self.cand_x = valid_x[::2] * self.map_res + self.map_origin_x
-        self.cand_y = valid_y[::2] * self.map_res + self.map_origin_y
+        # Candidate free-space poses with sufficient physical clearance from walls (true 2D 2x2 grid decimation)
+        free_mask = (is_free == 1) & (self.dist_map >= self.min_clearance)
+        decimated_mask = np.zeros_like(free_mask, dtype=bool)
+        decimated_mask[::2, ::2] = free_mask[::2, ::2]
+        valid_y, valid_x = np.where(decimated_mask)
+        # Fallback if a very tiny map had zero cells on even (::2, ::2) coordinates
+        if len(valid_x) == 0:
+            valid_y, valid_x = np.where(free_mask)
+        res_f32 = np.float32(self.map_res)
+        self.cand_x = valid_x.astype(np.float32) * res_f32 + np.float32(self.map_origin_x)
+        self.cand_y = valid_y.astype(np.float32) * res_f32 + np.float32(self.map_origin_y)
         self.map_loaded = True
 
     def _publish_loc_status(
@@ -399,8 +405,8 @@ class AMRAutoLocalizer(Node):
         rx = cy * local_x - sy * local_y
         ry = sy * local_x + cy * local_y
 
-        gx = ((px + rx - self.map_origin_x) / self.map_res).astype(int)
-        gy = ((py + ry - self.map_origin_y) / self.map_res).astype(int)
+        gx = ((px + rx - self.map_origin_x) / self.map_res).astype(np.int32)
+        gy = ((py + ry - self.map_origin_y) / self.map_res).astype(np.int32)
         in_b = (gx >= 0) & (gx < self.map_w) & (gy >= 0) & (gy < self.map_h)
         gx_c = np.clip(gx, 0, self.map_w - 1)
         gy_c = np.clip(gy, 0, self.map_h - 1)
@@ -409,25 +415,31 @@ class AMRAutoLocalizer(Node):
         lk[~in_b] = 0.0
         score = float(np.average(lk, weights=beam_weights))
 
-        ep_dist = np.full(len(ranges), 99.0)
+        ep_dist = np.full(len(ranges), 99.0, dtype=np.float32)
         ep_dist[in_b] = self.dist_map[gy[in_b], gx[in_b]]
         hit_ratio = float(np.mean(ep_dist <= self.hit_tolerance_m))
         oob_ratio = float(np.mean(~in_b))
 
-        # Vectorized raycast pass-through check: verify beams >0.36m do not pierce through mapped walls
+        # Vectorized raycast pass-through check: step long beams (>0.36m) at <= map_res (<=0.05m) so thin walls aren't skipped
         long_mask = ranges > 0.36
         if self.occ_grid is not None and np.any(long_mask):
-            ts = np.linspace(0.0, 1.0, 16)[None, :]
-            r_stop = np.maximum(0.20, ranges - 0.18)[:, None]
-            r_samples = 0.18 + ts * np.maximum(0.0, r_stop - 0.18)
-            ux = (rx / np.maximum(ranges, 1e-6))[:, None]
-            uy = (ry / np.maximum(ranges, 1e-6))[:, None]
-            sx = ((px + r_samples * ux - self.map_origin_x) / self.map_res).astype(int)
-            sy_idx = ((py + r_samples * uy - self.map_origin_y) / self.map_res).astype(int)
+            long_idx = np.where(long_mask)[0]
+            long_ranges = ranges[long_idx]
+            r_stop = np.maximum(0.20, long_ranges - 0.18)
+            span = np.maximum(0.0, r_stop - 0.18)
+            max_span = float(np.max(span))
+            step_m = min(0.05, max(0.01, float(self.map_res)))
+            n_steps = max(16, int(math.ceil(max_span / step_m)) + 1)
+            ts = np.linspace(0.0, 1.0, n_steps, dtype=np.float32)[None, :]
+            r_samples = np.float32(0.18) + ts * span[:, None]
+            ux = (rx[long_idx] / np.maximum(long_ranges, 1e-6))[:, None]
+            uy = (ry[long_idx] / np.maximum(long_ranges, 1e-6))[:, None]
+            sx = ((px + r_samples * ux - self.map_origin_x) / self.map_res).astype(np.int32)
+            sy_idx = ((py + r_samples * uy - self.map_origin_y) / self.map_res).astype(np.int32)
             sin_b = (sx >= 0) & (sx < self.map_w) & (sy_idx >= 0) & (sy_idx < self.map_h)
             hit_wall_along = self.occ_grid[np.clip(sy_idx, 0, self.map_h - 1), np.clip(sx, 0, self.map_w - 1)] & sin_b
-            beam_viol = np.any(hit_wall_along, axis=1) & long_mask
-            pass_through_ratio = float(np.sum(beam_viol) / max(1, int(np.sum(long_mask))))
+            beam_viol = np.any(hit_wall_along, axis=1)
+            pass_through_ratio = float(np.sum(beam_viol) / max(1, len(long_idx)))
         else:
             pass_through_ratio = 0.0
 
@@ -470,34 +482,68 @@ class AMRAutoLocalizer(Node):
         ranges = ranges[::step]
         angles = angles[::step]
 
-        local_x = ranges * np.cos(angles)
-        local_y = ranges * np.sin(angles)
-        beam_weights = np.clip(ranges / 1.5, 0.6, 1.4)
+        local_x = (ranges * np.cos(angles)).astype(np.float32)
+        local_y = (ranges * np.sin(angles)).astype(np.float32)
+        ranges = ranges.astype(np.float32)
+        beam_weights = np.clip(ranges / np.float32(1.5), np.float32(0.6), np.float32(1.4)).astype(np.float32)
+        beam_weights_norm = (beam_weights / np.sum(beam_weights)).astype(np.float32)
 
         t0 = time.time()
 
-        # Vectorized Coarse Scan Matching across all candidate locations and 72 yaws
-        c_y = np.cos(self.cand_yaws)[:, None]
-        s_y = np.sin(self.cand_yaws)[:, None]
+        # Vectorized Coarse Scan Matching across all candidate locations and 72 yaws (chunked float32/int32)
+        cand_yaws_f32 = self.cand_yaws.astype(np.float32)
+        c_y = np.cos(cand_yaws_f32)[:, None]
+        s_y = np.sin(cand_yaws_f32)[:, None]
         rot_x = c_y * local_x[None, :] - s_y * local_y[None, :]
         rot_y = s_y * local_x[None, :] + c_y * local_y[None, :]
 
+        cand_x_f32 = np.asarray(self.cand_x, dtype=np.float32)
+        cand_y_f32 = np.asarray(self.cand_y, dtype=np.float32)
+        n_cands = len(cand_x_f32)
+        inv_res = np.float32(1.0 / self.map_res)
+        ox_f32 = np.float32(self.map_origin_x)
+        oy_f32 = np.float32(self.map_origin_y)
+        chunk_sz = 4096
+        scores_buf = np.empty(n_cands, dtype=np.float32)
+        top_k_per_yaw = 4
+        min_peak_sep_sq = 0.25  # 0.50m spatial separation between retained peaks per yaw
+        pool_size = min(n_cands, 64)
+
         coarse_peaks = []
-        for yi in range(len(self.cand_yaws)):
+        for yi in range(len(cand_yaws_f32)):
             rx = rot_x[yi]
             ry = rot_y[yi]
-            gx = ((self.cand_x[:, None] + rx[None, :] - self.map_origin_x) / self.map_res).astype(int)
-            gy = ((self.cand_y[:, None] + ry[None, :] - self.map_origin_y) / self.map_res).astype(int)
+            for s0 in range(0, n_cands, chunk_sz):
+                s1 = min(n_cands, s0 + chunk_sz)
+                cx_c = cand_x_f32[s0:s1]
+                cy_c = cand_y_f32[s0:s1]
+                gx = ((cx_c[:, None] + rx[None, :] - ox_f32) * inv_res).astype(np.int32)
+                gy = ((cy_c[:, None] + ry[None, :] - oy_f32) * inv_res).astype(np.int32)
 
-            in_b = (gx >= 0) & (gx < self.map_w) & (gy >= 0) & (gy < self.map_h)
-            gx_c = np.clip(gx, 0, self.map_w - 1)
-            gy_c = np.clip(gy, 0, self.map_h - 1)
+                in_b = (gx >= 0) & (gx < self.map_w) & (gy >= 0) & (gy < self.map_h)
+                np.clip(gx, 0, self.map_w - 1, out=gx)
+                np.clip(gy, 0, self.map_h - 1, out=gy)
 
-            lk = self.likelihood_map[gy_c, gx_c]
-            lk[~in_b] = 0.0
-            scores = np.average(lk, axis=1, weights=beam_weights)
-            max_i = int(np.argmax(scores))
-            coarse_peaks.append((float(scores[max_i]), float(self.cand_x[max_i]), float(self.cand_y[max_i]), float(self.cand_yaws[yi])))
+                lk = self.likelihood_map[gy, gx].astype(np.float32, copy=True)
+                lk *= in_b
+                scores_buf[s0:s1] = lk @ beam_weights_norm
+
+            if pool_size < n_cands:
+                top_pool = np.argpartition(scores_buf, -pool_size)[-pool_size:]
+            else:
+                top_pool = np.arange(n_cands)
+            top_sorted = top_pool[np.argsort(scores_buf[top_pool])[::-1]]
+
+            picked = []
+            yaw_val = float(cand_yaws_f32[yi])
+            for idx_cand in top_sorted:
+                px_val = float(cand_x_f32[idx_cand])
+                py_val = float(cand_y_f32[idx_cand])
+                if all(((px_val - px0) ** 2 + (py_val - py0) ** 2) >= min_peak_sep_sq for px0, py0 in picked):
+                    picked.append((px_val, py_val))
+                    coarse_peaks.append((float(scores_buf[idx_cand]), px_val, py_val, yaw_val))
+                    if len(picked) >= top_k_per_yaw:
+                        break
 
         if not coarse_peaks:
             self.get_logger().error("[AUTO_LOCALIZE] Global localization failed to converge.")
@@ -513,7 +559,7 @@ class AMRAutoLocalizer(Node):
         best_valid_net = -1.0
         best_valid_pose = None
         best_valid_score = -1.0
-        for _raw_sc, cx, cy, cyaw in coarse_peaks[:8]:
+        for _raw_sc, cx, cy, cyaw in coarse_peaks[:24]:
             sc, _, pt, _, nsc = self._evaluate_scan_fit(cx, cy, cyaw, local_x, local_y, ranges, beam_weights)
             if pt <= self.max_pass_through_ratio and nsc > best_valid_net:
                 best_valid_net = nsc
@@ -538,10 +584,10 @@ class AMRAutoLocalizer(Node):
         fine_yaws = np.linspace(byaw - np.radians(10.5), byaw + np.radians(10.5), 15)
 
         px_grid, py_grid = np.meshgrid(fine_x, fine_y, indexing='ij')
-        px_flat = px_grid.ravel()
-        py_flat = py_grid.ravel()
-        test_gx = ((px_flat - self.map_origin_x) / self.map_res).astype(int)
-        test_gy = ((py_flat - self.map_origin_y) / self.map_res).astype(int)
+        px_flat = px_grid.ravel().astype(np.float32)
+        py_flat = py_grid.ravel().astype(np.float32)
+        test_gx = ((px_flat - ox_f32) * inv_res).astype(np.int32)
+        test_gy = ((py_flat - oy_f32) * inv_res).astype(np.int32)
         in_grid = (test_gx >= 0) & (test_gx < self.map_w) & (test_gy >= 0) & (test_gy < self.map_h)
         clear_ok = np.zeros(len(px_flat), dtype=bool)
         if np.any(in_grid):
@@ -553,19 +599,19 @@ class AMRAutoLocalizer(Node):
         fine_candidates = []
         if len(px_cand) > 0:
             for yaw in fine_yaws:
-                c_y_f = math.cos(float(yaw))
-                s_y_f = math.sin(float(yaw))
+                c_y_f = np.float32(math.cos(float(yaw)))
+                s_y_f = np.float32(math.sin(float(yaw)))
                 rot_x_f = local_x * c_y_f - local_y * s_y_f
                 rot_y_f = local_x * s_y_f + local_y * c_y_f
 
-                gx = ((px_cand[:, None] + rot_x_f[None, :] - self.map_origin_x) / self.map_res).astype(int)
-                gy = ((py_cand[:, None] + rot_y_f[None, :] - self.map_origin_y) / self.map_res).astype(int)
+                gx = ((px_cand[:, None] + rot_x_f[None, :] - ox_f32) * inv_res).astype(np.int32)
+                gy = ((py_cand[:, None] + rot_y_f[None, :] - oy_f32) * inv_res).astype(np.int32)
                 in_b = (gx >= 0) & (gx < self.map_w) & (gy >= 0) & (gy < self.map_h)
-                gx_c = np.clip(gx, 0, self.map_w - 1)
-                gy_c = np.clip(gy, 0, self.map_h - 1)
-                lk = self.likelihood_map[gy_c, gx_c]
-                lk[~in_b] = 0.0
-                scores = np.average(lk, axis=1, weights=beam_weights)
+                np.clip(gx, 0, self.map_w - 1, out=gx)
+                np.clip(gy, 0, self.map_h - 1, out=gy)
+                lk = self.likelihood_map[gy, gx].astype(np.float32, copy=True)
+                lk *= in_b
+                scores = lk @ beam_weights_norm
                 for idx_c, sc_val in enumerate(scores):
                     fine_candidates.append((float(sc_val), float(px_cand[idx_c]), float(py_cand[idx_c]), float(yaw)))
 

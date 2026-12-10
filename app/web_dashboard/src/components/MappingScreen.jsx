@@ -41,6 +41,33 @@ const SIM_MAPPING_FALLBACK_LIMITS = {
   angular_step: 0.15,
 };
 
+const MAX_NODE_OPTIONS = 250;
+
+function filterGraphNodeOptions(nodes, query, selectedId, maxCount = MAX_NODE_OPTIONS) {
+  const list = Array.isArray(nodes) ? nodes : [];
+  const q = (query || '').toLowerCase().trim();
+  const matched = q
+    ? list.filter((n) => {
+        const xStr = Number(n.x ?? n.wx ?? 0).toFixed(2);
+        const yStr = Number(n.y ?? n.wy ?? 0).toFixed(2);
+        return (
+          String(n.id).toLowerCase().includes(q) ||
+          `${xStr}, ${yStr}`.includes(q) ||
+          `${xStr},${yStr}`.includes(q)
+        );
+      })
+    : list;
+
+  const options = matched.slice(0, maxCount);
+  if (selectedId && !options.some((n) => n.id === selectedId)) {
+    const selectedObj = list.find((n) => n.id === selectedId);
+    if (selectedObj) {
+      options.unshift(selectedObj);
+    }
+  }
+  return { total: list.length, matchedCount: matched.length, options };
+}
+
 export default function MappingScreen({
   telemetry,
   onReturnToDashboard,
@@ -59,8 +86,14 @@ export default function MappingScreen({
   const velocity = vel;
   const navState = telemetry?.nav_state ?? 'IDLE';
   const minObs = telemetry?.min_obstacle_dist;
+  const motorFault = telemetry?.motor_fault;
+  const isMotorStall =
+    navState === 'MOTOR_STALL' ||
+    (motorFault && typeof motorFault === 'object' && motorFault.fault === 'MOTOR_STALL');
   const isEstopActive = Boolean(telemetry?.estop_active) || navState === 'ESTOP';
+  const isTeleopFaultLocked = isEstopActive || isMotorStall;
   const isWheelSlip = navState === 'WHEEL_SLIP';
+  const isLocalPi = ['127.0.0.1', 'localhost', '::1'].includes((piIp || '').trim());
   const externalMappingActive = Boolean(mappingData?.external_running);
   const navStackActive = telemetry?.system_status?.state === 'RUNNING' || Boolean(telemetry?.system_status?.external_running);
 
@@ -182,6 +215,9 @@ export default function MappingScreen({
   const [isAuditingGraph, setIsAuditingGraph] = useState(false);
   const [routeTesterStart, setRouteTesterStart] = useState('N0');
   const [routeTesterGoal, setRouteTesterGoal] = useState('');
+  const [routeStartFilter, setRouteStartFilter] = useState('');
+  const [routeGoalFilter, setRouteGoalFilter] = useState('');
+  const [placeNodeFilter, setPlaceNodeFilter] = useState('');
   const [testedRoute, setTestedRoute] = useState(null);
   const [isPlanningRoute, setIsPlanningRoute] = useState(false);
   const [routePlanError, setRoutePlanError] = useState(null);
@@ -218,6 +254,29 @@ export default function MappingScreen({
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const dragStartRef = useRef({ x: 0, y: 0 });
+
+  const sortedExtractedNodes = useMemo(() => {
+    const nodes = extractedGraphReport?.nodes || [];
+    return [...nodes].sort((a, b) => {
+      const numA = parseInt(String(a.id).replace(/\D/g, ''), 10);
+      const numB = parseInt(String(b.id).replace(/\D/g, ''), 10);
+      if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
+      return String(a.id).localeCompare(String(b.id));
+    });
+  }, [extractedGraphReport?.nodes]);
+
+  const startNodeChoices = useMemo(
+    () => filterGraphNodeOptions(sortedExtractedNodes, routeStartFilter, routeTesterStart),
+    [sortedExtractedNodes, routeStartFilter, routeTesterStart]
+  );
+  const goalNodeChoices = useMemo(
+    () => filterGraphNodeOptions(sortedExtractedNodes, routeGoalFilter, routeTesterGoal),
+    [sortedExtractedNodes, routeGoalFilter, routeTesterGoal]
+  );
+  const placeNodeChoices = useMemo(
+    () => filterGraphNodeOptions(sortedExtractedNodes, placeNodeFilter, placeForm.node_id),
+    [sortedExtractedNodes, placeNodeFilter, placeForm.node_id]
+  );
 
   // Sync state with telemetry mapping updates
   useEffect(() => {
@@ -382,9 +441,9 @@ export default function MappingScreen({
     return worldToCanvasPx(pose.x, pose.y);
   }, [pose, worldToCanvasPx]);
 
-  // Teleop command helper (clamped and E-STOP gated)
+  // Teleop command helper (clamped and E-STOP/fault gated)
   const sendDrive = useCallback((linear, angular) => {
-    if (isEstopActive && (linear !== 0 || angular !== 0)) {
+    if (isTeleopFaultLocked && (linear !== 0 || angular !== 0)) {
       bridge.sendCmdVel(0, 0);
       return;
     }
@@ -392,15 +451,15 @@ export default function MappingScreen({
     const clampedLin = Math.max(-maxRev, Math.min(activeLimits.max_linear, Number(linear) || 0));
     const clampedAng = Math.max(-activeLimits.max_angular, Math.min(activeLimits.max_angular, Number(angular) || 0));
     bridge.sendCmdVel(clampedLin, clampedAng);
-  }, [isEstopActive, activeLimits]);
+  }, [isTeleopFaultLocked, activeLimits]);
 
-  // Immediately zero drive state if E-STOP activates
+  // Immediately zero drive state if E-STOP or motor stall activates
   useEffect(() => {
-    if (isEstopActive) {
+    if (isTeleopFaultLocked) {
       cmdRef.current = { linear: 0, angular: 0 };
       bridge.sendCmdVel(0, 0);
     }
-  }, [isEstopActive]);
+  }, [isTeleopFaultLocked]);
 
   const handleTriggerEstop = useCallback(async () => {
     cmdRef.current = { linear: 0, angular: 0 };
@@ -501,7 +560,7 @@ export default function MappingScreen({
   useEffect(() => {
     if (!joystickRef.current) return;
 
-    const isInteractive = (status === 'MAPPING' || externalMappingActive) && !isEstopActive;
+    const isInteractive = (status === 'MAPPING' || externalMappingActive) && !isTeleopFaultLocked;
 
     const manager = nipplejs.create({
       zone: joystickRef.current,
@@ -551,11 +610,11 @@ export default function MappingScreen({
       manager.destroy();
       clearInterval(cmdTimerRef.current);
     };
-  }, [status, externalMappingActive, isEstopActive, runExplore, exploreIsActive, exploreIsPaused, currentStep, activeLimits, sendDrive, handlePauseExplore]);
+  }, [status, externalMappingActive, isTeleopFaultLocked, runExplore, exploreIsActive, exploreIsPaused, currentStep, activeLimits, sendDrive, handlePauseExplore]);
 
   // Keyboard driving controls (W/A/S/D & Arrow keys) + window blur zeroing
   useEffect(() => {
-    if ((status !== 'MAPPING' && !externalMappingActive) || isEstopActive) return;
+    if ((status !== 'MAPPING' && !externalMappingActive) || isTeleopFaultLocked) return;
 
     const zeroMotors = () => {
       cmdRef.current = { linear: 0, angular: 0 };
@@ -645,7 +704,7 @@ export default function MappingScreen({
       window.removeEventListener('blur', zeroMotors);
       document.removeEventListener('visibilitychange', handleVisibilityOrBlur);
     };
-  }, [status, externalMappingActive, isEstopActive, mode, runExplore, exploreIsActive, exploreIsPaused, activeLimits, sendDrive, handlePauseExplore, handleResumeExplore]);
+  }, [status, externalMappingActive, isTeleopFaultLocked, mode, runExplore, exploreIsActive, exploreIsPaused, activeLimits, sendDrive, handlePauseExplore, handleResumeExplore]);
 
   // Format MM:SS
   const formatTime = (secs) => {
@@ -700,7 +759,7 @@ export default function MappingScreen({
         setVerificationData(null);
         setLiveMap({ image: null, meta: null, width: 0, height: 0 });
       } else {
-        setSaveErrorMsg(res?.error || 'Failed to start mapping session. Verify AMR Bridge server on port 8000.');
+        setSaveErrorMsg(res?.error || `Failed to start mapping session. Verify AMR Bridge server at ${bridge.baseUrl}.`);
       }
     } catch (err) {
       setSaveErrorMsg(`Error starting mapping: ${err.message}`);
@@ -848,12 +907,12 @@ export default function MappingScreen({
       if (densityPreset === 'hw_room') {
         payload = {
           ...payload,
-          robot_radius: 0.135,
-          safety_margin: 0.065,
-          search_radius: 0.85,
-          step_corridor: 0.25,
-          step_medium: 0.35,
-          step_open: 0.45,
+          robot_radius: 0.11,
+          safety_margin: 0.13,
+          search_radius: 2.0,
+          step_corridor: 0.15,
+          step_medium: 0.18,
+          step_open: 0.30,
         };
       } else if (densityPreset === 'balanced') {
         payload = {
@@ -1474,6 +1533,8 @@ export default function MappingScreen({
                           ? 'Sensors Streaming'
                           : piSsh?.state === 'STARTING'
                           ? 'Booting Pi (Hold Still)...'
+                          : isLocalPi
+                          ? 'Local Pi 5 (No SSH)'
                           : piSsh?.ssh_ready
                           ? 'SSH Ready'
                           : 'Start ./scripts/hardware/start_hardware.sh on Pi'}
@@ -2027,18 +2088,18 @@ export default function MappingScreen({
                       style={{
                         width: 130,
                         height: 130,
-                        opacity: (status === 'MAPPING' || externalMappingActive) && !isEstopActive ? 1 : 0.25,
-                        pointerEvents: (status === 'MAPPING' || externalMappingActive) && !isEstopActive ? 'auto' : 'none',
+                        opacity: (status === 'MAPPING' || externalMappingActive) && !isTeleopFaultLocked ? 1 : 0.25,
+                        pointerEvents: (status === 'MAPPING' || externalMappingActive) && !isTeleopFaultLocked ? 'auto' : 'none',
                         transition: 'opacity 0.2s ease',
                       }}
                     />
-                    {((status !== 'MAPPING' && !externalMappingActive) || isEstopActive) && (
+                    {((status !== 'MAPPING' && !externalMappingActive) || isTeleopFaultLocked) && (
                       <div className="joystick-lock-overlay" style={{ padding: 6, gap: 4 }}>
-                        <span style={{ fontSize: 10, fontWeight: 700, color: isEstopActive ? '#f87171' : '#94a3b8' }}>
-                          {isEstopActive ? 'E-STOP LOCKED' : 'LOCKED (NOT MAPPING)'}
+                        <span style={{ fontSize: 10, fontWeight: 700, color: isTeleopFaultLocked ? '#f87171' : '#94a3b8' }}>
+                          {isEstopActive ? 'E-STOP LOCKED' : isMotorStall ? 'MOTOR STALL HALT' : 'LOCKED (NOT MAPPING)'}
                         </span>
                         <span style={{ fontSize: 9, color: '#64748b' }}>
-                          {isEstopActive ? 'Clear E-STOP before driving' : 'Start mapping in Step 1 to steer robot'}
+                          {isTeleopFaultLocked ? 'Clear E-STOP / fault before driving' : 'Start mapping in Step 1 to steer robot'}
                         </span>
                       </div>
                     )}
@@ -2089,6 +2150,11 @@ export default function MappingScreen({
               {isWheelSlip && (
                 <div className="save-error-banner" style={{ fontSize: 11 }}>
                   ⚠️ WHEEL_SLIP detected: encoders rotated while LiDAR scan stayed stationary.
+                </div>
+              )}
+              {isMotorStall && (
+                <div className="save-error-banner" style={{ fontSize: 11 }}>
+                  🛑 MOTOR_STALL latched ({motorFault?.side || 'drive'} wheel). Clear E-STOP to unlock drive.
                 </div>
               )}
 
@@ -2400,7 +2466,7 @@ export default function MappingScreen({
                       onClick={() => setDensityPreset('hw_room')}
                     >
                       <div className="preset-card__title">HW Room (Fine)</div>
-                      <div className="preset-card__desc">0.13m r • 0.28m step</div>
+                      <div className="preset-card__desc">0.24m clearance • 0.15–0.30m step</div>
                       <div className="preset-card__badge">Hardware Best</div>
                     </div>
                   )}
@@ -2530,7 +2596,9 @@ export default function MappingScreen({
                   Obstacle Clearance Constraint:
                   <strong>
                     {' '}
-                    {densityPreset === 'balanced'
+                    {densityPreset === 'hw_room'
+                      ? '0.24 m (0.11m robot + 0.13m margin)'
+                      : densityPreset === 'balanced'
                       ? '0.21 m (0.11m robot + 0.10m margin)'
                       : densityPreset === 'dense'
                       ? '0.19 m (0.11m robot + 0.08m margin)'
@@ -2759,7 +2827,24 @@ export default function MappingScreen({
 
                 <div className="route-tester-endpoints-grid">
                   <div className="mapping-field" style={{ margin: 0 }}>
-                    <label className="mapping-label">Start Node</label>
+                    <div className="flex-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                      <label className="mapping-label">Start Node</label>
+                      {startNodeChoices.total > 20 && (
+                        <span className="text-dim" style={{ fontSize: 10 }}>
+                          {startNodeChoices.options.length}/{startNodeChoices.matchedCount}
+                        </span>
+                      )}
+                    </div>
+                    {startNodeChoices.total > 20 && (
+                      <input
+                        type="text"
+                        className="input-field mapping-input text-mono"
+                        style={{ fontSize: 11, padding: '4px 7px', marginBottom: 4 }}
+                        placeholder="Filter start node (e.g. N1200)..."
+                        value={routeStartFilter}
+                        onChange={(e) => setRouteStartFilter(e.target.value)}
+                      />
+                    )}
                     <select
                       className="input-field mapping-input text-mono"
                       value={routeTesterStart}
@@ -2768,11 +2853,17 @@ export default function MappingScreen({
                         setTestedRoute(null);
                       }}
                     >
-                      {extractedGraphReport?.nodes?.slice(0, 300).map((n) => (
-                        <option key={n.id} value={n.id}>
-                          {n.id} ({Number(n.x ?? n.wx ?? 0).toFixed(2)}, {Number(n.y ?? n.wy ?? 0).toFixed(2)})
-                        </option>
-                      )) || <option value="N0">N0</option>}
+                      {startNodeChoices.options.length > 0 ? (
+                        startNodeChoices.options.map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.id} ({Number(n.x ?? n.wx ?? 0).toFixed(2)}, {Number(n.y ?? n.wy ?? 0).toFixed(2)})
+                          </option>
+                        ))
+                      ) : startNodeChoices.total > 0 ? (
+                        <option value="" disabled>No matching nodes</option>
+                      ) : (
+                        <option value="N0">N0</option>
+                      )}
                     </select>
                   </div>
 
@@ -2788,7 +2879,24 @@ export default function MappingScreen({
                   </div>
 
                   <div className="mapping-field" style={{ margin: 0 }}>
-                    <label className="mapping-label">Goal Node</label>
+                    <div className="flex-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                      <label className="mapping-label">Goal Node</label>
+                      {goalNodeChoices.total > 20 && (
+                        <span className="text-dim" style={{ fontSize: 10 }}>
+                          {goalNodeChoices.options.length}/{goalNodeChoices.matchedCount}
+                        </span>
+                      )}
+                    </div>
+                    {goalNodeChoices.total > 20 && (
+                      <input
+                        type="text"
+                        className="input-field mapping-input text-mono"
+                        style={{ fontSize: 11, padding: '4px 7px', marginBottom: 4 }}
+                        placeholder="Filter goal node (e.g. N2400)..."
+                        value={routeGoalFilter}
+                        onChange={(e) => setRouteGoalFilter(e.target.value)}
+                      />
+                    )}
                     <select
                       className="input-field mapping-input text-mono"
                       value={routeTesterGoal}
@@ -2797,11 +2905,17 @@ export default function MappingScreen({
                         setTestedRoute(null);
                       }}
                     >
-                      {extractedGraphReport?.nodes?.slice(0, 300).map((n) => (
-                        <option key={n.id} value={n.id}>
-                          {n.id} ({Number(n.x ?? n.wx ?? 0).toFixed(2)}, {Number(n.y ?? n.wy ?? 0).toFixed(2)})
-                        </option>
-                      )) || <option value="N575">N575</option>}
+                      {goalNodeChoices.options.length > 0 ? (
+                        goalNodeChoices.options.map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.id} ({Number(n.x ?? n.wx ?? 0).toFixed(2)}, {Number(n.y ?? n.wy ?? 0).toFixed(2)})
+                          </option>
+                        ))
+                      ) : goalNodeChoices.total > 0 ? (
+                        <option value="" disabled>No matching nodes</option>
+                      ) : (
+                        <option value="N575">N575</option>
+                      )}
                     </select>
                   </div>
                 </div>
@@ -2940,17 +3054,41 @@ export default function MappingScreen({
                       {isPickNodeOnCanvasMode ? '🎯 Canvas Pick ACTIVE' : '📍 Pick on Map'}
                     </button>
                   </div>
-                  <select
-                    className="input-field mapping-input text-mono"
-                    value={placeForm.node_id}
-                    onChange={(e) => handleSelectNodeForPlace(e.target.value)}
-                  >
-                    {extractedGraphReport?.nodes?.slice(0, 300).map((n) => (
-                      <option key={n.id} value={n.id}>
-                        {n.id} ({Number(n.x ?? n.wx ?? 0).toFixed(2)}, {Number(n.y ?? n.wy ?? 0).toFixed(2)})
-                      </option>
-                    )) || <option value="N0">N0</option>}
-                  </select>
+                  <div className="flex-row" style={{ gap: 6, marginBottom: 4 }}>
+                    <select
+                      className="input-field mapping-input text-mono"
+                      style={{ flex: 1 }}
+                      value={placeForm.node_id}
+                      onChange={(e) => handleSelectNodeForPlace(e.target.value)}
+                    >
+                      {placeNodeChoices.options.length > 0 ? (
+                        placeNodeChoices.options.map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.id} ({Number(n.x ?? n.wx ?? 0).toFixed(2)}, {Number(n.y ?? n.wy ?? 0).toFixed(2)})
+                          </option>
+                        ))
+                      ) : placeNodeChoices.total > 0 ? (
+                        <option value="" disabled>No matching nodes</option>
+                      ) : (
+                        <option value="N0">N0</option>
+                      )}
+                    </select>
+                    {placeNodeChoices.total > 20 && (
+                      <input
+                        type="text"
+                        className="input-field mapping-input text-mono"
+                        style={{ width: 120, fontSize: 11, padding: '5px 7px' }}
+                        placeholder="Search node..."
+                        value={placeNodeFilter}
+                        onChange={(e) => setPlaceNodeFilter(e.target.value)}
+                      />
+                    )}
+                  </div>
+                  {placeNodeChoices.matchedCount > MAX_NODE_OPTIONS && (
+                    <div className="text-dim" style={{ fontSize: 10, marginBottom: 4 }}>
+                      Showing {placeNodeChoices.options.length} of {placeNodeChoices.matchedCount} matches ({placeNodeChoices.total} total) — search to narrow.
+                    </div>
+                  )}
                   <div className="node-coords-badge">
                     <span>Selected: <strong>{placeForm.node_id}</strong></span>
                     <span>Coords: ({placeForm.x}m, {placeForm.y}m)</span>

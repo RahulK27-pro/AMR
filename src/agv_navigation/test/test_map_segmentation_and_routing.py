@@ -242,7 +242,7 @@ def test_graph_extractor_ml_segmentation_and_place_reachability(tmp_path):
         assert all("base_cost" in e and "cost" in e for e in edges)
 
         assert res["metrics"]["density_multiplier"] >= 2.0
-        assert res["metrics"]["max_neighbors"] == 0
+        assert res["metrics"]["max_neighbors"] == 16
         assert res["metrics"]["min_clearance"] >= 0.24 - 1e-6
 
         if map_label == "hospital_map":
@@ -293,6 +293,76 @@ def test_graph_extractor_sector_shortcuts_and_wall_clearance(tmp_path):
 
     long_edges = [e for e in capped["edges"] if float(e["base_cost"]) >= 0.50]
     assert len(long_edges) > 0, "Expected long-range (>=0.50m) angular-sector shortcuts to survive max_neighbors=12"
+
+
+def test_graph_extractor_equidistant_poisson_and_angular_chords(tmp_path):
+    """Verify equidistant Poisson-disk sampling (no 0.05m clumps) and 8-nearest + 8-sector (45-deg) chords."""
+    import graph_extractor
+
+    # 1. Verify across real hardware and simulation maps that nodes are equidistant (no 0.05m clumps)
+    #    and retain long-range 0.8-2.0m chords across multiple 45-deg angular sectors.
+    for map_name, yaml_path in [
+        ("my_room_map", os.path.join(WS_ROOT, "maps", "yaml", "my_room_map.yaml")),
+        ("hospital_map", os.path.join(MAPS_PKG_DIR, "yaml", "hospital_map.yaml")),
+    ]:
+        res = graph_extractor.extract_graph(
+            yaml_path,
+            output_json=str(tmp_path / f"{map_name}_poisson.json"),
+            output_vis=str(tmp_path / f"{map_name}_poisson.png"),
+            sync_default=False,
+        )
+        assert res["ok"] is True
+        assert res["metrics"]["max_neighbors"] == 16
+        assert res["metrics"]["connected_components"] == 1
+        assert res["metrics"]["density_multiplier"] >= 2.0
+
+        nodes = res["nodes"]
+        edges = res["edges"]
+        coords = np.array([[n["x"], n["y"]] for n in nodes], dtype=np.float64)
+        dd, _ = KDTree(coords).query(coords, k=2)
+        nn_dists = dd[:, 1]
+        assert float(nn_dists.min()) >= 0.149, f"{map_name}: found clumped nodes at {nn_dists.min():.3f}m"
+        assert float(np.percentile(nn_dists, 5)) >= 0.149, f"{map_name}: p5 NN distance too small"
+        if map_name == "my_room_map":
+            assert len(nodes) >= 85, f"Expected >= 85 equidistant nodes on my_room_map, got {len(nodes)}"
+            assert float(np.percentile(nn_dists, 95)) <= 0.22, f"Unexpected >0.22m gap in {map_name}"
+
+        # Verify 0.8-2.0m LoS chords exist and span >= 6 of the 8 45-deg angular sectors
+        node_by_id = {n["id"]: n for n in nodes}
+        chords = [e for e in edges if 0.80 <= float(e["base_cost"]) <= 2.0 + 1e-6]
+        assert len(chords) > 0, f"{map_name}: expected 0.8-2.0m angular chords"
+        sectors_hit = set()
+        for e in chords:
+            u = node_by_id[e["from"]]
+            v = node_by_id[e["to"]]
+            ang = math.atan2(v["y"] - u["y"], v["x"] - u["x"])
+            sec = max(0, min(7, int((ang + math.pi) / (2.0 * math.pi / 8.0))))
+            sectors_hit.add(sec)
+        assert len(sectors_hit) >= 6, f"{map_name}: chords only hit {len(sectors_hit)}/8 angular sectors"
+
+    # 2. Verify smooth clearance scaling: open-room nodes have larger NN spacing than narrow-corridor nodes
+    hosp_nodes = json.loads((tmp_path / "hospital_map_poisson.json").read_text(encoding="utf-8"))["nodes"]
+    hosp_coords = np.array([[n["x"], n["y"]] for n in hosp_nodes], dtype=np.float64)
+    hosp_dd, _ = KDTree(hosp_coords).query(hosp_coords, k=2)
+    corr_nn = [float(hosp_dd[i, 1]) for i, n in enumerate(hosp_nodes) if float(n["clearance"]) <= 0.40]
+    open_nn = [float(hosp_dd[i, 1]) for i, n in enumerate(hosp_nodes) if float(n["clearance"]) >= 0.90]
+    assert len(corr_nn) > 10 and len(open_nn) > 10
+    assert float(np.median(open_nn)) > float(np.median(corr_nn))
+
+    # 3. Verify non-ML fallback (use_ml_segmentation=False, e.g. bridge default) also uses Poisson-disk without 0.05m clumps
+    no_ml = graph_extractor.extract_graph(
+        os.path.join(WS_ROOT, "maps", "yaml", "my_room_map.yaml"),
+        output_json=str(tmp_path / "my_room_no_ml_poisson.json"),
+        output_vis=str(tmp_path / "my_room_no_ml_poisson.png"),
+        sync_default=False,
+        use_ml_segmentation=False,
+    )
+    assert no_ml["ok"] is True
+    assert no_ml["metrics"]["connected_components"] == 1
+    assert no_ml["metrics"]["density_multiplier"] >= 2.0
+    no_ml_coords = np.array([[n["x"], n["y"]] for n in no_ml["nodes"]], dtype=np.float64)
+    no_ml_dd, _ = KDTree(no_ml_coords).query(no_ml_coords, k=2)
+    assert float(no_ml_dd[:, 1].min()) >= 0.149
 
 
 # ── Test 4: RouteRunner Congestion-Aware Dijkstra Ablation & Online Decay ────

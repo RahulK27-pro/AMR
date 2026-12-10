@@ -127,7 +127,7 @@ def test_bt_manager_has_no_cmd_vel_publisher_or_recovery_classes(monkeypatch, tm
 
 @pytest.mark.parametrize(
     "state",
-    ["NAVIGATING", "YIELDING", "PLANNING", "DETOURING", "RE_ROUTING", "RECOVERY"],
+    ["NAVIGATING", "YIELDING", "PLANNING", "DETOURING", "RE_ROUTING", "RECOVERY", "RECOVERING"],
 )
 def test_execute_mppi_navigation_running_states(state):
     """Verify active autonomous navigation states keep ExecuteMPPINavigation RUNNING."""
@@ -169,15 +169,14 @@ def test_execute_mppi_navigation_aborts_cleanly_on_faults(fault_state):
     assert fault_state in fake_node.logs["error"][0]
 
 
-@pytest.mark.parametrize("stop_state", ["CANCELLED", "PREEMPTED"])
-def test_execute_mppi_navigation_clears_goals_on_cancelled_or_preempted(stop_state):
-    """Verify CANCELLED and PREEMPTED clear active goals and return SUCCESS."""
+def test_execute_mppi_navigation_clears_goals_on_cancelled():
+    """Verify CANCELLED clears active goals and goal_queue and returns SUCCESS."""
     fake_node = _make_fake_node()
     bb = bt_mod.SimpleBlackboard()
     bb.set("current_goal", (1.0, 2.0))
     bb.set("goal_queue", [(3.0, 4.0)])
     bb.set("awaiting_start_until", 15.0)
-    bb.set("mission_status", stop_state)
+    bb.set("mission_status", "CANCELLED")
 
     beh = bt_mod.ExecuteMPPINavigation("Execute_MPPI_Nav", fake_node, bb)
     status = beh.update()
@@ -186,6 +185,42 @@ def test_execute_mppi_navigation_clears_goals_on_cancelled_or_preempted(stop_sta
     assert bb.get("current_goal") is None
     assert bb.get("goal_queue") == []
     assert bb.get("awaiting_start_until") == 0.0
+
+
+def test_execute_mppi_navigation_preserves_goal_queue_on_transient_preempted():
+    """Verify transient PREEMPTED during multi-goal handoff does NOT wipe remaining goal_queue."""
+    fake_node = _make_fake_node(now_sec=10.0)
+    bb = bt_mod.SimpleBlackboard()
+    bb.set("current_goal", (1.0, 2.0))
+    bb.set("goal_queue", [(3.0, 4.0), (5.0, 6.0)])
+    bb.set("awaiting_start_until", 11.5)
+    bb.set("mission_status", "PREEMPTED")
+
+    beh = bt_mod.ExecuteMPPINavigation("Execute_MPPI_Nav", fake_node, bb)
+    status = beh.update()
+
+    assert status in (py_trees.common.Status.RUNNING, py_trees.common.Status.SUCCESS)
+    assert bb.get("goal_queue") == [(3.0, 4.0), (5.0, 6.0)]
+
+
+def test_bt_manager_agv_state_ignores_transient_preempted_during_handoff(monkeypatch, tmp_path):
+    """Verify BTManagerNode ignores transient PREEMPTED while awaiting next goal start."""
+    bt_node = _create_bt_node(monkeypatch, tmp_path)
+    try:
+        bt_node.blackboard.set("current_goal", (1.0, 2.0))
+        bt_node.blackboard.set("goal_queue", [(3.0, 4.0)])
+        bt_node.blackboard.set("mission_status", "IDLE")
+        now_sec = bt_node.get_clock().now().nanoseconds / 1e9
+        bt_node.blackboard.set("awaiting_start_until", now_sec + 1.5)
+
+        bt_node.agv_state_cb(String(data="PREEMPTED"))
+        assert bt_node.blackboard.get("goal_queue") == [(3.0, 4.0)]
+
+        status = bt_mod.ExecuteMPPINavigation("Execute_MPPI_Nav", bt_node, bt_node.blackboard).update()
+        assert status in (py_trees.common.Status.RUNNING, py_trees.common.Status.SUCCESS)
+        assert bt_node.blackboard.get("goal_queue") == [(3.0, 4.0)]
+    finally:
+        bt_node.destroy_node()
 
 
 @pytest.mark.parametrize("done_state", ["ARRIVED", "MISSION_COMPLETE"])
@@ -255,7 +290,7 @@ def test_bt_manager_callbacks_and_empty_sequence_cancel(monkeypatch, tmp_path):
         assert bt_node.blackboard.get("awaiting_start_until") == 0.0
 
         bt_node.agv_state_cb(String(data="preempted"))
-        assert bt_node.blackboard.get("mission_status") == "PREEMPTED"
+        assert bt_node.blackboard.get("mission_status") == "ARRIVED"
 
         # 5. /motor_fault latches MOTOR_STALL and /agv_state MOTOR_STALL remains clean
         fault_payload = {
@@ -296,3 +331,49 @@ def test_plan_topological_path_resets_stale_arrived_status_on_next_goal():
     assert bb.get("mission_status") == "IDLE"
     assert exec_beh.update() == py_trees.common.Status.RUNNING
     assert bb.get("current_goal") == (2.0, 3.0)
+
+
+def test_route_runner_use_bt_coordinator_prevents_dual_goal_sequence(monkeypatch):
+    """Verify RouteRunner defaults use_bt_coordinator=False and ignores /goal_sequence when True."""
+    from agv_navigation import route_runner as rr_mod
+
+    ws_root = os.path.abspath(os.path.join(PKG_SRC, "..", ".."))
+    monkeypatch.setenv("AMR_WS", ws_root)
+
+    # 1. Default use_bt_coordinator must be False
+    rr_default = rr_mod.RouteRunner()
+    try:
+        assert rr_default.has_parameter("use_bt_coordinator")
+        assert rr_default.get_parameter("use_bt_coordinator").value is False
+    finally:
+        rr_default.destroy_node()
+
+    # 2. When use_bt_coordinator=True, RouteRunner ignores /goal_sequence so BTManager owns dispatch
+    orig_declare = rr_mod.RouteRunner.declare_parameter
+
+    def _declare_with_bt_true(self, name, value=None, *args, **kwargs):
+        if name == "use_bt_coordinator":
+            value = True
+        return orig_declare(self, name, value, *args, **kwargs)
+
+    monkeypatch.setattr(rr_mod.RouteRunner, "declare_parameter", _declare_with_bt_true)
+    rr_bt = rr_mod.RouteRunner()
+    try:
+        assert rr_bt.get_parameter("use_bt_coordinator").value is True
+        rr_bt.state = "IDLE"
+        rr_bt.odom_ready = True
+        rr_bt.goal_queue = []
+        rr_bt.path_plan = []
+        states_pub = []
+        rr_bt.agv_state_pub = SimpleNamespace(publish=lambda m: states_pub.append(m.data))
+
+        node_ids = list(rr_bt.map_data.keys())[:2]
+        assert len(node_ids) >= 1
+        rr_bt.sequence_callback(String(data=json.dumps(node_ids)))
+
+        assert rr_bt.state == "IDLE"
+        assert rr_bt.goal_queue == []
+        assert rr_bt.path_plan == []
+        assert states_pub == []
+    finally:
+        rr_bt.destroy_node()

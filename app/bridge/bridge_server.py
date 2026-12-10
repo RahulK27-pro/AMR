@@ -26,6 +26,7 @@ Run (after sourcing ROS 2 workspace):
 
 import argparse
 import asyncio
+import atexit
 import base64
 import io
 import json
@@ -34,6 +35,7 @@ import os
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -49,7 +51,55 @@ from typing import List, Optional, Tuple, Dict, Any
 logger = logging.getLogger("amr_bridge")
 logging.basicConfig(level=logging.INFO)
 
-_WS_EARLY = Path(os.environ.get("AMR_WS", Path.home() / "AMR" / "AMR-main"))
+
+def _resolve_workspace_root() -> Path:
+    env_ws = os.environ.get("AMR_WS", "").strip()
+    if env_ws:
+        return Path(env_ws).expanduser()
+    repo_root = Path(__file__).resolve().parents[2]
+    if (repo_root / "src").is_dir():
+        return repo_root
+    return Path.home() / "AMR" / "AMR-main"
+
+
+_WS_EARLY = _resolve_workspace_root()
+
+
+def _is_loopback_ip(ip_str: Optional[str]) -> bool:
+    raw = (ip_str or "").strip().lower()
+    if not raw or raw in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+        return True
+    return raw.startswith("127.")
+
+
+def _get_local_host_ips() -> set:
+    ips = {"127.0.0.1", "localhost", "::1"}
+    try:
+        res = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=1.0)
+        if res.returncode == 0:
+            for tok in res.stdout.split():
+                t = tok.strip()
+                if t:
+                    ips.add(t)
+    except Exception:
+        pass
+    try:
+        hostname = socket.gethostname()
+        if hostname:
+            ips.add(hostname.lower())
+    except Exception:
+        pass
+    return ips
+
+
+_LOCAL_HOST_IPS = _get_local_host_ips()
+
+
+def _is_local_pi(pi_ip: Optional[str]) -> bool:
+    raw = (pi_ip or "").strip().lower()
+    if _is_loopback_ip(raw):
+        return True
+    return raw in _LOCAL_HOST_IPS
 
 
 def _parse_runtime_args():
@@ -66,7 +116,23 @@ def _parse_runtime_args():
     return mode, pi_ip
 
 
+def _parse_bridge_port() -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--port", type=int, default=None)
+    known, _ = parser.parse_known_args()
+    raw = known.port if known.port is not None else os.environ.get("AMR_BRIDGE_PORT", "8000")
+    try:
+        port = int(raw)
+        if 1 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    return 8000
+
+
 def _detect_local_ip_for_peer(peer_ip: str) -> str:
+    if _is_loopback_ip(peer_ip):
+        return ""
     try:
         res = subprocess.run(
             ["ip", "route", "get", peer_ip],
@@ -76,21 +142,33 @@ def _detect_local_ip_for_peer(peer_ip: str) -> str:
             tokens = res.stdout.split()
             for idx, tok in enumerate(tokens):
                 if tok == "src" and idx + 1 < len(tokens):
-                    return tokens[idx + 1]
+                    candidate = tokens[idx + 1]
+                    if not _is_loopback_ip(candidate):
+                        return candidate
     except Exception:
         pass
     try:
         res = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=1.5)
         if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip().split()[0]
+            for tok in res.stdout.strip().split():
+                if not _is_loopback_ip(tok):
+                    return tok
     except Exception:
         pass
     return ""
 
 
 def _write_cyclonedds_xml(ws_root: Path, pi_ip: str) -> Path:
-    local_ip = _detect_local_ip_for_peer(pi_ip)
-    net_iface_xml = f'<NetworkInterface address="{local_ip}"/>' if local_ip else '<NetworkInterface autodetermine="true"/>'
+    is_loopback = _is_loopback_ip(pi_ip)
+    local_ip = "" if is_loopback else _detect_local_ip_for_peer(pi_ip)
+    if local_ip and not _is_loopback_ip(local_ip):
+        net_iface_xml = f'<NetworkInterface address="{local_ip}"/>'
+    else:
+        net_iface_xml = '<NetworkInterface autodetermine="true"/>'
+    peer_lines = ['        <Peer Address="127.0.0.1"/>']
+    if not is_loopback and pi_ip:
+        peer_lines.append(f'        <Peer Address="{pi_ip}"/>')
+    peers_xml = "\n".join(peer_lines)
     xml_path = ws_root / "config" / "cyclonedds.xml"
     xml_path.parent.mkdir(parents=True, exist_ok=True)
     xml_body = (
@@ -104,8 +182,7 @@ def _write_cyclonedds_xml(ws_root: Path, pi_ip: str) -> Path:
         '    </General>\n'
         '    <Discovery>\n'
         '      <Peers>\n'
-        '        <Peer Address="127.0.0.1"/>\n'
-        f'        <Peer Address="{pi_ip}"/>\n'
+        f'{peers_xml}\n'
         '      </Peers>\n'
         '    </Discovery>\n'
         '  </Domain>\n'
@@ -123,23 +200,30 @@ def _configure_dds_environment(mode: str, pi_ip: str):
     os.environ["RMW_IMPLEMENTATION"] = os.environ.get("RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp")
     if mode == "hardware":
         os.environ.pop("ROS_LOCALHOST_ONLY", None)
-        try:
-            xml_path = _write_cyclonedds_xml(_WS_EARLY, pi_ip)
-            os.environ["CYCLONEDDS_URI"] = f"file://{xml_path}"
-        except Exception as e:
-            logger.warning(f"[bridge] Failed to write cyclonedds.xml: {e}")
+        if _is_local_pi(pi_ip):
+            os.environ.pop("CYCLONEDDS_URI", None)
+        else:
+            try:
+                xml_path = _write_cyclonedds_xml(_WS_EARLY, pi_ip)
+                os.environ["CYCLONEDDS_URI"] = f"file://{xml_path}"
+            except Exception as e:
+                logger.warning(f"[bridge] Failed to write cyclonedds.xml: {e}")
     else:
         os.environ["ROS_LOCALHOST_ONLY"] = "1"
         os.environ.pop("CYCLONEDDS_URI", None)
 
 
 AMR_MODE, AMR_PI_IP = _parse_runtime_args()
+AMR_BRIDGE_PORT = _parse_bridge_port()
+os.environ["AMR_BRIDGE_PORT"] = str(AMR_BRIDGE_PORT)
 AMR_PI_USER = os.environ.get("AMR_PI_USER", "amr").strip() or "amr"
 AMR_PI_DIR = os.environ.get("AMR_PI_DIR", "~/AMR").strip() or "~/AMR"
-_configure_dds_environment(AMR_MODE, AMR_PI_IP)
+if "PYTEST_CURRENT_TEST" not in os.environ:
+    _configure_dds_environment(AMR_MODE, AMR_PI_IP)
 _PENDING_REEXEC: Optional[Tuple[str, str]] = None
 _UVICORN_SERVER: Optional[Any] = None
 _SHUTDOWN_FLAG = threading.Event()
+_SPAWNED_GUI_PROCS: List[subprocess.Popen] = []
 
 
 from PIL import Image, ImageDraw
@@ -165,7 +249,7 @@ except ImportError:
     _CANCEL_GOAL_AVAILABLE = False
 
 # Ensure local install packages (like explore_lite_msgs) are on sys.path
-_WS_BOOTSTRAP = Path(os.environ.get("AMR_WS", Path.home() / "AMR" / "AMR-main"))
+_WS_BOOTSTRAP = _WS_EARLY
 _py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
 _explore_site = _WS_BOOTSTRAP / "install" / "explore_lite_msgs" / "lib" / _py_ver / "site-packages"
 if _explore_site.exists() and str(_explore_site) not in sys.path:
@@ -201,7 +285,7 @@ import uvicorn
 # ---------------------------------------------------------------------------
 # Config — unified map paths (simulation + hardware coexistence)
 # ---------------------------------------------------------------------------
-_WORKSPACE_ROOT = Path(os.environ.get("AMR_WS", Path.home() / "AMR" / "AMR-main"))
+_WORKSPACE_ROOT = _WS_EARLY
 _SIM_MAPS_DIR   = _WORKSPACE_ROOT / "src" / "agv_description" / "maps"
 _HW_MAPS_DIR    = _WORKSPACE_ROOT / "maps"
 _APP_MAPS_DIR   = _WORKSPACE_ROOT / "app" / "src" / "agv_description" / "maps"
@@ -1279,6 +1363,12 @@ class PiRemoteManager:
         self.clock_skew_ms: Optional[float] = None
         self.clock_sync_warning: Optional[str] = None
         self._refresh_inflight = False
+        self._local_proc: Optional[subprocess.Popen] = None
+        self._local_log = None
+
+    @staticmethod
+    def _is_local_pi(pi_ip: Optional[str]) -> bool:
+        return _is_local_pi(pi_ip)
 
     def _remote_dir_expr(self) -> str:
         raw = self.pi_dir.strip()
@@ -1319,6 +1409,49 @@ class PiRemoteManager:
         now = time.time()
         with self.lock:
             if not force and (now - self.last_check_time) < 3.5:
+                return self._snapshot_locked(target_ip)
+
+        if self._is_local_pi(target_ip):
+            pid_file = _WORKSPACE_ROOT / "logs" / "pi_hardware.pid"
+            managed_pid: Optional[int] = None
+            if pid_file.is_file():
+                try:
+                    mp_val = int(pid_file.read_text(encoding="utf-8").strip())
+                    os.kill(mp_val, 0)
+                    managed_pid = mp_val
+                except Exception:
+                    managed_pid = None
+            pids: List[str] = []
+            try:
+                pg = subprocess.run(
+                    ['pgrep', '-f', self._PROC_PGREP_PATTERN],
+                    capture_output=True, text=True, timeout=2.0
+                )
+                if pg.returncode == 0 and pg.stdout.strip():
+                    pids = [p.strip() for p in pg.stdout.splitlines() if p.strip().isdigit()]
+            except Exception:
+                pass
+            script_ok = (
+                os.access(_WORKSPACE_ROOT / "scripts" / "hardware" / "start_hardware.sh", os.X_OK)
+                or os.access(_WORKSPACE_ROOT / "start_hardware.sh", os.X_OK)
+            )
+            with self.lock:
+                self.last_check_time = time.time()
+                self.reachable = True
+                self.ssh_ready = True
+                self.pids = pids
+                self.managed_pid = managed_pid
+                self.remote_running = bool(pids or managed_pid)
+                if not script_ok:
+                    self.last_error = f"start_hardware.sh not found or not executable in {_WORKSPACE_ROOT}/scripts/hardware."
+                elif self.last_error and ('ssh' in self.last_error.lower() or 'start_hardware.sh' in self.last_error.lower()):
+                    self.last_error = None
+                if self.remote_running:
+                    if self.state != 'STARTING':
+                        self.state = 'RUNNING'
+                elif self.state in ('RUNNING', 'STOPPING'):
+                    self.state = 'STOPPED'
+                    self.start_time = None
                 return self._snapshot_locked(target_ip)
 
         dir_expr = self._remote_dir_expr()
@@ -1461,6 +1594,13 @@ class PiRemoteManager:
 
     def sync_clock(self, pi_ip: Optional[str] = None, max_skew_ms: float = 50.0) -> bool:
         target_ip = (pi_ip or AMR_PI_IP).strip()
+        if self._is_local_pi(target_ip):
+            with self.lock:
+                self.clock_synced = True
+                self.clock_skew_ms = 0.0
+                self.clock_sync_warning = None
+                self.clock_sync_at = time.time()
+            return True
         try:
             pre = self._measure_clock_offset_ms(target_ip)
             half_rtt_s = (pre[1] / 2000.0) if pre is not None else 0.0
@@ -1506,6 +1646,12 @@ class PiRemoteManager:
         """Stop any remote Pi slam_toolbox / static map->odom publisher so laptop SLAM owns map->odom."""
         target_ip = (pi_ip or AMR_PI_IP).strip()
         try:
+            if self._is_local_pi(target_ip):
+                subprocess.run(
+                    ['pkill', '-INT', '-f', r'[s]lam_toolbox|[a]sync_slam_toolbox_node|[s]tatic_transform_publisher.*map.*odom'],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0
+                )
+                return True
             cmd = "pkill -INT -f '[s]lam_toolbox|[a]sync_slam_toolbox_node|[s]tatic_transform_publisher.*map.*odom' 2>/dev/null || true"
             res = self._run_ssh(target_ip, cmd, timeout=4.0)
             return res.returncode == 0
@@ -1513,11 +1659,26 @@ class PiRemoteManager:
             return False
 
     def sync_maps_to_pi(self, file_paths: List[Path], pi_ip: Optional[str] = None) -> dict:
-        """Copy saved map/graph/place artifacts to amr@<PI_IP>:~/AMR/maps/{yaml,pgm,png,json}/ via SSH/SCP."""
+        """Copy saved map/graph/place artifacts to amr@<PI_IP>:~/AMR/maps/{yaml,pgm,png,json}/ via SSH/SCP (or locally)."""
         target_ip = (pi_ip or AMR_PI_IP).strip()
         existing = [Path(p) for p in file_paths if p and Path(p).is_file()]
         if not existing:
             return {'ok': True, 'count': 0}
+
+        if self._is_local_pi(target_ip):
+            try:
+                copied = 0
+                for p in existing:
+                    sub = p.parent.name if p.parent.name in ('yaml', 'pgm', 'png', 'json') else _FORMAT_SUBDIRS.get(p.suffix.lower(), '')
+                    dest_dir = (_HW_MAPS_DIR / sub) if sub else _HW_MAPS_DIR
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    dest_file = dest_dir / p.name
+                    if p.resolve() != dest_file.resolve():
+                        shutil.copy2(p, dest_file)
+                    copied += 1
+                return {'ok': True, 'count': copied, 'local': True}
+            except Exception as e:
+                return {'ok': False, 'error': str(e)}
 
         grouped: Dict[str, List[str]] = {}
         for p in existing:
@@ -1550,6 +1711,16 @@ class PiRemoteManager:
     def get_logs(self, pi_ip: Optional[str] = None, lines: int = 50) -> dict:
         target_ip = (pi_ip or AMR_PI_IP).strip()
         safe_lines = max(5, min(int(lines), 300))
+        if self._is_local_pi(target_ip):
+            log_path = _WORKSPACE_ROOT / "logs" / "pi_hardware_latest.log"
+            try:
+                if log_path.is_file():
+                    with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
+                        tail_lines = f.readlines()[-safe_lines:]
+                    return {'ok': True, 'pi_ip': target_ip, 'logs': "".join(tail_lines)}
+                return {'ok': True, 'pi_ip': target_ip, 'logs': '(no pi_hardware_latest.log found yet)'}
+            except Exception as e:
+                return {'ok': False, 'error': str(e), 'logs': ''}
         dir_expr = self._remote_dir_expr()
         cmd = (
             f'LOG_FILE={dir_expr}/logs/pi_hardware_latest.log; '
@@ -1579,6 +1750,80 @@ class PiRemoteManager:
                 'message': f"Pi hardware stack is already running on {target_ip}.",
                 **self.check_status(target_ip, force=True),
             }
+
+        if self._is_local_pi(target_ip):
+            start_script = _WORKSPACE_ROOT / "scripts" / "hardware" / "start_hardware.sh"
+            if not os.access(start_script, os.X_OK):
+                alt_script = _WORKSPACE_ROOT / "start_hardware.sh"
+                start_script = alt_script if os.access(alt_script, os.X_OK) else start_script
+            if not os.access(start_script, os.X_OK):
+                err = f"start_hardware.sh not found or not executable in {_WORKSPACE_ROOT}/scripts/hardware."
+                with self.lock:
+                    self.state = 'ERROR'
+                    self.last_error = err
+                return {'ok': False, 'error': err, **self._snapshot_locked(target_ip)}
+
+            log_dir = _WORKSPACE_ROOT / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            pid_file = log_dir / "pi_hardware.pid"
+            log_file = log_dir / "pi_hardware_latest.log"
+            try:
+                if pid_file.exists():
+                    pid_file.unlink()
+            except Exception:
+                pass
+
+            with self.lock:
+                self.state = 'STARTING'
+                self.start_time = time.time()
+                self.last_error = None
+
+            logger.info(f"[PiRemoteManager] Starting local {start_script} (pi_ip={target_ip})...")
+            try:
+                if self._local_log:
+                    try:
+                        self._local_log.close()
+                    except Exception:
+                        pass
+                self._local_log = open(log_file, 'w', encoding='utf-8')
+                sub_env = os.environ.copy()
+                sub_env.pop('ROS_LOCALHOST_ONLY', None)
+                sub_env.pop('CYCLONEDDS_URI', None)
+                sub_env['ROS_DOMAIN_ID'] = '7'
+                self._local_proc = subprocess.Popen(
+                    ['/bin/bash', str(start_script)],
+                    cwd=str(_WORKSPACE_ROOT),
+                    preexec_fn=os.setsid,
+                    stdin=subprocess.DEVNULL,
+                    stdout=self._local_log,
+                    stderr=subprocess.STDOUT,
+                    env=sub_env,
+                )
+                pid_file.write_text(str(self._local_proc.pid), encoding='utf-8')
+                time.sleep(0.9)
+                if self._local_proc.poll() is not None:
+                    tail = SystemLaunchManager._tail_log(str(log_file), max_lines=15)
+                    with self.lock:
+                        self.state = 'ERROR'
+                        self.last_error = f"Local start_hardware.sh exited early: {tail}"
+                        return {'ok': False, 'error': self.last_error, **self._snapshot_locked(target_ip)}
+                with self.lock:
+                    self.managed_pid = self._local_proc.pid
+                    self.remote_running = True
+                    self.state = 'STARTING'
+                    self.last_check_time = time.time()
+                    return {
+                        'ok': True,
+                        'already_running': False,
+                        'local': True,
+                        'message': f"Launched local {start_script.name}. Calibrating IMU & LiDAR...",
+                        **self._snapshot_locked(target_ip),
+                    }
+            except Exception as e:
+                with self.lock:
+                    self.state = 'ERROR'
+                    self.last_error = f"Failed launching local start_hardware.sh: {e}"
+                    return {'ok': False, 'error': self.last_error, **self._snapshot_locked(target_ip)}
 
         laptop_ip = _detect_local_ip_for_peer(target_ip)
         arg_str = shlex.quote(laptop_ip) if laptop_ip else ""
@@ -1654,6 +1899,72 @@ class PiRemoteManager:
                 n.publish_cmd_vel(0.0, 0.0)
             except Exception:
                 pass
+
+        if self._is_local_pi(target_ip):
+            pid_file = _WORKSPACE_ROOT / "logs" / "pi_hardware.pid"
+            proc = self._local_proc
+            self._local_proc = None
+            mp_val: Optional[int] = None
+            if pid_file.is_file():
+                try:
+                    mp_val = int(pid_file.read_text(encoding='utf-8').strip())
+                except Exception:
+                    mp_val = None
+            if proc and proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+                except Exception:
+                    pass
+            elif mp_val:
+                try:
+                    os.killpg(mp_val, signal.SIGINT)
+                except Exception:
+                    try:
+                        os.kill(mp_val, signal.SIGINT)
+                    except Exception:
+                        pass
+            try:
+                subprocess.run(['pkill', '-INT', '-f', self._STOP_PGREP_PATTERN], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(5):
+                    chk = subprocess.run(['pgrep', '-f', self._STOP_PGREP_PATTERN], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if chk.returncode != 0:
+                        break
+                    time.sleep(0.4)
+                chk = subprocess.run(['pgrep', '-f', self._STOP_PGREP_PATTERN], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if chk.returncode == 0:
+                    subprocess.run(['pkill', '-TERM', '-f', self._STOP_PGREP_PATTERN], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    time.sleep(0.6)
+                chk = subprocess.run(['pgrep', '-f', self._STOP_PGREP_PATTERN], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if chk.returncode == 0:
+                    subprocess.run(['pkill', '-KILL', '-f', self._STOP_PGREP_PATTERN], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+            if self._local_log:
+                try:
+                    self._local_log.close()
+                except Exception:
+                    pass
+                self._local_log = None
+            try:
+                if pid_file.exists():
+                    pid_file.unlink()
+            except Exception:
+                pass
+            with self.lock:
+                self.state = 'STOPPED'
+                self.remote_running = False
+                self.managed_pid = None
+                self.pids = []
+                self.start_time = None
+                self.last_error = None
+                self.last_check_time = time.time()
+                logger.info(f"[PiRemoteManager] Stopped local Pi hardware stack ({target_ip}).")
+                return {
+                    'ok': True,
+                    'local': True,
+                    'message': f"Stopped local Pi hardware stack ({target_ip}).",
+                    **self._snapshot_locked(target_ip),
+                }
 
         dir_expr = self._remote_dir_expr()
         stop_script = (
@@ -1752,6 +2063,12 @@ def _ensure_pi_sensors_ready(
         return ok, err
 
     if not auto_start_pi:
+        if _is_local_pi(AMR_PI_IP):
+            return (
+                False,
+                "Local Pi sensors (/scan, /odometry/filtered) not detected. "
+                "Start './scripts/hardware/start_hardware.sh' (or enable Auto-Start Pi)."
+            )
         return (
             False,
             f"Pi sensors (/scan, /odometry/filtered) not detected from {AMR_PI_IP}. "
@@ -1759,10 +2076,13 @@ def _ensure_pi_sensors_ready(
         )
 
     if status_cb:
-        status_cb(
-            f'Starting ./start_hardware.sh on Pi ({AMR_PI_IP}) via SSH — '
-            f'keep robot stationary for IMU calibration...'
-        )
+        if _is_local_pi(AMR_PI_IP):
+            status_cb('Starting local ./start_hardware.sh — keep robot stationary for IMU calibration...')
+        else:
+            status_cb(
+                f'Starting ./start_hardware.sh on Pi ({AMR_PI_IP}) via SSH — '
+                f'keep robot stationary for IMU calibration...'
+            )
     pi_res = pi_remote_mgr.start_hardware(AMR_PI_IP)
     if not pi_res.get('ok'):
         return False, pi_res.get('error') or f"Failed to start hardware on Pi {AMR_PI_IP}"
@@ -1982,7 +2302,10 @@ class SystemLaunchManager:
                 if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
                     return
                 self.stage = 2
-                self.stage_text = f'2/3 Syncing Pi clock & launching hardware navigation ({map_name})...'
+                if _is_local_pi(AMR_PI_IP):
+                    self.stage_text = f'2/3 Clearing local SLAM TF & launching hardware navigation ({map_name})...'
+                else:
+                    self.stage_text = f'2/3 Syncing Pi clock & launching hardware navigation ({map_name})...'
 
             pi_remote_mgr.clear_remote_slam_tf(AMR_PI_IP)
             pi_remote_mgr.sync_clock(AMR_PI_IP)
@@ -2178,6 +2501,7 @@ class SystemLaunchManager:
 
             flags = ml_flags or {}
             use_bt = bool(flags.get('use_bt', False))
+            bt_flag = 'true' if use_bt else 'false'
             ml_perc_flag = 'true' if flags.get('enable_ml_perception', False) else 'false'
             ml_drift_flag = 'true' if flags.get('enable_ml_drift', False) else 'false'
             ml_tuner_flag = 'true' if flags.get('enable_rl_mppi_tuner', False) else 'false'
@@ -2188,6 +2512,7 @@ class SystemLaunchManager:
                 f"source /opt/ros/jazzy/setup.bash && "
                 f"source {self.ws_root}/install/setup.bash && "
                 f"ros2 run agv_navigation route_runner --ros-args -p map_name:={map_name} -p use_sim_time:=true "
+                f"-p use_bt_coordinator:={bt_flag} "
                 f"-p enable_ml_perception:={ml_perc_flag} "
                 f"-p enable_ml_drift:={ml_drift_flag} "
                 f"-p enable_rl_mppi_tuner:={ml_tuner_flag} "
@@ -2316,7 +2641,11 @@ class SystemLaunchManager:
         pi_stop_res = None
         if should_stop_pi:
             with self.lock:
-                self.stage_text = 'Stopping Raspberry Pi hardware stack via SSH...'
+                self.stage_text = (
+                    'Stopping local Pi hardware stack...'
+                    if _is_local_pi(AMR_PI_IP)
+                    else 'Stopping Raspberry Pi hardware stack via SSH...'
+                )
             pi_stop_res = pi_remote_mgr.stop_hardware(AMR_PI_IP)
 
         with self.lock:
@@ -2488,10 +2817,15 @@ class AmrBridgeNode(Node):
             pass
 
         # --- Publishers ---
+        init_pose_qos = QoSProfile(
+            depth=1,
+            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+            reliability=QoSReliabilityPolicy.RELIABLE,
+        )
         self.cmd_pub          = self.create_publisher(Twist,                      '/cmd_vel',       10)
         self.goal_pub         = self.create_publisher(PoseStamped,                '/goal_pose',     10)
         self.estop_pub        = self.create_publisher(Bool,                       '/agv_estop',     10)
-        self.init_pose_pub    = self.create_publisher(PoseWithCovarianceStamped,  '/initialpose',   10)
+        self.init_pose_pub    = self.create_publisher(PoseWithCovarianceStamped,  '/initialpose',   init_pose_qos)
         self.seq_pub          = self.create_publisher(String,                     '/goal_sequence', 10)
         self.obstacle_cmd_pub = self.create_publisher(Twist,                      '/dynamic_obstacle/cmd_vel', 10)
         self.explore_resume_pub = self.create_publisher(Bool,                     '/explore/resume', 10)
@@ -2523,9 +2857,12 @@ class AmrBridgeNode(Node):
 
         # Exploration status & frontiers subscriptions
         if _EXPLORE_MSGS_AVAILABLE:
-            self.create_subscription(
-                ExploreStatus, '/explore/status', self._explore_status_cb, explore_status_qos
-            )
+            try:
+                self.create_subscription(
+                    ExploreStatus, '/explore/status', self._explore_status_cb, explore_status_qos
+                )
+            except Exception as e:
+                logger.debug(f"[bridge] Skipping /explore/status subscription (typesupport unavailable): {e}")
         if _MARKER_MSGS_AVAILABLE:
             self.create_subscription(
                 MarkerArray, '/explore/frontiers', self._explore_frontiers_cb, 10
@@ -2777,30 +3114,38 @@ class AmrBridgeNode(Node):
         self.nav_state = msg.data
         if msg.data == 'ESTOP':
             self._estop_latched = True
-        elif self._estop_latched and msg.data in ('IDLE', 'PLANNING', 'NAVIGATING'):
+        elif self._estop_latched and msg.data in ('IDLE', 'ARRIVED', 'PLANNING', 'NAVIGATING'):
             self._estop_latched = False
-        if msg.data == 'IDLE' and not self.active_place_nav:
+        if msg.data in ('IDLE', 'ARRIVED') and not self.active_place_nav:
             self.path_waypoints = []
         if self.active_place_nav:
             self.active_place_nav['nav_state'] = msg.data
-            if msg.data in ('WHEEL_SLIP', 'MAP_MISMATCH', 'ESTOP', 'MOTOR_STALL'):
+            cur_stop = int(self.active_place_nav.get('current_stop') or 1)
+            tot_stops = int(self.active_place_nav.get('total_stops') or 1)
+            is_seq = bool(self.active_place_nav.get('sequence'))
+            if msg.data in ('WHEEL_SLIP', 'MAP_MISMATCH', 'ESTOP', 'MOTOR_STALL', 'OBSTACLE_BLOCKED'):
                 self.active_place_nav['status'] = msg.data
-            elif msg.data == 'IDLE' and self.active_place_nav.get('status') in (
-                'NAVIGATING', 'PLANNING', 'YIELDING', 'RECOVERY', 'DETOURING', 'RE_ROUTING'
-            ):
-                tx = self.active_place_nav.get('target_x')
-                ty = self.active_place_nav.get('target_y')
-                cur_stop = int(self.active_place_nav.get('current_stop') or 1)
-                tot_stops = int(self.active_place_nav.get('total_stops') or 1)
-                is_seq = bool(self.active_place_nav.get('sequence'))
-                if tx is not None and ty is not None:
-                    d = math.hypot(self.pose['x'] - tx, self.pose['y'] - ty)
-                    if d < 0.6 and (not is_seq or cur_stop >= tot_stops):
-                        self.active_place_nav['status'] = 'ARRIVED'
-                    elif d >= 0.6:
+            elif msg.data == 'ARRIVED':
+                if not is_seq or cur_stop >= tot_stops:
+                    self.active_place_nav['status'] = 'ARRIVED'
+                    self.path_waypoints = []
+            elif msg.data == 'IDLE':
+                if self.active_place_nav.get('status') in (
+                    'NAVIGATING', 'PLANNING', 'YIELDING', 'RECOVERY', 'RECOVERING', 'DETOURING', 'RE_ROUTING'
+                ):
+                    tx = self.active_place_nav.get('target_x')
+                    ty = self.active_place_nav.get('target_y')
+                    if tx is not None and ty is not None:
+                        d = math.hypot(self.pose['x'] - tx, self.pose['y'] - ty)
+                        if d < 0.6 and (not is_seq or cur_stop >= tot_stops):
+                            self.active_place_nav['status'] = 'ARRIVED'
+                        elif d >= 0.6:
+                            self.active_place_nav['status'] = 'FAILED'
+                    else:
                         self.active_place_nav['status'] = 'FAILED'
-                else:
-                    self.active_place_nav['status'] = 'FAILED'
+                    self.path_waypoints = []
+                elif self.active_place_nav.get('status') == 'ARRIVED':
+                    self.path_waypoints = []
 
     def _loc_status_cb(self, msg):
         try:
@@ -3031,10 +3376,15 @@ class AmrBridgeNode(Node):
     def publish_estop(self, active: bool):
         self._estop_latched = bool(active)
         b = Bool()
-        b.data = active
+        b.data = bool(active)
         self.estop_pub.publish(b)
         if active:
             self.nav_state = 'ESTOP'
+            if self.active_place_nav and self.active_place_nav.get('status') not in (
+                'ARRIVED', 'COMPLETED', 'CANCELLED', 'FAILED'
+            ):
+                self.active_place_nav['nav_state'] = 'ESTOP'
+                self.active_place_nav['status'] = 'ESTOP'
             try:
                 self.cmd_pub.publish(Twist())
             except Exception:
@@ -3053,9 +3403,15 @@ class AmrBridgeNode(Node):
                 except Exception:
                     pass
         else:
+            self._estop_latched = False
             self.motor_fault = None
-            if self.nav_state in ('ESTOP', 'WHEEL_SLIP', 'MAP_MISMATCH', 'MOTOR_STALL'):
+            if self.nav_state in ('ESTOP', 'WHEEL_SLIP', 'MAP_MISMATCH', 'MOTOR_STALL', 'OBSTACLE_BLOCKED'):
                 self.nav_state = 'IDLE'
+            if self.active_place_nav and self.active_place_nav.get('status') in (
+                'ESTOP', 'WHEEL_SLIP', 'MAP_MISMATCH', 'MOTOR_STALL', 'OBSTACLE_BLOCKED'
+            ):
+                self.active_place_nav['nav_state'] = 'IDLE'
+                self.active_place_nav['status'] = 'CANCELLED'
 
     def publish_initial_pose(self, x: float, y: float, theta: float):
         msg = PoseWithCovarianceStamped()
@@ -3573,9 +3929,9 @@ class ExtractGraphRequest(BaseModel):
     robot_radius: float = 0.11
     safety_margin: float = 0.09
     search_radius: float = 2.0
-    step_corridor: float = 0.20
-    step_medium: float = 0.25
-    step_open: float = 0.35
+    step_corridor: float = 0.15
+    step_medium: float = 0.18
+    step_open: float = 0.30
     use_ml_segmentation: bool = False
     use_congestion_costs: bool = False
     congestion_weight: float = 1.0
@@ -3657,7 +4013,7 @@ async def post_mode(req: ModeSwitchRequest):
         return JSONResponse({'ok': False, 'error': f"Invalid mode '{req.mode}'. Expected 'sim' or 'hardware'."}, status_code=400)
 
     target_pi_ip = (req.pi_ip or AMR_PI_IP or '10.244.248.208').strip()
-    if target_mode == 'hardware' and not re.match(r'^\d{1,3}(\.\d{1,3}){3}$', target_pi_ip):
+    if target_mode == 'hardware' and not (_is_local_pi(target_pi_ip) or re.match(r'^\d{1,3}(\.\d{1,3}){3}$', target_pi_ip)):
         return JSONResponse({'ok': False, 'error': f"Invalid Pi IP address '{target_pi_ip}'."}, status_code=400)
 
     if target_mode == AMR_MODE and target_pi_ip == AMR_PI_IP:
@@ -4048,6 +4404,24 @@ async def post_extract_graph(req: ExtractGraphRequest = ExtractGraphRequest()):
     if not yaml_path or not yaml_path.exists():
         return JSONResponse({'error': f'Map YAML file not found for "{target_name}"'}, status_code=404)
 
+    existing_places: List[dict] = []
+    try:
+        existing_places_file = _find_map_file(target_name, ('_places.json',))
+        if existing_places_file and existing_places_file.exists():
+            with open(existing_places_file, 'r', encoding='utf-8') as pf:
+                pdata = json.load(pf)
+            if isinstance(pdata, list) and pdata:
+                existing_places = pdata
+        if not existing_places:
+            existing_graph_file = _find_map_file(target_name, ('_graph.json',))
+            if existing_graph_file and existing_graph_file.exists():
+                with open(existing_graph_file, 'r', encoding='utf-8') as gf:
+                    gdata = json.load(gf)
+                if isinstance(gdata, dict) and isinstance(gdata.get('places'), list) and gdata['places']:
+                    existing_places = gdata['places']
+    except Exception as e:
+        logger.warning(f"[bridge] Could not read existing places prior to graph extraction: {e}")
+
     try:
         report = await asyncio.to_thread(
             graph_extractor.extract_graph,
@@ -4068,6 +4442,31 @@ async def post_extract_graph(req: ExtractGraphRequest = ExtractGraphRequest()):
         json_p = Path(report['json_path'])
         vis_p = Path(report['vis_path']) if report.get('vis_path') else None
         places_p = json_p.parent / f"{report['map_name']}_places.json"
+        if not places_p.exists():
+            alt_places = _find_map_file(report['map_name'], ('_places.json',))
+            if alt_places and alt_places.exists():
+                places_p = alt_places
+
+        if existing_places:
+            report['places'] = existing_places
+            if json_p.exists():
+                try:
+                    with open(json_p, 'r', encoding='utf-8') as f:
+                        new_graph = json.load(f)
+                    if isinstance(new_graph, dict):
+                        new_graph['places'] = existing_places
+                        with open(json_p, 'w', encoding='utf-8') as f:
+                            json.dump(new_graph, f, indent=2)
+                except Exception as e:
+                    logger.warning(f"[bridge] Failed preserving places in {json_p}: {e}")
+            if not places_p.exists():
+                try:
+                    places_p.parent.mkdir(parents=True, exist_ok=True)
+                    with open(places_p, 'w', encoding='utf-8') as f:
+                        json.dump(existing_places, f, indent=2)
+                except Exception as e:
+                    logger.warning(f"[bridge] Failed writing preserved places to {places_p}: {e}")
+
         for sync_dir in _mode_sync_dirs():
             if sync_dir.exists() and json_p.exists():
                 dest_named = _target_in_map_dir(sync_dir, json_p.name)
@@ -4087,7 +4486,7 @@ async def post_extract_graph(req: ExtractGraphRequest = ExtractGraphRequest()):
                             print(f"[bridge] Note: Could not copy {places_p.name} to {sync_dir}: {e}")
 
         if AMR_MODE == 'hardware' and 'pi_remote_mgr' in globals():
-            sync_files = [p for p in (json_p, vis_p) if p and p.exists()]
+            sync_files = [p for p in (json_p, vis_p, places_p) if p and p.exists()]
             sync_res = await asyncio.to_thread(pi_remote_mgr.sync_maps_to_pi, sync_files, AMR_PI_IP)
             report['pi_synced'] = bool(sync_res.get('ok'))
             if not sync_res.get('ok'):
@@ -4974,6 +5373,7 @@ async def post_gui_launch(req: GuiLaunchRequest):
             stderr=subprocess.DEVNULL,
             preexec_fn=os.setsid
         )
+        _SPAWNED_GUI_PROCS.append(proc)
         return {'ok': True, 'pid': proc.pid, 'app': target_app}
     except Exception as e:
         logger.error(f"[bridge] Error launching GUI: {e}")
@@ -5030,9 +5430,102 @@ async def _broadcast_loop():
                 active_ws.remove(ws)
 
 
+_CLEANUP_DONE = False
+_CLEANUP_LOCK = threading.Lock()
+
+
+def _cleanup_all_managed_processes():
+    global _CLEANUP_DONE
+    with _CLEANUP_LOCK:
+        if _CLEANUP_DONE:
+            return
+        _CLEANUP_DONE = True
+    _SHUTDOWN_FLAG.set()
+    try:
+        sm = globals().get('system_mgr')
+        if sm is not None and (
+            any(p is not None for p in (sm.nav_proc, sm.runner_proc, sm.bt_proc, sm.graph_proc))
+            or sm.state in ('STARTING', 'RUNNING', 'STOPPING')
+        ):
+            sm._cleanup_processes()
+    except Exception as e:
+        logger.warning(f"[bridge] SystemLaunchManager shutdown cleanup error: {e}")
+    try:
+        mm = globals().get('mapping_mgr')
+        if mm is not None and (
+            any(p is not None for p in (mm.proc, mm.explore_proc))
+            or mm.state == 'MAPPING'
+        ):
+            mm._cleanup_processes()
+    except Exception as e:
+        logger.warning(f"[bridge] MappingManager shutdown cleanup error: {e}")
+    for proc in list(_SPAWNED_GUI_PROCS):
+        if proc and proc.poll() is None:
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGINT)
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(pgid, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(pgid, signal.SIGKILL)
+            except Exception:
+                pass
+    _SPAWNED_GUI_PROCS.clear()
+
+
+atexit.register(_cleanup_all_managed_processes)
+
+
 @app.on_event('startup')
 async def _startup():
     asyncio.create_task(_broadcast_loop())
+
+
+@app.on_event('shutdown')
+async def _shutdown():
+    _cleanup_all_managed_processes()
+
+
+# ---------------------------------------------------------------------------
+# Built web dashboard static files & SPA fallback (registered AFTER /api & /ws)
+# ---------------------------------------------------------------------------
+
+_WEB_DIST_DIR = _WORKSPACE_ROOT / "app" / "web_dashboard" / "dist"
+if not _WEB_DIST_DIR.is_dir():
+    _WEB_DIST_DIR = Path(__file__).resolve().parents[1] / "web_dashboard" / "dist"
+_WEB_ASSETS_DIR = _WEB_DIST_DIR / "assets"
+if _WEB_ASSETS_DIR.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(_WEB_ASSETS_DIR)), name="web_assets")
+
+
+@app.get("/")
+async def serve_spa_root():
+    index_file = _WEB_DIST_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(index_file)
+    return JSONResponse({"ok": True, "service": "AMR Control Bridge", "ui_built": False})
+
+
+@app.get("/{full_path:path}")
+async def serve_spa_fallback(full_path: str):
+    clean = full_path.lstrip("/")
+    if clean == "api" or clean.startswith("api/") or clean == "ws" or clean.startswith("ws/"):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    if clean and ".." not in Path(clean).parts:
+        cand = (_WEB_DIST_DIR / clean).resolve()
+        try:
+            if cand.is_file() and cand.is_relative_to(_WEB_DIST_DIR.resolve()):
+                return FileResponse(cand)
+        except Exception:
+            pass
+    index_file = _WEB_DIST_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(index_file)
+    return JSONResponse({"detail": "Not Found"}, status_code=404)
 
 
 # ---------------------------------------------------------------------------
@@ -5093,17 +5586,25 @@ if __name__ == '__main__':
     config = uvicorn.Config(
         app,
         host='0.0.0.0',
-        port=8000,
+        port=AMR_BRIDGE_PORT,
         log_level='info',
         timeout_graceful_shutdown=1.5,
     )
     _UVICORN_SERVER = uvicorn.Server(config)
-    _UVICORN_SERVER.run()
+    try:
+        _UVICORN_SERVER.run()
+    finally:
+        _cleanup_all_managed_processes()
     _SHUTDOWN_FLAG.set()
     t.join(timeout=2.0)
     if _PENDING_REEXEC is not None:
         next_mode, next_pi_ip = _PENDING_REEXEC
         _configure_dds_environment(next_mode, next_pi_ip)
         script_path = str(Path(__file__).resolve())
-        logger.info(f"[bridge] Re-execing bridge server in '{next_mode}' mode (pi_ip={next_pi_ip})...")
-        os.execv(sys.executable, [sys.executable, script_path, '--mode', next_mode, '--pi-ip', next_pi_ip])
+        logger.info(f"[bridge] Re-execing bridge server in '{next_mode}' mode (pi_ip={next_pi_ip}, port={AMR_BRIDGE_PORT})...")
+        os.execv(sys.executable, [
+            sys.executable, script_path,
+            '--mode', next_mode,
+            '--pi-ip', next_pi_ip,
+            '--port', str(AMR_BRIDGE_PORT),
+        ])

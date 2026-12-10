@@ -2,6 +2,7 @@
 launch/bridge ML flags, and Pi-to-Laptop clock synchronization fixes.
 """
 
+import asyncio
 import inspect
 import json
 import math
@@ -20,7 +21,9 @@ HW_DRIVE_DIR = os.path.join(WS_ROOT, "src", "agv_description", "scripts")
 BRIDGE_DIR = os.path.join(WS_ROOT, "app", "bridge")
 
 HW_BRINGUP_LAUNCH = os.path.join(WS_ROOT, "src", "agv_description", "launch", "hardware_bringup.launch.py")
+HW_MAPPING_LAUNCH = os.path.join(WS_ROOT, "src", "agv_description", "launch", "hardware_mapping.launch.py")
 HW_NAV_LAUNCH = os.path.join(WS_ROOT, "src", "agv_description", "launch", "hardware_navigation.launch.py")
+WEB_DIST_DIR = os.path.join(WS_ROOT, "app", "web_dashboard", "dist")
 MOTOR_FF_JSON = os.path.join(WS_ROOT, "src", "agv_description", "config", "motor_feedforward.json")
 START_NAV_SH = os.path.join(WS_ROOT, "scripts", "hardware", "start_hardware_nav.sh")
 
@@ -29,6 +32,7 @@ for _p in (PKG_SRC, HW_DRIVE_DIR, BRIDGE_DIR):
         sys.path.insert(0, _p)
 
 import rclpy
+from rclpy.qos import QoSDurabilityPolicy, QoSReliabilityPolicy
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -45,6 +49,14 @@ def _ros_context():
 def _load_hw_drive_module():
     import amr_hardware_drive_node as hdn
     return hdn
+
+
+def _import_bridge_server():
+    try:
+        import bridge_server as bs
+        return bs
+    except ImportError as exc:
+        pytest.skip(f"bridge_server optional dependency unavailable: {exc}")
 
 
 def test_motor_feedforward_json_is_real_hardware_and_loads_in_drive_node():
@@ -170,7 +182,7 @@ def test_launch_and_bridge_ml_flags_and_start_script():
     assert "timedatectl" in sh_src
     assert "hwclock -s" in sh_src
 
-    import bridge_server as bs
+    bs = _import_bridge_server()
     req = bs.SystemStartRequest()
     assert req.enable_ml_perception is False
     assert req.enable_ml_drift is False
@@ -186,7 +198,7 @@ def test_launch_and_bridge_ml_flags_and_start_script():
 
 def test_bridge_sync_clock_measures_skew_and_warns_above_50ms(monkeypatch):
     """Verify PiRemoteManager.sync_clock measures RTT-compensated skew and warns when > 50 ms."""
-    import bridge_server as bs
+    bs = _import_bridge_server()
 
     pm = bs.PiRemoteManager()
 
@@ -233,3 +245,109 @@ def test_bridge_sync_clock_measures_skew_and_warns_above_50ms(monkeypatch):
     assert pm.sync_clock("10.0.0.2") is True
     assert pm.clock_synced is True
     assert pm.clock_sync_warning is None
+
+
+def test_bridge_local_pi_mode_skips_ssh_and_loopback_dds(monkeypatch):
+    """Verify AMR_PI_IP in (127.0.0.1, localhost, ::1) uses local Pi mode without SSH or ROS_LOCALHOST_ONLY=1."""
+    bs = _import_bridge_server()
+
+    assert bs._is_local_pi("127.0.0.1") is True
+    assert bs._is_local_pi("localhost") is True
+    assert bs._is_local_pi("::1") is True
+    assert bs._is_local_pi("10.244.248.208") is False
+
+    pm = bs.PiRemoteManager()
+    monkeypatch.setattr(
+        pm,
+        "_run_ssh",
+        lambda *a, **kw: pytest.fail("SSH must not be invoked when running in local Pi mode"),
+    )
+
+    for local_ip in ("127.0.0.1", "localhost", "::1"):
+        assert pm.sync_clock(local_ip) is True
+        snap = pm.check_status(local_ip, force=True)
+        assert isinstance(snap, dict)
+
+    orig_env = {
+        k: os.environ.get(k)
+        for k in ("AMR_MODE", "AMR_PI_IP", "ROS_LOCALHOST_ONLY", "CYCLONEDDS_URI", "ROS_DOMAIN_ID")
+    }
+    try:
+        bs._configure_dds_environment("hardware", "127.0.0.1")
+        assert os.environ.get("ROS_LOCALHOST_ONLY") != "1"
+        assert os.environ.get("AMR_PI_IP") == "127.0.0.1"
+    finally:
+        for k, v in orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_bridge_web_dashboard_dist_static_mount_returns_200():
+    """Verify bridge_server mounts built app/web_dashboard/dist/ at / and returns HTTP 200."""
+    if not os.path.isdir(WEB_DIST_DIR) or not os.path.isfile(os.path.join(WEB_DIST_DIR, "index.html")):
+        pytest.skip("app/web_dashboard/dist/index.html not built")
+
+    bs = _import_bridge_server()
+
+    async def _asgi_get(path: str):
+        status_code = None
+        body_chunks = []
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("utf-8"),
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8000),
+        }
+
+        async def _receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+            elif message["type"] == "http.response.body":
+                body_chunks.append(message.get("body", b""))
+
+        await bs.app(scope, _receive, _send)
+        return status_code, b"".join(body_chunks)
+
+    status, body = asyncio.run(_asgi_get("/"))
+    assert status == 200
+    assert b"<html" in body.lower() or b"<!doctype" in body.lower()
+
+
+def test_bridge_init_pose_pub_transient_local_qos():
+    """Verify AmrBridgeNode.init_pose_pub uses TRANSIENT_LOCAL depth=1 RELIABLE QoS."""
+    bs = _import_bridge_server()
+    node = bs.AmrBridgeNode(use_sim_time=True)
+    try:
+        qos = node.init_pose_pub.qos_profile
+        assert qos.durability == QoSDurabilityPolicy.TRANSIENT_LOCAL
+        assert qos.reliability == QoSReliabilityPolicy.RELIABLE
+        assert qos.depth == 1
+    finally:
+        node._tf_listener = None
+        node._tf_buffer = None
+        node.destroy_node()
+
+
+def test_hardware_launches_default_headless_use_rviz_false():
+    """Verify hardware_mapping.launch.py and hardware_navigation.launch.py default use_rviz to false."""
+    for launch_path in (HW_MAPPING_LAUNCH, HW_NAV_LAUNCH):
+        with open(launch_path, "r") as f:
+            src = f.read()
+        assert re.search(
+            r"DeclareLaunchArgument\s*\(\s*'use_rviz'[^)]*default_value\s*=\s*'false'",
+            src,
+            re.DOTALL,
+        ), f"Expected use_rviz default_value='false' in {launch_path}"

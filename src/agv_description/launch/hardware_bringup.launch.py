@@ -174,6 +174,7 @@ def generate_launch_description():
             'nav_cmd_vel_timeout': 0.45,
             'stall_duty_threshold': 20.0,
             'stall_timeout': 0.6,
+            'allow_mock': False,
             'publish_tf': False,  # EKF publishes odom -> base_link
             'odom_frame': 'odom',
             'base_frame': 'base_link',
@@ -207,6 +208,7 @@ def generate_launch_description():
             'calibrate_gyro': True,
             'invert_gyro_z': True,
             'gyro_deadband': 0.005,
+            'allow_mock': False,
             'use_sim_time': False
         }]
     )

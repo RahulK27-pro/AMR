@@ -35,6 +35,7 @@ import threading
 import time
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSHistoryPolicy, QoSReliabilityPolicy
 try:
     from rclpy.executors import ExternalShutdownException
 except ImportError:
@@ -221,6 +222,7 @@ class AMRHardwareDriveNode(Node):
         self.declare_parameter('stall_timeout', 0.6)          # seconds continuous stall before latching fault
         self.declare_parameter('motor_fault_topic', '/motor_fault')
         self.declare_parameter('enable_stall_detection_in_mock', False)
+        self.declare_parameter('allow_mock', True)
         self.declare_parameter('publish_tf', False)           # Set True only if EKF is disabled
         self.declare_parameter('odom_frame', 'odom')
         self.declare_parameter('base_frame', 'base_link')
@@ -300,6 +302,7 @@ class AMRHardwareDriveNode(Node):
         self.stall_timeout = float(self.get_parameter('stall_timeout').value)
         self.motor_fault_topic = str(self.get_parameter('motor_fault_topic').value).strip() or '/motor_fault'
         self.enable_stall_detection_in_mock = bool(self.get_parameter('enable_stall_detection_in_mock').value)
+        self.allow_mock = bool(self.get_parameter('allow_mock').value)
         self.publish_tf = self.get_parameter('publish_tf').value
         self.odom_frame = self.get_parameter('odom_frame').value
         self.base_frame = self.get_parameter('base_frame').value
@@ -353,6 +356,9 @@ class AMRHardwareDriveNode(Node):
         self._stall_elapsed = {'left': 0.0, 'right': 0.0}
         self.motor_stall_latched = False
         self.motor_stall_side = None
+        self._safety_fault_state = None
+        self._last_motor_fault_payload = None
+        self._last_motor_fault_pub_sec = None
 
         # Closed-loop per-wheel PI + ML residual feedforward state
         self.target_vx = 0.0
@@ -409,9 +415,12 @@ class AMRHardwareDriveNode(Node):
         self._load_ff_model()
 
         # Hardware Initialization (lgpio)
+        self.lgpio = None
         self.chip = None
         self.mock_mode = False
         self.callbacks = []
+        self._gpio_reopen_attempts = 0
+        self._max_gpio_reopen_attempts = 3
 
         self._init_hardware()
 
@@ -444,7 +453,13 @@ class AMRHardwareDriveNode(Node):
         self.odom_pub = self.create_publisher(Odometry, '/odom', 10)
         self.joint_pub = self.create_publisher(JointState, '/joint_states', 10)
         self.motor_telemetry_pub = self.create_publisher(String, '/motor_telemetry', 10)
-        self.motor_fault_pub = self.create_publisher(String, self.motor_fault_topic, 10)
+        motor_fault_qos = QoSProfile(
+            history=QoSHistoryPolicy.KEEP_LAST,
+            depth=1,
+            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+            reliability=QoSReliabilityPolicy.RELIABLE,
+        )
+        self.motor_fault_pub = self.create_publisher(String, self.motor_fault_topic, motor_fault_qos)
         self.tf_broadcaster = TransformBroadcaster(self) if self.publish_tf else None
 
         # Timer for Odometry & Watchdog (50 Hz)
@@ -453,52 +468,108 @@ class AMRHardwareDriveNode(Node):
 
         self.get_logger().info("AMR Hardware Drive Node online & listening on /cmd_vel")
 
-    def _init_hardware(self):
+    def _cleanup_gpio(self):
+        for cb in self.callbacks:
+            try:
+                cb.cancel()
+            except Exception:
+                pass
+        self.callbacks = []
+        if self.chip is not None and self.lgpio is not None:
+            try:
+                self.lgpio.gpiochip_close(self.chip)
+            except Exception:
+                pass
+        self.chip = None
+
+    def _claim_gpio(self):
+        self._cleanup_gpio()
+        import lgpio
+        self.lgpio = lgpio
+
+        for chip_num in [4, 0, 1]:
+            try:
+                self.chip = lgpio.gpiochip_open(chip_num)
+                self.get_logger().info(f"Opened /dev/gpiochip{chip_num} via lgpio")
+                break
+            except Exception:
+                self.chip = None
+
+        if self.chip is None:
+            raise RuntimeError("Failed to open gpiochip (4, 0, 1)")
+
+        # Setup Motor Outputs (start at 0% PWM)
+        self.lgpio.gpio_claim_output(self.chip, LEFT_DIR_PIN, 0)
+        self.lgpio.gpio_claim_output(self.chip, RIGHT_DIR_PIN, 0)
+        self.lgpio.gpio_claim_output(self.chip, LEFT_PWM_PIN, 0)
+        self.lgpio.gpio_claim_output(self.chip, RIGHT_PWM_PIN, 0)
+
+        # Setup Encoder Inputs & Alerts
+        for pin in [LEFT_ENC_A, LEFT_ENC_B, RIGHT_ENC_A, RIGHT_ENC_B]:
+            self.lgpio.gpio_claim_input(self.chip, pin)
+            self.lgpio.gpio_claim_alert(self.chip, pin, self.lgpio.BOTH_EDGES)
+
+        la = self.lgpio.gpio_read(self.chip, LEFT_ENC_A)
+        lb = self.lgpio.gpio_read(self.chip, LEFT_ENC_B)
+        self.left_state = (la << 1) | lb
+
+        ra = self.lgpio.gpio_read(self.chip, RIGHT_ENC_A)
+        rb = self.lgpio.gpio_read(self.chip, RIGHT_ENC_B)
+        self.right_state = (ra << 1) | rb
+
+        cb1 = self.lgpio.callback(self.chip, LEFT_ENC_A, self.lgpio.BOTH_EDGES, self._on_left_a)
+        cb2 = self.lgpio.callback(self.chip, LEFT_ENC_B, self.lgpio.BOTH_EDGES, self._on_left_b)
+        cb3 = self.lgpio.callback(self.chip, RIGHT_ENC_A, self.lgpio.BOTH_EDGES, self._on_right_a)
+        cb4 = self.lgpio.callback(self.chip, RIGHT_ENC_B, self.lgpio.BOTH_EDGES, self._on_right_b)
+        self.callbacks = [cb1, cb2, cb3, cb4]
+        self.mock_mode = False
+        self._gpio_reopen_attempts = 0
+
+    def _reopen_gpio(self) -> bool:
+        if self.mock_mode or self._gpio_reopen_attempts >= self._max_gpio_reopen_attempts:
+            return False
+        self._gpio_reopen_attempts += 1
+        attempt = self._gpio_reopen_attempts
         try:
-            import lgpio
-            self.lgpio = lgpio
-
-            for chip_num in [4, 0, 1]:
-                try:
-                    self.chip = lgpio.gpiochip_open(chip_num)
-                    self.get_logger().info(f"Opened /dev/gpiochip{chip_num} via lgpio")
-                    break
-                except Exception:
-                    self.chip = None
-
-            if self.chip is None:
-                raise RuntimeError("Failed to open gpiochip (4, 0, 1)")
-
-            # Setup Motor Outputs
-            self.lgpio.gpio_claim_output(self.chip, LEFT_DIR_PIN, 0)
-            self.lgpio.gpio_claim_output(self.chip, RIGHT_DIR_PIN, 0)
-            self.lgpio.gpio_claim_output(self.chip, LEFT_PWM_PIN, 0)
-            self.lgpio.gpio_claim_output(self.chip, RIGHT_PWM_PIN, 0)
-
-            # Setup Encoder Inputs & Alerts
-            for pin in [LEFT_ENC_A, LEFT_ENC_B, RIGHT_ENC_A, RIGHT_ENC_B]:
-                self.lgpio.gpio_claim_input(self.chip, pin)
-                self.lgpio.gpio_claim_alert(self.chip, pin, self.lgpio.BOTH_EDGES)
-
-            la = self.lgpio.gpio_read(self.chip, LEFT_ENC_A)
-            lb = self.lgpio.gpio_read(self.chip, LEFT_ENC_B)
-            self.left_state = (la << 1) | lb
-
-            ra = self.lgpio.gpio_read(self.chip, RIGHT_ENC_A)
-            rb = self.lgpio.gpio_read(self.chip, RIGHT_ENC_B)
-            self.right_state = (ra << 1) | rb
-
-            cb1 = self.lgpio.callback(self.chip, LEFT_ENC_A, self.lgpio.BOTH_EDGES, self._on_left_a)
-            cb2 = self.lgpio.callback(self.chip, LEFT_ENC_B, self.lgpio.BOTH_EDGES, self._on_left_b)
-            cb3 = self.lgpio.callback(self.chip, RIGHT_ENC_A, self.lgpio.BOTH_EDGES, self._on_right_a)
-            cb4 = self.lgpio.callback(self.chip, RIGHT_ENC_B, self.lgpio.BOTH_EDGES, self._on_right_b)
-            self.callbacks = [cb1, cb2, cb3, cb4]
-
-            self.get_logger().info("Hardware GPIO & Encoder interrupts claimed successfully.")
-
+            self._claim_gpio()
+            self.get_logger().info(
+                f"Reopened GPIO hardware successfully on retry {attempt}/{self._max_gpio_reopen_attempts}."
+            )
+            return True
         except Exception as e:
-            self.get_logger().warn(f"Hardware initialization failed ({e}). Running in SIMULATION MOCK mode.")
+            self._cleanup_gpio()
+            self.get_logger().error(
+                f"GPIO reopen attempt {attempt}/{self._max_gpio_reopen_attempts} failed: {e}"
+            )
+            return False
+
+    def _init_hardware(self):
+        max_attempts = 1 if self.allow_mock else self._max_gpio_reopen_attempts
+        last_err = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                self._claim_gpio()
+                self.get_logger().info("Hardware GPIO & Encoder interrupts claimed successfully.")
+                return
+            except Exception as e:
+                last_err = e
+                self._cleanup_gpio()
+                if attempt < max_attempts:
+                    self.get_logger().warn(
+                        f"Hardware GPIO init attempt {attempt}/{max_attempts} failed ({e}); retrying..."
+                    )
+                    time.sleep(0.25)
+
+        if self.allow_mock:
+            self.get_logger().warn(
+                f"Hardware initialization failed ({last_err}). Running in SIMULATION MOCK mode."
+            )
             self.mock_mode = True
+        else:
+            self.get_logger().error(
+                f"Hardware initialization failed ({last_err}) with allow_mock=False; refusing mock mode."
+            )
+            raise RuntimeError(f"Hardware GPIO initialization failed: {last_err}")
 
     # ── Encoder ISR Callbacks ──────────────────────────────────────────────
     def _on_left_a(self, chip, gpio, level, tick):
@@ -1129,11 +1200,8 @@ class AMRHardwareDriveNode(Node):
         if self.mock_mode or self.chip is None:
             return
 
-        self.lgpio.gpio_write(self.chip, LEFT_DIR_PIN, dir_left)
-        self.lgpio.tx_pwm(self.chip, LEFT_PWM_PIN, PWM_FREQ, duty_left)
-
-        self.lgpio.gpio_write(self.chip, RIGHT_DIR_PIN, dir_right)
-        self.lgpio.tx_pwm(self.chip, RIGHT_PWM_PIN, PWM_FREQ, duty_right)
+        if not self._write_motor_gpio(dir_left, duty_left, dir_right, duty_right):
+            return
 
         if (duty_left > 0.0 or duty_right > 0.0) and (now_sec - self._last_motor_log_sec >= 0.5):
             self._last_motor_log_sec = now_sec
@@ -1181,8 +1249,41 @@ class AMRHardwareDriveNode(Node):
             st['last_u_unsat'] = 0.0
         if self.mock_mode or self.chip is None:
             return
-        self.lgpio.tx_pwm(self.chip, LEFT_PWM_PIN, PWM_FREQ, 0)
-        self.lgpio.tx_pwm(self.chip, RIGHT_PWM_PIN, PWM_FREQ, 0)
+        try:
+            self.lgpio.tx_pwm(self.chip, LEFT_PWM_PIN, PWM_FREQ, 0)
+            self.lgpio.tx_pwm(self.chip, RIGHT_PWM_PIN, PWM_FREQ, 0)
+            self._gpio_reopen_attempts = 0
+        except Exception as e:
+            self.get_logger().error(f"[GPIO] Failed to zero motor PWM ({e}); attempting GPIO reopen...")
+            if self._reopen_gpio() and self.chip is not None:
+                try:
+                    self.lgpio.tx_pwm(self.chip, LEFT_PWM_PIN, PWM_FREQ, 0)
+                    self.lgpio.tx_pwm(self.chip, RIGHT_PWM_PIN, PWM_FREQ, 0)
+                except Exception as e2:
+                    self.get_logger().error(f"[GPIO] Failed to zero motor PWM after reopen: {e2}")
+
+    def _write_motor_gpio(self, dir_left: int, duty_left: float, dir_right: int, duty_right: float) -> bool:
+        try:
+            self.lgpio.gpio_write(self.chip, LEFT_DIR_PIN, dir_left)
+            self.lgpio.tx_pwm(self.chip, LEFT_PWM_PIN, PWM_FREQ, duty_left)
+            self.lgpio.gpio_write(self.chip, RIGHT_DIR_PIN, dir_right)
+            self.lgpio.tx_pwm(self.chip, RIGHT_PWM_PIN, PWM_FREQ, duty_right)
+            self._gpio_reopen_attempts = 0
+            return True
+        except Exception as e:
+            self.get_logger().error(f"[GPIO] Motor write/PWM error ({e}); attempting bounded GPIO reopen...")
+            if self._reopen_gpio() and self.chip is not None:
+                try:
+                    self.lgpio.gpio_write(self.chip, LEFT_DIR_PIN, dir_left)
+                    self.lgpio.tx_pwm(self.chip, LEFT_PWM_PIN, PWM_FREQ, duty_left)
+                    self.lgpio.gpio_write(self.chip, RIGHT_DIR_PIN, dir_right)
+                    self.lgpio.tx_pwm(self.chip, RIGHT_PWM_PIN, PWM_FREQ, duty_right)
+                    return True
+                except Exception as e2:
+                    self.get_logger().error(f"[GPIO] Motor write/PWM failed after reopen ({e2}); zeroing duties.")
+            self.active_duty_l = 0.0
+            self.active_duty_r = 0.0
+            return False
 
     def imu_callback(self, msg: Imu):
         gz = float(msg.angular_velocity.z)
@@ -1209,14 +1310,50 @@ class AMRHardwareDriveNode(Node):
             self._last_imu_accel_time = now_sec
 
     # ── Emergency Stop, State & Command Velocity Callbacks ────────────────
+    _ACTIVE_NAV_STATES = (
+        'PLANNING', 'NAVIGATING', 'YIELDING', 'DETOURING',
+        'RE_ROUTING', 'RECOVERY', 'RECOVERING',
+    )
+    _IDLE_NAV_STATES = ('IDLE', 'ARRIVED', 'CANCELLED', 'PREEMPTED')
+    _HALT_STATES = (
+        'YIELDING', 'ESTOP', 'OBSTACLE_BLOCKED',
+        'WHEEL_SLIP', 'MAP_MISMATCH', 'MOTOR_STALL',
+    )
+    _HARD_FAULT_STATES = (
+        'ESTOP', 'MOTOR_STALL', 'WHEEL_SLIP',
+        'MAP_MISMATCH', 'OBSTACLE_BLOCKED',
+    )
+    _LATCHED_SAFETY_FAULTS = (
+        'ESTOP', 'MOTOR_STALL', 'WHEEL_SLIP', 'MAP_MISMATCH',
+    )
+    _FAULT_CLEAR_STATES = ('IDLE', 'PLANNING', 'NAVIGATING')
+
     def agv_state_callback(self, msg: String):
         s = msg.data.strip().upper()
-        if s in ('PLANNING', 'NAVIGATING', 'YIELDING', 'DETOURING', 'RE_ROUTING', 'RECOVERY'):
+        if s in self._ACTIVE_NAV_STATES:
             self._nav_active = True
-        elif s in ('IDLE', 'ARRIVED', 'CANCELLED', 'PREEMPTED'):
+        elif s in self._IDLE_NAV_STATES:
             self._nav_active = False
 
-        if s in ('YIELDING', 'ESTOP', 'OBSTACLE_BLOCKED'):
+        if s in self._FAULT_CLEAR_STATES:
+            if (
+                self._safety_fault_state is not None
+                and self._safety_fault_state not in self._LATCHED_SAFETY_FAULTS
+            ):
+                self.get_logger().info(
+                    f"[SAFETY] Clearing halted fault '{self._safety_fault_state}' on /agv_state={s}."
+                )
+                self._safety_fault_state = None
+
+        if s in self._HARD_FAULT_STATES:
+            if self._safety_fault_state != s:
+                self.get_logger().warn(
+                    f"[SAFETY] /agv_state={s} — halting motors & blocking non-zero /cmd_vel until cleared."
+                )
+            self._safety_fault_state = s
+
+        if s in self._HALT_STATES:
+            self._watchdog_stopped = True
             self.stop_motors()
 
     def estop_callback(self, msg: Bool):
@@ -1224,26 +1361,32 @@ class AMRHardwareDriveNode(Node):
             if not self.estop_active:
                 self.get_logger().warn("[E-STOP] /agv_estop triggered — halting motors & locking /cmd_vel.")
             self.estop_active = True
+            self._watchdog_stopped = True
             self.stop_motors()
         else:
             if self.estop_active:
                 self.get_logger().info("[E-STOP] /agv_estop cleared — /cmd_vel unlocked.")
             self.estop_active = False
+            self._safety_fault_state = None
             if self.motor_stall_latched:
                 self.get_logger().info(
                     f"[SAFETY: MOTOR_STALL] /agv_estop False received — clearing latched {self.motor_stall_side} stall."
                 )
             self.motor_stall_latched = False
             self.motor_stall_side = None
+            self._last_motor_fault_payload = None
+            self._last_motor_fault_pub_sec = None
             self._stall_elapsed = {'left': 0.0, 'right': 0.0}
 
     def cmd_vel_callback(self, msg: Twist):
-        if self.estop_active or self.motor_stall_latched:
-            self.stop_motors()
-            return
         vx = float(msg.linear.x)
         wz = float(msg.angular.z)
         if not (math.isfinite(vx) and math.isfinite(wz)):
+            self._watchdog_stopped = True
+            self.stop_motors()
+            return
+        if self.estop_active or self.motor_stall_latched or self._safety_fault_state is not None:
+            self._watchdog_stopped = True
             self.stop_motors()
             return
 
@@ -1331,6 +1474,7 @@ class AMRHardwareDriveNode(Node):
                     fault_duty = duty
                     fault_dur = self._stall_elapsed[side]
                     self.stop_motors()
+                    now_sec_fault = current_time.nanoseconds / 1e9
                     fault_msg = String()
                     fault_msg.data = json.dumps({
                         'fault': 'MOTOR_STALL',
@@ -1338,8 +1482,10 @@ class AMRHardwareDriveNode(Node):
                         'duty_pct': round(float(fault_duty), 2),
                         'delta_ticks': 0,
                         'stall_sec': round(float(fault_dur), 3),
-                        'timestamp': round(current_time.nanoseconds / 1e9, 3),
+                        'timestamp': round(now_sec_fault, 3),
                     })
+                    self._last_motor_fault_payload = fault_msg.data
+                    self._last_motor_fault_pub_sec = now_sec_fault
                     self.motor_fault_pub.publish(fault_msg)
                     self.get_logger().error(
                         f"[SAFETY: MOTOR_STALL] {side} wheel duty={fault_duty:.1f}% "
@@ -1347,6 +1493,20 @@ class AMRHardwareDriveNode(Node):
                         f"{fault_dur:.3f}s (> {self.stall_timeout:.2f}s); motors halted & latched."
                     )
                     break
+
+        now_sec = current_time.nanoseconds / 1e9
+        if (
+            self.motor_stall_latched
+            and self._last_motor_fault_payload is not None
+            and (
+                self._last_motor_fault_pub_sec is None
+                or (now_sec - self._last_motor_fault_pub_sec) >= 1.0
+            )
+        ):
+            self._last_motor_fault_pub_sec = now_sec
+            reannounce_msg = String()
+            reannounce_msg.data = self._last_motor_fault_payload
+            self.motor_fault_pub.publish(reannounce_msg)
 
         # Distance traveled by each wheel
         d_left = delta_l * self.meters_per_tick
@@ -1374,8 +1534,13 @@ class AMRHardwareDriveNode(Node):
         self._wheel_pi['right']['v_filt'] = 0.45 * v_r_meas + 0.55 * self._wheel_pi['right']['v_filt']
 
         # 50 Hz Closed-loop per-wheel PI velocity control
-        if not timed_out and not self.estop_active and not self.motor_stall_latched:
-            self._apply_closed_loop_motors(dt_ctrl, current_time.nanoseconds / 1e9)
+        if (
+            not timed_out
+            and not self.estop_active
+            and not self.motor_stall_latched
+            and self._safety_fault_state is None
+        ):
+            self._apply_closed_loop_motors(dt_ctrl, now_sec)
 
         # Orientation Quaternion
         q = euler_to_quaternion(self.theta)

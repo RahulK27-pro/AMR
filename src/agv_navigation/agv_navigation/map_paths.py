@@ -59,7 +59,12 @@ def _build_map_roots(ws_root: Optional[str] = None, fallback_order: bool = False
     ws_pkg_maps = os.path.join(ws_base, 'src', 'agv_description', 'maps')
     pkg_share_maps = get_pkg_share_maps_dir()
 
-    if fallback_order:
+    amr_mode = os.environ.get('AMR_MODE', '').strip().lower()
+    if amr_mode == 'sim':
+        raw = [ws_pkg_maps, pkg_share_maps, ws_hw_maps]
+    elif amr_mode == 'hardware':
+        raw = [ws_hw_maps, ws_pkg_maps, pkg_share_maps]
+    elif fallback_order:
         raw = [pkg_share_maps, ws_pkg_maps, ws_hw_maps]
     else:
         raw = [ws_hw_maps, ws_pkg_maps, pkg_share_maps]

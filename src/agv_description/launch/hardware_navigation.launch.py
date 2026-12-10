@@ -134,10 +134,10 @@ def launch_setup(context, *args, **kwargs):
                 '--robot-radius', '0.11',
                 '--safety-margin', '0.13',
                 '--search-radius', '2.0',
-                '--step-corridor', '0.20',
-                '--step-medium', '0.25',
-                '--step-open', '0.35',
-                '--max-neighbors', '0',
+                '--step-corridor', '0.15',
+                '--step-medium', '0.18',
+                '--step-open', '0.30',
+                '--max-neighbors', '16',
                 '--min-density-multiplier', '2.0',
                 '--output', target_graph_out,
             ]
@@ -282,6 +282,7 @@ def launch_setup(context, *args, **kwargs):
                     'safe_standoff': 0.30,
                     'critical_proximity': 0.18,
                     'goal_arrival_tolerance': 0.08,
+                    'use_bt_coordinator': use_bt_val,
                     'enable_ml_perception': enable_ml_perception_val,
                     'enable_ml_drift': enable_ml_drift_val,
                     'enable_rl_mppi_tuner': enable_rl_mppi_tuner_val,
@@ -367,7 +368,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'use_rviz',
-            default_value='true',
+            default_value='false',
             description='Whether to open RViz2'
         ),
         DeclareLaunchArgument(

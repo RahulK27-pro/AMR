@@ -84,7 +84,7 @@ class ExecuteMPPINavigation(py_trees.behaviour.Behaviour):
     def update(self):
         status = self.blackboard.get("mission_status", "IDLE")
 
-        if status in ["NAVIGATING", "YIELDING", "PLANNING", "DETOURING", "RE_ROUTING", "RECOVERY", "RECOVERING"]:
+        if status in ["NAVIGATING", "YIELDING", "PLANNING", "DETOURING", "RE_ROUTING", "RECOVERY", "RECOVERING", "PREEMPTED"]:
             return py_trees.common.Status.RUNNING
         elif status in ["WHEEL_SLIP", "MAP_MISMATCH", "OBSTACLE_BLOCKED", "MOTOR_STALL", "ESTOP"]:
             self.node.get_logger().error(
@@ -94,7 +94,7 @@ class ExecuteMPPINavigation(py_trees.behaviour.Behaviour):
             self.blackboard.set("goal_queue", [])
             self.blackboard.set("awaiting_start_until", 0.0)
             return py_trees.common.Status.SUCCESS
-        elif status in ["CANCELLED", "PREEMPTED"]:
+        elif status == "CANCELLED":
             if self.blackboard.get("current_goal") is not None or len(self.blackboard.get("goal_queue", [])) > 0:
                 self.node.get_logger().info(f"BT Orchestrator: Mission {status.lower()} — clearing active goals.")
                 self.blackboard.set("current_goal", None)
@@ -229,7 +229,7 @@ class BTManagerNode(Node):
 
     def agv_state_cb(self, msg):
         state = msg.data.strip().upper()
-        if not state:
+        if not state or state == "PREEMPTED":
             return
         self.blackboard.set("mission_status", state)
         if state != "IDLE":

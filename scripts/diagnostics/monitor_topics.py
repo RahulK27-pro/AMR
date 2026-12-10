@@ -53,10 +53,11 @@ def quat_to_yaw(q):
 
 
 class TopicMonitorNode(Node):
-    def __init__(self):
+    def __init__(self, use_sim_time: bool = True):
         super().__init__('amr_topic_monitor', parameter_overrides=[
-            rclpy.parameter.Parameter('use_sim_time', rclpy.parameter.Parameter.Type.BOOL, True)
+            rclpy.parameter.Parameter('use_sim_time', rclpy.parameter.Parameter.Type.BOOL, use_sim_time)
         ])
+        self.use_sim_time = use_sim_time
 
         # Telemetry data containers
         self.sim_time = 0.0
@@ -109,19 +110,20 @@ class TopicMonitorNode(Node):
         # Rate tracking
         self.rate_timer_sec = time.time()
 
-        latched_qos = QoSProfile(
-            depth=1,
-            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+        volatile_qos = QoSProfile(
+            depth=10,
+            durability=QoSDurabilityPolicy.VOLATILE,
             reliability=QoSReliabilityPolicy.RELIABLE
         )
 
         # Subscriptions
-        self.create_subscription(Clock, '/clock', self._clock_cb, 10)
+        if use_sim_time:
+            self.create_subscription(Clock, '/clock', self._clock_cb, 10)
         self.create_subscription(Twist, '/cmd_vel', self._cmd_vel_cb, 10)
         self.create_subscription(Odometry, '/odometry/filtered', self._ekf_cb, 10)
         self.create_subscription(Odometry, '/odom', self._raw_odom_cb, 10)
         self.create_subscription(LaserScan, '/scan', self._scan_cb, qos_profile_sensor_data)
-        self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self._amcl_cb, latched_qos)
+        self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self._amcl_cb, volatile_qos)
         self.create_subscription(String, '/agv_state', self._state_cb, 10)
         self.create_subscription(String, '/mission_progress', self._mission_cb, 10)
         self.create_subscription(NavPath, '/agv_dense_path', self._path_cb, 10)
@@ -268,10 +270,12 @@ def format_dist(val):
 def main():
     parser = argparse.ArgumentParser(description="Live continuous telemetry and sensor monitor for AMR.")
     parser.add_argument('--stream', action='store_true', help='Continuous scrolling line mode instead of full dashboard screen.')
+    parser.add_argument('--hw', action='store_true', help='Monitor physical hardware mode (use_sim_time=false).')
     args = parser.parse_args()
 
+    use_sim_time = not args.hw
     rclpy.init()
-    node = TopicMonitorNode()
+    node = TopicMonitorNode(use_sim_time=use_sim_time)
 
     domain = os.environ.get('ROS_DOMAIN_ID', '7')
     rmw = os.environ.get('RMW_IMPLEMENTATION', 'rmw_cyclonedds_cpp')
@@ -299,9 +303,10 @@ def main():
 
             if args.stream:
                 # Streaming single-line mode
+                clock_label = "HWTime=wall" if args.hw else f"SimTime={node.sim_time:6.1f}s"
                 line = (
                     f"[{datetime.now().strftime('%H:%M:%S')}] "
-                    f"SimTime={node.sim_time:6.1f}s | "
+                    f"{clock_label} | "
                     f"Pose=({node.ekf_odom['x']:5.2f}, {node.ekf_odom['y']:5.2f}, {node.ekf_odom['yaw_deg']:+5.1f}°) | "
                     f"Cmd=(v={node.cmd_vel['v']:+4.2f}, w={node.cmd_vel['w']:+4.2f}) | "
                     f"LiDAR: Front={node.lidar['front_dist']:4.2f}m Closest={node.lidar['min_dist']:4.2f}m@{node.lidar['min_angle_deg']:+4.0f}° | "
@@ -315,7 +320,8 @@ def main():
             sys.stdout.write("\033[H\033[J")
             sys.stdout.write("=================================================================================\n")
             sys.stdout.write(f"   \033[1;36mAMR COMPLETE LIVE TELEMETRY & SENSOR DASHBOARD\033[0m   [Domain {domain} | {rmw}]\n")
-            sys.stdout.write(f"   Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  |  Sim Clock: \033[1;33m{node.sim_time:7.2f}s\033[0m ({node.clock_hz:4.0f} Hz)\n")
+            clock_hdr = "Mode: \033[1;32mHARDWARE (Wall Clock)\033[0m" if args.hw else f"Sim Clock: \033[1;33m{node.sim_time:7.2f}s\033[0m ({node.clock_hz:4.0f} Hz)"
+            sys.stdout.write(f"   Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  |  {clock_hdr}\n")
             sys.stdout.write("=================================================================================\n\n")
 
             # 1. ROBOT MOTION & CONTROLLER (/cmd_vel)

@@ -18,8 +18,8 @@ export default function StatusBar({
   isSwitchingMode = false,
 }) {
   const [status, setStatus] = useState('connecting');
-  const [host, setHost]     = useState(window.location.hostname);
-  const [port, setPort]     = useState('8000');
+  const [host, setHost]     = useState(() => bridge.host);
+  const [port, setPort]     = useState(() => bridge.port);
   const [editPiIp, setEditPiIp] = useState(piIp);
   const [editing, setEditing] = useState(false);
   const [availableMaps, setAvailableMaps] = useState([]);
@@ -38,8 +38,13 @@ export default function StatusBar({
     }
   }, [telemetry?.estop_active, telemetry?.nav_state]);
 
+  const motorFault = telemetry?.motor_fault;
+  const isMotorStall =
+    telemetry?.nav_state === 'MOTOR_STALL' ||
+    (motorFault && typeof motorFault === 'object' && motorFault.fault === 'MOTOR_STALL');
   const isEstopActive = Boolean(telemetry?.estop_active) || telemetry?.nav_state === 'ESTOP' || localEstop;
   const hwLink = telemetry?.hardware_link;
+  const isLocalPi = ['127.0.0.1', 'localhost', '::1'].includes((piIp || '').trim());
 
   const handleEstop = async () => {
     setLocalEstop(true);
@@ -58,7 +63,7 @@ export default function StatusBar({
   };
 
   useEffect(() => {
-    bridge.connect(host, Number(port));
+    bridge.connect(host, port);
     const unsub = bridge.onStatusChange(setStatus);
     return unsub;
   }, []);
@@ -91,7 +96,7 @@ export default function StatusBar({
   }, [activeMap, currentView, mode]);
 
   const handleConnect = () => {
-    bridge.connect(host, Number(port));
+    bridge.connect(host, port);
     const trimmedPi = (editPiIp || '').trim();
     if (onSwitchMode && trimmedPi && trimmedPi !== piIp) {
       onSwitchMode(mode, trimmedPi);
@@ -122,7 +127,11 @@ export default function StatusBar({
     status === 'connecting'   ? 'Connecting…' :
     status === 'error'        ? 'Error' : 'Offline';
 
-  const navState = telemetry?.nav_state ?? '—';
+  const navState = isEstopActive
+    ? 'ESTOP'
+    : isMotorStall && (!telemetry?.nav_state || telemetry.nav_state === 'IDLE')
+    ? 'MOTOR_STALL'
+    : (telemetry?.nav_state ?? '—');
 
   return (
     <header className="status-bar" style={{ gap: 12, padding: '0 14px' }}>
@@ -176,9 +185,12 @@ export default function StatusBar({
       </div>
 
       {/* Connection status */}
-      <div className="status-bar__pill" title={`ws://${host}:${port}/ws/telemetry`}>
+      <div className="status-bar__pill" title={`${bridge.wsUrl} (${bridge.baseUrl})`}>
         <span className={dotClass} />
         <span>{statusLabel}</span>
+        <span className="text-dim" style={{ fontSize: 10 }}>
+          {bridge.port ? `:${bridge.port}` : bridge.host}
+        </span>
         {mode === 'hardware' && hwLink && (
           <span
             style={{
@@ -198,12 +210,14 @@ export default function StatusBar({
                 : '#fbbf24',
               fontWeight: 700,
             }}
-            title={`Pi ${piIp} | SSH: ${hwLink.pi_ssh?.ssh_ready ? 'OK' : 'NO'} | /scan: ${hwLink.scan_alive ? 'OK' : 'NO'} | /odom: ${hwLink.odom_alive ? 'OK' : 'NO'} | TF: ${hwLink.map_tf_locked ? 'OK' : 'NO'}`}
+            title={`Pi ${piIp} | ${isLocalPi ? 'Local Pi 5' : `SSH: ${hwLink.pi_ssh?.ssh_ready ? 'OK' : 'NO'}`} | /scan: ${hwLink.scan_alive ? 'OK' : 'NO'} | /odom: ${hwLink.odom_alive ? 'OK' : 'NO'} | TF: ${hwLink.map_tf_locked ? 'OK' : 'NO'}`}
           >
             {hwLink.sensors_ready
               ? 'PI OK'
               : hwLink.pi_ssh?.state === 'STARTING'
               ? 'PI BOOT'
+              : isLocalPi
+              ? 'LOCAL PI'
               : hwLink.pi_ssh?.ssh_ready
               ? 'SSH OK'
               : 'WAIT PI'}
@@ -334,7 +348,18 @@ export default function StatusBar({
 
       <div className="status-bar__sep" />
 
-      {/* Small Emergency Stop */}
+      {/* Small Emergency Stop + Fault Clear */}
+      {!isEstopActive && isMotorStall && (
+        <button
+          id="btn-header-clear-fault"
+          className="btn-estop-compact"
+          onClick={handleEstopClear}
+          style={{ background: 'linear-gradient(135deg, #d97706 0%, #f59e0b 100%)', borderColor: '#fbbf24' }}
+          title="MOTOR_STALL latched — click to clear fault via /agv_estop Reset"
+        >
+          CLEAR FAULT
+        </button>
+      )}
       {isEstopActive ? (
         <button
           id="btn-header-estop"
@@ -371,8 +396,8 @@ export default function StatusBar({
             style={{ width: 58 }}
             value={port}
             onChange={e => setPort(e.target.value)}
-            placeholder="port"
-            title="Bridge server port"
+            placeholder="default"
+            title="Bridge server port (blank for default 80/443)"
           />
           <input
             className="input-field"
@@ -386,8 +411,8 @@ export default function StatusBar({
           <button className="btn btn--ghost" onClick={() => setEditing(false)}>✕</button>
         </div>
       ) : (
-        <button className="btn btn--ghost" onClick={() => setEditing(true)} style={{ fontSize: 12 }}>
-          ⚙ {mode === 'hardware' ? `Pi ${piIp}` : 'Bridge'}
+        <button className="btn btn--ghost" onClick={() => setEditing(true)} style={{ fontSize: 12 }} title={`Bridge Origin: ${bridge.baseUrl}`}>
+          ⚙ {mode === 'hardware' ? `Pi ${piIp}` : `Bridge (${bridge.hostPort})`}
         </button>
       )}
 

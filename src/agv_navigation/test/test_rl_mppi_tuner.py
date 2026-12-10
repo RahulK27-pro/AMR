@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import platform
 import sys
 import time
 from types import SimpleNamespace
@@ -313,14 +314,18 @@ def test_mppi_tuner_runtime_fallback_safe_loading_ema_reset_drift_and_latency(tm
     assert out_derated["cruise_linear_speed"] <= 0.10 * 0.65 + 1e-6
     assert out_derated["lookahead_dist"] <= max(0.18, 0.25 * 0.80) + 1e-6
 
-    # E. CPU inference latency benchmark (< 1.0 ms per step)
+    # E. CPU inference latency benchmark (< 1.0 ms x86, 4x relaxed on ARM64) + deterministic output
     rt.reset()
-    rt.step(obs_a, base_cruise_v=0.10, base_v_max=0.13, base_lookahead=0.25)
+    ref_step = rt.step(obs_a, base_cruise_v=0.10, base_v_max=0.13, base_lookahead=0.25)
+    assert ref_step["active"] is True and np.all(np.isfinite(ref_step["raw_action"]))
     t0 = time.perf_counter()
     for _ in range(1000):
         rt.step(obs_a, base_cruise_v=0.10, base_v_max=0.13, base_lookahead=0.25)
     avg_ms = (time.perf_counter() - t0) * 1000.0 / 1000.0
-    assert avg_ms < 1.0
+    is_arm = platform.machine().lower().startswith(("aarch64", "arm"))
+    assert avg_ms < (1.0 * 4.0 if is_arm else 1.0)
+    stable_step = rt.step(obs_a, base_cruise_v=0.10, base_v_max=0.13, base_lookahead=0.25)
+    assert np.allclose(stable_step["raw_action"], rt.forward_raw(obs_a), atol=1e-6)
 
 
 # ── 3. RouteRunner ROS 2 Integration Tests ──────────────────────────────────

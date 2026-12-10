@@ -26,21 +26,34 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WS_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # ---------------------------------------------------------------------------
-# Argument parsing
+# Argument & environment configuration
 # ---------------------------------------------------------------------------
 DIRECTION="push"
-PI_IP="10.244.248.208"
-PI_USER="amr"
+PI_IP="${PI_IP:-${AMR_PI_IP:-10.244.248.208}}"
+PI_USER="${PI_USER:-${AMR_PI_USER:-amr}}"
+PI_DIR="${PI_DIR:-${AMR_PI_DIR:-}}"
 
-for arg in "$@"; do
-    case "$arg" in
-        push|pull|both) DIRECTION="$arg" ;;
-        [0-9]*.[0-9]*.[0-9]*.[0-9]*) PI_IP="$arg" ;;
+while [ $# -gt 0 ]; do
+    case "$1" in
+        push|pull|both) DIRECTION="$1"; shift ;;
+        --user)
+            if [ $# -lt 2 ]; then echo "[FAIL] --user requires a value" >&2; exit 1; fi
+            PI_USER="$2"; shift 2 ;;
+        --user=*)
+            PI_USER="${1#--user=}"; shift ;;
+        --pi-dir)
+            if [ $# -lt 2 ]; then echo "[FAIL] --pi-dir requires a path" >&2; exit 1; fi
+            PI_DIR="$2"; shift 2 ;;
+        --pi-dir=*)
+            PI_DIR="${1#--pi-dir=}"; shift ;;
+        [0-9]*.[0-9]*.[0-9]*.[0-9]*)
+            PI_IP="$1"; shift ;;
+        *)
+            shift ;;
     esac
 done
 
 PI="$PI_USER@$PI_IP"
-PI_AMR="$PI:~/AMR"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -56,7 +69,7 @@ echo "  AMR File Sync  |  Mode: $DIRECTION  |  Pi: $PI"
 echo "======================================================================"
 
 # ---------------------------------------------------------------------------
-# 0. Reachability check
+# 0. Reachability check & Pi workspace auto-detection
 # ---------------------------------------------------------------------------
 info "Checking Pi reachability..."
 if ! ping -c1 -W2 "$PI_IP" &>/dev/null; then
@@ -64,6 +77,27 @@ if ! ping -c1 -W2 "$PI_IP" &>/dev/null; then
     exit 1
 fi
 ok "Pi is reachable."
+
+if [ -z "$PI_DIR" ]; then
+    PI_DIR=$(ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no "$PI" \
+        'if [ -d "$HOME/AMR/AMR-main/src" ] || [ -f "$HOME/AMR/AMR-main/scripts/hardware/start_hardware.sh" ]; then echo "~/AMR/AMR-main"; elif [ -d "$HOME/AMR/src" ] || [ -f "$HOME/AMR/scripts/hardware/start_hardware.sh" ]; then echo "~/AMR"; else echo "~/AMR"; fi' \
+        2>/dev/null || echo "~/AMR")
+fi
+PI_DIR="${PI_DIR%/}"
+if [ -z "$PI_DIR" ]; then
+    PI_DIR="~/AMR"
+fi
+
+# Convert leading ~/ to $HOME/ for double-quoted remote SSH mkdir commands
+if [ "$PI_DIR" = "~" ]; then
+    PI_DIR_REMOTE='$HOME'
+elif [[ "$PI_DIR" == "~/"* ]]; then
+    PI_DIR_REMOTE="\$HOME/${PI_DIR#~/}"
+else
+    PI_DIR_REMOTE="$PI_DIR"
+fi
+PI_AMR="$PI:$PI_DIR"
+info "Target Pi workspace: $PI_DIR"
 
 # ---------------------------------------------------------------------------
 # 1. Clock sync (reduce SLAM TF message-filter drops)
@@ -83,32 +117,31 @@ fi
 do_push() {
     echo ""
     echo "──────────────────────────────────────────────"
-    info "PUSH  →  Laptop → Pi ($PI_IP)"
+    info "PUSH  →  Laptop → Pi ($PI_IP:$PI_DIR)"
     echo "──────────────────────────────────────────────"
 
     # 1. ROS2 source packages (Python nodes, launch files, URDF, configs)
-    info "[1/4] Syncing src/ (ROS2 packages)..."
+    info "[1/6] Syncing src/ (ROS2 packages)..."
     rsync -avz --delete \
         --exclude='build' --exclude='install' --exclude='log' \
         --exclude='.git' --exclude='*.pyc' --exclude='__pycache__' \
+        --exclude='node_modules' --exclude='.venv*' \
+        --exclude='cyclonedds.xml' \
         "$WS_DIR/src/" "$PI_AMR/src/"
     ok "src/ synced."
 
-    # 2. Hardware & diagnostic scripts + CycloneDDS config (preserving directory layout)
-    info "[2/4] Syncing scripts/hardware/, scripts/diagnostics/, and config/cyclonedds.xml..."
+    # 2. Hardware & diagnostic scripts (exclude laptop-specific config/cyclonedds.xml)
+    info "[2/6] Syncing scripts/hardware/ and scripts/diagnostics/ (excluding config/cyclonedds.xml)..."
     ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
-        "$PI" "mkdir -p ~/AMR/scripts/hardware ~/AMR/scripts/diagnostics ~/AMR/config"
-    rsync -avz --exclude='__pycache__' --exclude='*.pyc' \
+        "$PI" "mkdir -p ${PI_DIR_REMOTE}/scripts/hardware ${PI_DIR_REMOTE}/scripts/diagnostics"
+    rsync -avz --exclude='__pycache__' --exclude='*.pyc' --exclude='.venv*' \
         "$WS_DIR/scripts/hardware/" "$PI_AMR/scripts/hardware/"
-    rsync -avz --exclude='__pycache__' --exclude='*.pyc' \
+    rsync -avz --exclude='__pycache__' --exclude='*.pyc' --exclude='.venv*' \
         "$WS_DIR/scripts/diagnostics/" "$PI_AMR/scripts/diagnostics/"
-    if [ -f "$WS_DIR/config/cyclonedds.xml" ]; then
-        rsync -avz "$WS_DIR/config/cyclonedds.xml" "$PI_AMR/config/cyclonedds.xml"
-    fi
-    ok "Scripts & config synced."
+    ok "Scripts synced (laptop-specific config/cyclonedds.xml excluded)."
 
     # 3. Maps (yaml + pgm/png + graph json across structured subdirectories)
-    info "[3/4] Syncing maps/ to Pi..."
+    info "[3/6] Syncing maps/ to Pi..."
     rsync -avz --prune-empty-dirs \
         --include='*/' \
         --include='*.yaml' --include='*.pgm' --include='*.png' \
@@ -118,14 +151,43 @@ do_push() {
 
     # 4. Navigation parameters / config files (optional agv_navigation/config if present)
     if [ -d "$WS_DIR/src/agv_navigation/config" ]; then
-        info "[4/4] Syncing agv_navigation config files..."
+        info "[4/6] Syncing agv_navigation config files..."
         rsync -avz \
+            --exclude='cyclonedds.xml' \
             --include='*.yaml' --include='*.xml' --include='*.rviz' --exclude='*' \
             "$WS_DIR/src/agv_navigation/config/" \
             "$PI_AMR/src/agv_navigation/config/"
         ok "Config files synced."
     else
-        info "[4/4] Description configs already synced via src/."
+        info "[4/6] Description configs already synced via src/."
+    fi
+
+    # 5. Bridge server (app/bridge/)
+    if [ -d "$WS_DIR/app/bridge" ]; then
+        info "[5/6] Syncing app/bridge/..."
+        ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
+            "$PI" "mkdir -p ${PI_DIR_REMOTE}/app/bridge"
+        rsync -avz --delete \
+            --exclude='__pycache__' --exclude='*.pyc' \
+            --exclude='node_modules' --exclude='.venv*' \
+            --exclude='build' --exclude='install' --exclude='log' \
+            "$WS_DIR/app/bridge/" "$PI_AMR/app/bridge/"
+        ok "app/bridge/ synced."
+    else
+        warn "[5/6] app/bridge/ not found — skipped."
+    fi
+
+    # 6. Built Web Dashboard bundle (app/web_dashboard/dist/)
+    if [ -d "$WS_DIR/app/web_dashboard/dist" ]; then
+        info "[6/6] Syncing app/web_dashboard/dist/..."
+        ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
+            "$PI" "mkdir -p ${PI_DIR_REMOTE}/app/web_dashboard/dist"
+        rsync -avz --delete \
+            --exclude='node_modules' --exclude='.venv*' \
+            "$WS_DIR/app/web_dashboard/dist/" "$PI_AMR/app/web_dashboard/dist/"
+        ok "app/web_dashboard/dist/ synced."
+    else
+        warn "[6/6] app/web_dashboard/dist/ not found — build UI first if serving from Pi."
     fi
 
     echo ""
@@ -133,7 +195,7 @@ do_push() {
     echo ""
     warn "Now run on Pi to rebuild:"
     echo "    ssh $PI"
-    echo "    cd ~/AMR && colcon build --symlink-install"
+    echo "    cd $PI_DIR && colcon build --symlink-install"
     echo "    # or for quick iteration (Python-only changes):"
     echo "    # colcon build --packages-select agv_description agv_navigation --symlink-install"
 }

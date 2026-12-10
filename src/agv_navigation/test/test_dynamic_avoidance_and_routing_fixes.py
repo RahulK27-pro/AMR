@@ -1177,3 +1177,310 @@ def test_dijkstra_wall_clearance_preference_avoids_tight_pocket(monkeypatch):
         node.destroy_node()
 
 
+def test_135702_goal1_direct_west_no_north_n29_deviation(monkeypatch):
+    """Replay 135702.log Goal 1: (-0.02, -0.35, 135.8 deg) -> (-1.55, -0.49) must go direct west without curving north."""
+    now_holder = [1500.0]
+    node = _make_node(monkeypatch, now_holder)
+    try:
+        _install_real_room_graph(node)
+        node._load_static_map_file("my_room_map")
+        node.odom_ready = True
+
+        node.current_x = -0.02
+        node.current_y = -0.35
+        node.current_yaw = math.radians(135.8)
+        node.obstacles = np.empty((0, 2), dtype=np.float32)
+        node.dynamic_obstacles = []
+
+        target_nid = node.find_closest_node(-1.55, -0.49)
+        north_pinch_nodes = {
+            nid for nid, d in node.map_data.items()
+            if -0.25 <= d["x"] <= 0.05 and d["y"] >= -0.24
+        }
+
+        node.goal_callback(SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(x=-1.55, y=-0.49))))
+        assert node.state == "NAVIGATING"
+        assert node.node_path == [target_nid]
+        assert not (set(node.node_path) & north_pinch_nodes)
+        assert len(node.path_plan) >= 3
+        assert all(pt[1] <= -0.30 for pt in node.path_plan)
+
+        # Even when full node-graph planning runs directly (bypassing direct_clear), it must not curve north via the northern pinch
+        node_path, chosen_start = node._plan_best_node_path(target_nid)
+        assert node_path
+        assert chosen_start not in north_pinch_nodes
+        assert not (set(node_path) & north_pinch_nodes)
+        assert all(node.map_data[nid]["y"] <= -0.25 for nid in node_path)
+    finally:
+        node.destroy_node()
+
+
+def test_135702_goal2_no_distant_detour_no_pivot_bypass_no_backward_n47_loop(monkeypatch):
+    """Replay 135702.log Goal 2: block >1.0m distant detours, suppress detours while pivoting, and avoid backward N47 loop near goal."""
+    now_holder = [1600.0]
+    node = _make_node(monkeypatch, now_holder)
+    detour_calls = []
+    replan_calls = []
+    try:
+        _install_real_room_graph(node)
+        node._load_static_map_file("my_room_map")
+        node.odom_ready = True
+        monkeypatch.setattr(node, "check_proximity_and_clearance", lambda: (1.5, 1.5))
+
+        orig_try_detour = node._try_local_detour
+        monkeypatch.setattr(
+            node,
+            "_try_local_detour",
+            lambda corridor_obs, now: (detour_calls.append(corridor_obs), orig_try_detour(corridor_obs, now))[1],
+        )
+        orig_replan = node.replan_around_obstacle
+        monkeypatch.setattr(
+            node,
+            "replan_around_obstacle",
+            lambda ox, oy, r_safe=0.42: (replan_calls.append((ox, oy, r_safe)), orig_replan(ox, oy, r_safe))[1],
+        )
+
+        # (a) Distant side return at > 1.0 m from robot at (-1.36, -0.39) must NOT trigger _try_local_detour
+        node.current_x = -1.36
+        node.current_y = -0.39
+        node.current_yaw = math.radians(-10.0)
+        node.dynamic_obstacles = []
+        node.obstacles = np.empty((0, 2), dtype=np.float32)
+        node.goal_callback(SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(x=0.92, y=-0.79))))
+        assert node.state == "NAVIGATING"
+
+        distant_pt = next(
+            pt for pt in node.path_plan
+            if math.hypot(pt[0] - node.current_x, pt[1] - node.current_y) > 1.02
+        )
+        node.obstacles = np.array(
+            [[distant_pt[0] + dx, distant_pt[1] + dy] for dx, dy in [(-0.02, 0.0), (0.0, 0.0), (0.02, 0.0), (0.0, 0.02), (0.0, -0.02)]],
+            dtype=np.float32,
+        )
+        distant_analysis = node.get_corridor_obstacle_analysis(lookahead_horizon=1.2)
+        assert distant_analysis is not None
+        assert distant_analysis["min_dist_to_robot"] > 1.0
+        for tick in range(7):
+            now_holder[0] = 1600.0 + 0.1 * tick
+            node.control_loop()
+        assert detour_calls == []
+        assert replan_calls == []
+        assert node.active_detour is None
+        assert node._corridor_obs_persist_ticks == 0
+
+        # (b) While _is_pivoting=True, control_loop never calls _try_local_detour even for an in-range obstacle;
+        #     and _try_local_detour itself rejects waypoints that bend behind the robot.
+        close_pt = next(
+            pt for pt in node.path_plan
+            if 0.45 <= math.hypot(pt[0] - node.current_x, pt[1] - node.current_y) <= 0.70
+        )
+        node.obstacles = np.array(
+            [[close_pt[0] + dx, close_pt[1] + dy] for dx, dy in [(-0.02, 0.0), (0.0, 0.0), (0.02, 0.0), (0.0, 0.02), (0.0, -0.02)]],
+            dtype=np.float32,
+        )
+        node.current_yaw = math.radians(170.0)  # Facing away from path -> keeps _is_pivoting=True
+        node._is_pivoting = True
+        node._corridor_obs_persist_ticks = 0
+        for tick in range(7):
+            now_holder[0] = 1602.0 + 0.1 * tick
+            node.control_loop()
+        assert node._is_pivoting is True
+        assert detour_calls == []
+        assert node.active_detour is None
+        assert node._corridor_obs_persist_ticks == 0
+
+        # Direct forward-progression guard in _try_local_detour when shifted interior point bends behind robot
+        saved_mask, saved_edt = node.static_wall_mask, node._static_wall_edt
+        node.static_wall_mask = None
+        node._static_wall_edt = None
+        node.active_detour = None
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.current_target_index = 0
+        node.obstacles = np.empty((0, 2), dtype=np.float32)
+        node.path_plan = [
+            (-0.12, 0.0, 0.0),
+            (-0.10, 0.0, 0.0),
+            (0.05, 0.0, 0.0),
+            (0.25, 0.0, 0.0),
+            (0.45, 0.0, 0.0),
+            (0.65, 0.0, 0.0),
+            (0.85, 0.0, 0.0),
+        ]
+        backward_bend_obs = {
+            "obstacle_pos": (0.25, 0.0),
+            "obstacle_radius": 0.14,
+            "safe_radius": 0.32,
+            "passable": True,
+            "best_side": "LEFT",
+            "clearance_left": 0.60,
+            "clearance_right": 0.0,
+            "lateral_offset": 0.40,
+            "d_obs_lat": 0.0,
+            "block_idx": 3,
+            "block_start_idx": 0,
+            "block_rejoin_idx": 5,
+        }
+        assert orig_try_detour(backward_bend_obs, now_holder[0]) is False
+        assert node.active_detour is None
+        node.static_wall_mask, node._static_wall_edt = saved_mask, saved_edt
+
+        # (c) Near Goal 2 at (0.70, -0.95) -> (0.92, -0.79) (dist~0.27m) with obstacle at (0.78, -1.12),
+        #     replan_around_obstacle must NOT route backward increasing GoalDist,
+        #     and near-goal MPPI must NOT enter false YIELDING when a clean trajectory exists.
+        node._reroute_cooldown_time = 0.0
+        node.current_x = 0.70
+        node.current_y = -0.95
+        node.current_yaw = math.atan2(-0.79 - (-0.95), 0.92 - 0.70)
+        node.final_goal_x = 0.92
+        node.final_goal_y = -0.79
+        node.target_node = node.find_closest_node(0.92, -0.79)
+        initial_goal_dist = math.hypot(0.92 - 0.70, -0.79 - (-0.95))
+
+        assert orig_replan(0.78, -1.12, r_safe=0.36) is True
+        assert node.node_path[-1] == node.target_node
+        assert all(node.map_data[nid]["x"] >= node.current_x - 0.10 for nid in node._unpruned_node_path)
+        max_plan_goal_dist = max(math.hypot(0.92 - pt[0], -0.79 - pt[1]) for pt in node.path_plan)
+        assert max_plan_goal_dist <= initial_goal_dist + 0.02
+
+        node.obstacles = np.array([[0.78, -1.12], [0.76, -1.12], [0.80, -1.12]], dtype=np.float32)
+        node._obstacle_blocking_path = True
+        now_holder[0] = 1605.0
+        node.control_loop()
+        assert node.state == "NAVIGATING"
+    finally:
+        node.destroy_node()
+
+
+def test_chaikin_edt_smoothing_fallback_soft_clearance_and_congestion_mode(monkeypatch):
+    """Verify EDT-verified Chaikin corner smoothing, per-corner fallback, soft clearance penalty, and congestion-mode smoothing."""
+    now_holder = [1700.0]
+    node = _make_node(monkeypatch, now_holder)
+    try:
+        # Build a 4m x 4m (80x80 at 0.05m/px) open static map with origin (-2.0, -2.0)
+        res = 0.05
+        w, h = 80, 80
+        node.static_map_resolution = res
+        node.static_map_origin_x = -2.0
+        node.static_map_origin_y = -2.0
+        node.static_map_width = w
+        node.static_map_height = h
+        occ = np.zeros((h, w), dtype=bool)
+        occ[0, :] = True
+        occ[-1, :] = True
+        occ[:, 0] = True
+        occ[:, -1] = True
+        # 1. Chaikin corner smoothing in open space rounds a 90-deg corner smoothly inside the bend
+        _install_graph_dict(node, {
+            "A": (0.0, 0.0, [("B", 1.0)]),
+            "B": (1.0, 0.0, [("A", 1.0), ("C", 1.0)]),
+            "C": (1.0, 1.0, [("B", 1.0)]),
+        })
+        node.static_wall_mask = occ
+        node._static_wall_edt = distance_transform_edt(~occ).astype(np.float32) * np.float32(res)
+        node.odom_ready = True
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.obstacles = np.empty((0, 2), dtype=np.float32)
+        node.enable_congestion_aware_routing = True  # preserve B so corner is smoothed rather than LoS-shortened A->C
+        node._set_node_path_plan(["A", "B", "C"], "A", 1.0, 1.0)
+        assert node.node_path == ["A", "B", "C"]
+        # Filleted corner must contain points strictly inside the bend (0.65 < x < 0.99, 0.01 < y < 0.35)
+        interior_curve = [
+            pt for pt in node.path_plan
+            if 0.60 < pt[0] < 0.98 and 0.02 < pt[1] < 0.38
+        ]
+        assert len(interior_curve) >= 3, f"Expected smooth Chaikin corner points, got {node.path_plan}"
+
+        # When robot has already passed backward start_node A in congestion mode, A is dropped from node_path too
+        node.current_x = 0.25
+        node.current_y = 0.0
+        node._set_node_path_plan(["A", "B", "C"], "A", 1.0, 1.0)
+        assert node.node_path == ["B", "C"]
+        assert min(pt[0] for pt in node.path_plan) >= 0.24
+        node.current_x = 0.0
+        node.current_y = 0.0
+
+        # 2. If an avoid_zone disc blocks the wide fillet, Chaikin tightens; if it blocks all fillets, it falls back to exact corner
+        node._set_node_path_plan(
+            ["A", "B", "C"], "A", 1.0, 1.0,
+            extra_avoid=[(0.82, 0.18, 0.18)],
+        )
+        assert all(
+            math.hypot(pt[0] - 0.82, pt[1] - 0.18) >= 0.175
+            for pt in node.path_plan
+        )
+        assert min(math.hypot(pt[0] - 1.0, pt[1] - 0.0) for pt in node.path_plan) <= 0.07
+
+        node._set_node_path_plan(
+            ["A", "B", "C"], "A", 1.0, 1.0,
+            extra_avoid=[(0.85, 0.15, 0.1495)],
+        )
+        assert all(
+            math.hypot(pt[0] - 0.85, pt[1] - 0.15) >= 0.149
+            for pt in node.path_plan
+        )
+        assert min(math.hypot(pt[0] - 1.0, pt[1] - 0.0) for pt in node.path_plan) <= 0.01
+
+        # 3. If a static wall corner sits inside the fillet, per-corner EDT fallback protects Corner 1 while smoothing Corner 2
+        occ_corner = occ.copy()
+        # Wall block whose top-right edge reaches near (0.85, 0.15) inside Corner 1 (1.0, 0.0)
+        # Keep (0,0)->(1,0)->(1,1) >= 0.25m clear while the corner cut passes < 0.19m from the block
+        for gy in range(h):
+            wy = -2.0 + (gy + 0.5) * res
+            for gx in range(w):
+                wx = -2.0 + (gx + 0.5) * res
+                if 0.55 <= wx <= 0.75 and 0.25 <= wy <= 0.45:
+                    occ_corner[gy, gx] = True
+        node._static_wall_edt = distance_transform_edt(~occ_corner).astype(np.float32) * np.float32(res)
+        _install_graph_dict(node, {
+            "A": (0.0, 0.0, [("B", 1.0)]),
+            "B": (1.0, 0.0, [("A", 1.0), ("C", 1.0)]),
+            "C": (1.0, 1.2, [("B", 1.0), ("D", 1.0)]),
+            "D": (0.0, 1.2, [("C", 1.0)]),
+        })
+        node._static_wall_edt = distance_transform_edt(~occ_corner).astype(np.float32) * np.float32(res)
+        node._set_node_path_plan(["A", "B", "C", "D"], "A", 0.0, 1.2)
+        # Every segment in path_plan must maintain >= 0.19m wall clearance
+        for (x1, y1, _), (x2, y2, _) in zip(node.path_plan[:-1], node.path_plan[1:]):
+            assert node._is_segment_clear_static(x1, y1, x2, y2, min_clearance_m=0.19)
+        # Corner 2 at C=(1.0, 1.2) is open, so smoothing rounds C (x < 0.98 near y in [0.85, 1.18])
+        c2_curve = [pt for pt in node.path_plan if 0.65 < pt[0] < 0.98 and 0.85 < pt[1] < 1.19]
+        assert len(c2_curve) >= 3
+
+        # 4. Soft clearance penalty replaces hard wide_clear (0.24m) drop and relaxed direct_clear (0.19-0.20m) works
+        occ_aisle = np.zeros((h, w), dtype=bool)
+        occ_aisle[0, :] = True
+        occ_aisle[-1, :] = True
+        occ_aisle[:, 0] = True
+        occ_aisle[:, -1] = True
+        # Put a wall pinching the direct aisle to 0.20m clearance (y_wall at y = +0.20m)
+        for gx in range(w):
+            wx = -2.0 + (gx + 0.5) * res
+            if -0.2 <= wx <= 1.7:
+                gy_w = int((0.20 - (-2.0)) / res)
+                occ_aisle[gy_w, gx] = True
+        _install_graph_dict(node, {
+            "S_tight": (0.4, 0.0, [("G", 1.1)]),
+            "S_wide": (-0.6, -0.6, [("G", 2.2)]),
+            "G": (1.5, 0.0, [("S_tight", 1.1), ("S_wide", 2.2)]),
+        })
+        node._static_wall_edt = distance_transform_edt(~occ_aisle).astype(np.float32) * np.float32(res)
+        node.enable_congestion_aware_routing = False
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        # S_tight approach has 0.20m (<0.24m) clearance, S_wide has >=0.50m but adds >1.8m detour:
+        # without hard wide_clear drop, _plan_best_node_path picks S_tight!
+        path, chosen_start = node._plan_best_node_path("G")
+        assert chosen_start == "S_tight"
+        assert path == ["S_tight", "G"]
+
+        # Relaxed direct_clear (~0.19-0.20m) allows direct straight path when aisle has 0.20m clearance
+        node.goal_callback(SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(x=1.5, y=0.0))))
+        assert node.state == "NAVIGATING"
+        assert all(abs(pt[1]) < 0.05 for pt in node.path_plan)
+    finally:
+        node.destroy_node()

@@ -125,7 +125,7 @@ def test_dynamic_cmd_vel_timeout_switching_on_agv_state(monkeypatch):
         assert node.active_duty_l == 0.0 and node.active_duty_r == 0.0
 
         # 2. Active nav states tighten timeout to 0.45 s
-        for nav_state in ("PLANNING", "navigating", "YIELDING", "DETOURING", "RE_ROUTING", "RECOVERY"):
+        for nav_state in ("PLANNING", "navigating", "YIELDING", "DETOURING", "RE_ROUTING", "RECOVERY", "RECOVERING"):
             _send_state(node, nav_state)
             assert node._nav_active is True
 
@@ -181,6 +181,84 @@ def test_mock_mode_stall_detection_disabled_by_default(monkeypatch):
 
         assert node.motor_stall_latched is False
         assert fault_msgs == []
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize(
+    "fault_state",
+    ("YIELDING", "ESTOP", "OBSTACLE_BLOCKED", "WHEEL_SLIP", "MAP_MISMATCH", "MOTOR_STALL"),
+)
+def test_agv_state_fault_halt_states_call_stop_motors_and_lockout(monkeypatch, fault_state):
+    """Verify all fault/halt /agv_state transitions stop motors immediately and hard faults enforce lockout."""
+    node, clock, _, _ = _make_node_with_fake_clock(monkeypatch)
+    try:
+        node.use_ml_feedforward = False
+        node._load_ff_model()
+
+        _send_state(node, "NAVIGATING")
+        _send_cmd(node, 0.15, 0.0)
+        for _ in range(6):
+            clock.advance(0.02)
+            node.last_cmd_time = clock.now()
+            node.update_odometry()
+        assert node.active_duty_l > 0.0 and node.active_duty_r > 0.0
+
+        stop_calls = []
+        orig_stop = node.stop_motors
+
+        def _spy_stop():
+            stop_calls.append(1)
+            return orig_stop()
+
+        monkeypatch.setattr(node, "stop_motors", _spy_stop)
+
+        _send_state(node, fault_state)
+        assert len(stop_calls) >= 1
+        assert node.active_duty_l == 0.0 and node.active_duty_r == 0.0
+        assert node.target_vx == 0.0 and node.target_wz == 0.0
+
+        # Hard safety faults block non-zero /cmd_vel while latched
+        if fault_state in ("ESTOP", "MOTOR_STALL", "WHEEL_SLIP", "MAP_MISMATCH", "OBSTACLE_BLOCKED"):
+            _send_cmd(node, 0.18, 0.25)
+            clock.advance(0.02)
+            node.update_odometry()
+            assert node.target_vx == 0.0 and node.target_wz == 0.0
+            assert node.active_duty_l == 0.0 and node.active_duty_r == 0.0
+
+        # Severe latched faults preserve lockout even across subsequent non-estop /agv_state
+        if fault_state in ("WHEEL_SLIP", "MAP_MISMATCH", "MOTOR_STALL"):
+            _send_state(node, "IDLE")
+            _send_cmd(node, 0.18, 0.0)
+            clock.advance(0.02)
+            node.update_odometry()
+            assert node.target_vx == 0.0 and node.target_wz == 0.0
+            assert node.active_duty_l == 0.0 and node.active_duty_r == 0.0
+
+        # /agv_estop False clears fault lockout and allows driving again
+        _send_estop(node, False)
+        _send_state(node, "IDLE")
+        _send_cmd(node, 0.15, 0.0)
+        for _ in range(6):
+            clock.advance(0.02)
+            node.last_cmd_time = clock.now()
+            node.update_odometry()
+        assert node.active_duty_l > 0.0 and node.active_duty_r > 0.0
+    finally:
+        node.destroy_node()
+
+
+def test_motor_fault_publisher_transient_local_qos():
+    """Verify /motor_fault uses TRANSIENT_LOCAL depth=1 RELIABLE QoS so late subscribers receive latched faults."""
+    from rclpy.qos import QoSDurabilityPolicy, QoSReliabilityPolicy
+
+    hdn = _load_hw_drive_module()
+    node = hdn.AMRHardwareDriveNode()
+    try:
+        qos = node.motor_fault_pub.qos_profile
+        assert qos.durability == QoSDurabilityPolicy.TRANSIENT_LOCAL
+        assert qos.reliability == QoSReliabilityPolicy.RELIABLE
+        assert qos.depth == 1
     finally:
         node.destroy_node()
 
@@ -344,5 +422,83 @@ def test_stall_detection_no_false_trip_below_duty_or_when_ticks_resume(monkeypat
 
         assert node.motor_stall_latched is False
         assert fault_msgs == []
+    finally:
+        node.destroy_node()
+
+
+@pytest.mark.parametrize(
+    "fault_state",
+    ("YIELDING", "ESTOP", "OBSTACLE_BLOCKED", "WHEEL_SLIP", "MAP_MISMATCH", "MOTOR_STALL"),
+)
+def test_agv_state_fault_halt_states_call_stop_motors_and_lockout(monkeypatch, fault_state):
+    """Verify all fault/halt /agv_state transitions stop motors immediately and hard faults enforce lockout."""
+    node, clock, _, _ = _make_node_with_fake_clock(monkeypatch)
+    try:
+        node.use_ml_feedforward = False
+        node._load_ff_model()
+
+        _send_state(node, "NAVIGATING")
+        _send_cmd(node, 0.15, 0.0)
+        for _ in range(6):
+            clock.advance(0.02)
+            node.last_cmd_time = clock.now()
+            node.update_odometry()
+        assert node.active_duty_l > 0.0 and node.active_duty_r > 0.0
+
+        stop_calls = []
+        orig_stop = node.stop_motors
+
+        def _spy_stop():
+            stop_calls.append(1)
+            return orig_stop()
+
+        monkeypatch.setattr(node, "stop_motors", _spy_stop)
+
+        _send_state(node, fault_state)
+        assert len(stop_calls) >= 1
+        assert node.active_duty_l == 0.0 and node.active_duty_r == 0.0
+        assert node.target_vx == 0.0 and node.target_wz == 0.0
+
+        # Hard safety faults block non-zero /cmd_vel while latched
+        if fault_state in ("ESTOP", "MOTOR_STALL", "WHEEL_SLIP", "MAP_MISMATCH", "OBSTACLE_BLOCKED"):
+            _send_cmd(node, 0.18, 0.25)
+            clock.advance(0.02)
+            node.update_odometry()
+            assert node.target_vx == 0.0 and node.target_wz == 0.0
+            assert node.active_duty_l == 0.0 and node.active_duty_r == 0.0
+
+        # Severe latched faults preserve lockout even across subsequent non-estop /agv_state
+        if fault_state in ("WHEEL_SLIP", "MAP_MISMATCH", "MOTOR_STALL"):
+            _send_state(node, "IDLE")
+            _send_cmd(node, 0.18, 0.0)
+            clock.advance(0.02)
+            node.update_odometry()
+            assert node.target_vx == 0.0 and node.target_wz == 0.0
+            assert node.active_duty_l == 0.0 and node.active_duty_r == 0.0
+
+        # /agv_estop False clears fault lockout and allows driving again
+        _send_estop(node, False)
+        _send_state(node, "IDLE")
+        _send_cmd(node, 0.15, 0.0)
+        for _ in range(6):
+            clock.advance(0.02)
+            node.last_cmd_time = clock.now()
+            node.update_odometry()
+        assert node.active_duty_l > 0.0 and node.active_duty_r > 0.0
+    finally:
+        node.destroy_node()
+
+
+def test_motor_fault_publisher_transient_local_qos():
+    """Verify /motor_fault uses TRANSIENT_LOCAL depth=1 RELIABLE QoS so late subscribers receive latched faults."""
+    from rclpy.qos import QoSDurabilityPolicy, QoSReliabilityPolicy
+
+    hdn = _load_hw_drive_module()
+    node = hdn.AMRHardwareDriveNode()
+    try:
+        qos = node.motor_fault_pub.qos_profile
+        assert qos.durability == QoSDurabilityPolicy.TRANSIENT_LOCAL
+        assert qos.reliability == QoSReliabilityPolicy.RELIABLE
+        assert qos.depth == 1
     finally:
         node.destroy_node()

@@ -39,8 +39,18 @@ def generate_launch_description():
     default_rviz_config = os.path.join(pkg_agv, 'config', 'agv_hardware_mapping.rviz')
     default_explore_params = os.path.join(pkg_agv, 'config', 'nav2_params_hardware_explore.yaml')
 
-    # Fallback to source directory paths if share directory is not yet built
-    ws_src_config = os.path.join(os.path.expanduser('~'), 'AMR', 'AMR-main', 'src', 'agv_description', 'config')
+    # Fallback to source directory paths if share directory is not yet built (honoring AMR_WS)
+    env_ws = os.environ.get('AMR_WS', '').strip()
+    ws_candidates = [env_ws] if env_ws else []
+    ws_candidates.extend([
+        os.path.join(os.path.expanduser('~'), 'AMR', 'AMR-main'),
+        os.path.join(os.path.expanduser('~'), 'AMR'),
+    ])
+    ws_src_config = os.path.join(ws_candidates[0], 'src', 'agv_description', 'config')
+    for ws_cand in ws_candidates:
+        if ws_cand and os.path.exists(os.path.join(ws_cand, 'src', 'agv_description', 'config')):
+            ws_src_config = os.path.join(ws_cand, 'src', 'agv_description', 'config')
+            break
     if not os.path.exists(default_slam_params) and os.path.exists(os.path.join(ws_src_config, 'mapper_params_hardware.yaml')):
         default_slam_params = os.path.join(ws_src_config, 'mapper_params_hardware.yaml')
     if not os.path.exists(default_rviz_config) and os.path.exists(os.path.join(ws_src_config, 'agv_hardware_mapping.rviz')):
@@ -58,7 +68,7 @@ def generate_launch_description():
         description='Full path to SLAM Toolbox yaml parameters file'
     )
     declare_use_rviz = DeclareLaunchArgument(
-        'use_rviz', default_value='true',
+        'use_rviz', default_value='false',
         description='Whether to start RViz2 visualization'
     )
     declare_rviz_config = DeclareLaunchArgument(

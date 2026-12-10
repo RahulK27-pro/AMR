@@ -14,20 +14,85 @@ WS_ROOT="$(cd "$BRIDGE_DIR/../.." && pwd)"
 
 AMR_MODE="${AMR_MODE:-sim}"
 AMR_PI_IP="${AMR_PI_IP:-10.244.248.208}"
+AMR_BRIDGE_PORT="${AMR_BRIDGE_PORT:-8000}"
 
-if [[ "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+_is_ip_or_local() {
+    [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "$1" = "localhost" ] || [ "$1" = "::1" ]
+}
+
+POSITIONAL_ARGS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --port)
+            if [ $# -lt 2 ]; then
+                echo "[ERROR] --port requires a port number" >&2
+                exit 1
+            fi
+            AMR_BRIDGE_PORT="$2"
+            shift 2
+            ;;
+        --port=*)
+            AMR_BRIDGE_PORT="${1#--port=}"
+            shift
+            ;;
+        --mode)
+            if [ $# -lt 2 ]; then
+                echo "[ERROR] --mode requires 'sim' or 'hardware'" >&2
+                exit 1
+            fi
+            AMR_MODE="$2"
+            shift 2
+            ;;
+        --mode=*)
+            AMR_MODE="${1#--mode=}"
+            shift
+            ;;
+        --pi-ip)
+            if [ $# -lt 2 ]; then
+                echo "[ERROR] --pi-ip requires an address" >&2
+                exit 1
+            fi
+            AMR_PI_IP="$2"
+            shift 2
+            ;;
+        --pi-ip=*)
+            AMR_PI_IP="${1#--pi-ip=}"
+            shift
+            ;;
+        *)
+            POSITIONAL_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+ARG1="${POSITIONAL_ARGS[0]:-}"
+ARG2="${POSITIONAL_ARGS[1]:-}"
+
+if [ -n "$ARG1" ] && _is_ip_or_local "$ARG1"; then
     AMR_MODE="hardware"
-    AMR_PI_IP="$1"
-elif [ "${1:-}" = "hardware" ] || [ "${1:-}" = "hw" ]; then
+    AMR_PI_IP="$ARG1"
+elif [ "$ARG1" = "hardware" ] || [ "$ARG1" = "hw" ]; then
     AMR_MODE="hardware"
-    if [[ "${2:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        AMR_PI_IP="$2"
+    if [ -n "$ARG2" ] && _is_ip_or_local "$ARG2"; then
+        AMR_PI_IP="$ARG2"
     fi
-elif [ "${1:-}" = "sim" ] || [ "${1:-}" = "simulation" ]; then
+elif [ "$ARG1" = "sim" ] || [ "$ARG1" = "simulation" ]; then
     AMR_MODE="sim"
-    if [[ "${2:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        AMR_PI_IP="$2"
+    if [ -n "$ARG2" ] && _is_ip_or_local "$ARG2"; then
+        AMR_PI_IP="$ARG2"
     fi
+fi
+
+if [ "$AMR_MODE" = "hw" ]; then
+    AMR_MODE="hardware"
+elif [ "$AMR_MODE" = "simulation" ]; then
+    AMR_MODE="sim"
+fi
+
+if ! [[ "$AMR_BRIDGE_PORT" =~ ^[0-9]+$ ]] || [ "$AMR_BRIDGE_PORT" -lt 1 ] || [ "$AMR_BRIDGE_PORT" -gt 65535 ]; then
+    echo "[ERROR] Invalid bridge port: $AMR_BRIDGE_PORT" >&2
+    exit 1
 fi
 
 echo "=============================================="
@@ -37,6 +102,7 @@ echo "  Mode      : $AMR_MODE"
 if [ "$AMR_MODE" = "hardware" ]; then
 echo "  Target Pi : $AMR_PI_IP"
 fi
+echo "  Port      : $AMR_BRIDGE_PORT"
 echo "=============================================="
 
 # Source ROS 2 if not already sourced
@@ -57,10 +123,16 @@ fi
 export AMR_WS="$WS_ROOT"
 export AMR_MODE="$AMR_MODE"
 export AMR_PI_IP="$AMR_PI_IP"
+export AMR_BRIDGE_PORT="$AMR_BRIDGE_PORT"
 
 if [ "$AMR_MODE" = "hardware" ]; then
     unset ROS_LOCALHOST_ONLY
-    if [ -f "$WS_ROOT/scripts/hardware/env_hardware.sh" ]; then
+    if [ "$AMR_PI_IP" = "127.0.0.1" ] || [ "$AMR_PI_IP" = "localhost" ] || [ "$AMR_PI_IP" = "::1" ]; then
+        # Local Pi 5 mode: avoid loopback-only CycloneDDS lock-in
+        unset CYCLONEDDS_URI
+        export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-7}"
+        export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
+    elif [ -f "$WS_ROOT/scripts/hardware/env_hardware.sh" ]; then
         source "$WS_ROOT/scripts/hardware/env_hardware.sh" "$AMR_PI_IP"
     else
         export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-7}"
@@ -77,31 +149,49 @@ else
     export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
 fi
 
-# Install Python deps if missing (includes websockets for uvicorn WebSocket support)
+# Install Python deps if missing (includes websockets for uvicorn WebSocket support & yaml/scipy/cv2)
 echo "[bridge] Checking Python dependencies..."
-if ! python3 -c "import fastapi, uvicorn, pydantic, PIL, numpy, websockets" 2>/dev/null; then
+if ! python3 -c "import fastapi, uvicorn, pydantic, PIL, numpy, websockets, yaml, scipy, cv2" 2>/dev/null; then
     pip install --break-system-packages -q -r "$BRIDGE_DIR/requirements.txt" 2>/dev/null || \
     pip install -q -r "$BRIDGE_DIR/requirements.txt"
 fi
 
-# Terminate any existing bridge server instances on port 8000
-OLD_PID=$(lsof -Pi :8000 -sTCP:LISTEN -t 2>/dev/null || true)
+# Gracefully terminate any existing bridge server instances on AMR_BRIDGE_PORT (avoiding orphan leaks)
+OLD_PID=$(lsof -Pi :"$AMR_BRIDGE_PORT" -sTCP:LISTEN -t 2>/dev/null || true)
 if [ -n "$OLD_PID" ]; then
-    echo "[bridge] Port 8000 is already in use by PID $OLD_PID. Stopping previous instance..."
-    kill -9 $OLD_PID 2>/dev/null || true
-    sleep 1
+    echo "[bridge] Port $AMR_BRIDGE_PORT is already in use by PID $OLD_PID. Stopping previous instance gracefully..."
+    kill -TERM $OLD_PID 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+        STILL_ALIVE=""
+        for p in $OLD_PID; do
+            if kill -0 "$p" 2>/dev/null; then
+                STILL_ALIVE="1"
+                break
+            fi
+        done
+        if [ -z "$STILL_ALIVE" ]; then
+            break
+        fi
+        sleep 0.25
+    done
+    for p in $OLD_PID; do
+        if kill -0 "$p" 2>/dev/null; then
+            echo "[bridge] Previous bridge PID $p did not exit after SIGTERM; escalating to SIGKILL."
+            kill -KILL "$p" 2>/dev/null || true
+        fi
+    done
 fi
 
 echo ""
-echo "[bridge] Starting FastAPI bridge on http://0.0.0.0:8000 (mode=$AMR_MODE)"
-echo "[bridge] WebSocket telemetry: ws://0.0.0.0:8000/ws/telemetry"
-echo "[bridge] Map endpoint:        http://0.0.0.0:8000/api/map"
+echo "[bridge] Starting FastAPI bridge on http://0.0.0.0:$AMR_BRIDGE_PORT (mode=$AMR_MODE)"
+echo "[bridge] WebSocket telemetry: ws://0.0.0.0:$AMR_BRIDGE_PORT/ws/telemetry"
+echo "[bridge] Map endpoint:        http://0.0.0.0:$AMR_BRIDGE_PORT/api/map"
 echo ""
-echo "Open web dashboard at:  http://localhost:5173"
+echo "Open web dashboard at:  http://localhost:$AMR_BRIDGE_PORT  (or dev server http://localhost:5173)"
 echo ""
 
 export RCUTILS_LOGGING_SEVERITY_THRESHOLD=ERROR
 export LIBGL_ALWAYS_SOFTWARE=1
 export MESA_GL_VERSION_OVERRIDE=3.3
 
-exec python3 "$BRIDGE_DIR/bridge_server.py" --mode "$AMR_MODE" --pi-ip "$AMR_PI_IP"
+exec python3 "$BRIDGE_DIR/bridge_server.py" --mode "$AMR_MODE" --pi-ip "$AMR_PI_IP" --port "$AMR_BRIDGE_PORT"

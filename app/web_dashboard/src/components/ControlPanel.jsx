@@ -1,6 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
 import bridge from '../services/amrBridge';
 
+const ACTIVE_NAV_STATES = new Set([
+  'PLANNING',
+  'NAVIGATING',
+  'YIELDING',
+  'DETOURING',
+  'RE_ROUTING',
+  'RECOVERY',
+  'RECOVERING',
+]);
+const MAX_NODE_OPTIONS = 250;
+
 export default function ControlPanel({
   telemetry,
   selectedNodes = [],
@@ -104,14 +115,25 @@ export default function ControlPanel({
   }, [graphNodes]);
 
   const filteredNodes = useMemo(() => {
-    if (!nodeFilterQuery.trim()) return sortedNodes;
     const q = nodeFilterQuery.toLowerCase().trim();
-    return sortedNodes.filter((n) => n.id.toLowerCase().includes(q));
+    if (!q) return sortedNodes;
+    return sortedNodes.filter((n) =>
+      n.id.toLowerCase().includes(q) ||
+      `${Number(n.x).toFixed(2)}, ${Number(n.y).toFixed(2)}`.includes(q)
+    );
   }, [sortedNodes, nodeFilterQuery]);
 
   const selectedNodeObj = useMemo(() => {
     return graphNodes.find((n) => n.id === newPlaceNodeId) || null;
   }, [graphNodes, newPlaceNodeId]);
+
+  const visibleNodeOptions = useMemo(() => {
+    const capped = filteredNodes.slice(0, MAX_NODE_OPTIONS);
+    if (selectedNodeObj && !capped.some((n) => n.id === selectedNodeObj.id)) {
+      return [selectedNodeObj, ...capped];
+    }
+    return capped;
+  }, [filteredNodes, selectedNodeObj]);
 
   const handleToggleAddPlace = () => {
     const next = !isAddingPlace;
@@ -206,18 +228,33 @@ export default function ControlPanel({
   const navState = telemetry?.nav_state;
   const isEstopActive = navState === 'ESTOP' || Boolean(telemetry?.estop_active);
   const locStatus = telemetry?.localization_status?.status;
-  const isSafetyFaulted =
-    navState === 'WHEEL_SLIP' ||
+  const motorFault = telemetry?.motor_fault;
+  const isMotorStall =
+    navState === 'MOTOR_STALL' ||
+    (motorFault && typeof motorFault === 'object' && motorFault.fault === 'MOTOR_STALL');
+  const isObstacleBlocked = navState === 'OBSTACLE_BLOCKED';
+  const isWheelSlip = navState === 'WHEEL_SLIP';
+  const isMapMismatch =
     navState === 'MAP_MISMATCH' ||
     locStatus === 'MAP_MISMATCH' ||
     locStatus === 'MAP_MISSING' ||
     locStatus === 'SCAN_MISSING';
+  const isSafetyFaulted =
+    isMotorStall ||
+    isObstacleBlocked ||
+    isWheelSlip ||
+    isMapMismatch;
   const isDispatchBlocked = isEstopActive || isSafetyFaulted;
   const dispatchLockLabel = isEstopActive
     ? 'E-STOP LOCKED'
-    : navState === 'WHEEL_SLIP'
+    : isMotorStall
+    ? 'MOTOR STALL HALT'
+    : isObstacleBlocked
+    ? 'OBSTACLE BLOCKED'
+    : isWheelSlip
     ? 'WHEEL SLIP HALT'
     : 'MAP MISMATCH';
+  const isLocalPi = ['127.0.0.1', 'localhost', '::1'].includes((piIp || '').trim());
 
   const handleDispatchSelectedPlace = async () => {
     if (isDispatchBlocked) return;
@@ -244,7 +281,7 @@ export default function ControlPanel({
 
   useEffect(() => {
     // If robot starts actively navigating or planning, default to auto mode
-    if (navState === 'NAVIGATING' || navState === 'PLANNING') {
+    if (ACTIVE_NAV_STATES.has(navState)) {
       if (setControlMode) setControlMode('auto');
     }
   }, [navState, setControlMode]);
@@ -433,13 +470,15 @@ export default function ControlPanel({
               <>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
                   <span className="text-dim" style={{ textTransform: 'uppercase', fontSize: 10, letterSpacing: '0.04em' }}>
-                    Pi 5 ({piIp}):
+                    Pi 5 ({isLocalPi ? `Local ${piIp}` : piIp}):
                   </span>
                   <span
                     style={{
                       color: hwLink?.sensors_ready
                         ? '#10b981'
                         : piSsh?.state === 'STARTING'
+                        ? '#38bdf8'
+                        : isLocalPi
                         ? '#38bdf8'
                         : piSsh?.ssh_ready
                         ? '#f59e0b'
@@ -454,6 +493,8 @@ export default function ControlPanel({
                       ? 'Booting Pi Stack (Hold Still)...'
                       : piSsh?.remote_running
                       ? 'Pi Booting Sensors...'
+                      : isLocalPi
+                      ? 'Local Mode (No SSH/SCP)'
                       : piSsh?.ssh_ready
                       ? 'SSH Ready (Pi Standby)'
                       : 'Run ./scripts/hardware/start_hardware.sh on Pi'}
@@ -464,9 +505,12 @@ export default function ControlPanel({
                     Nav Speeds / BT:
                   </span>
                   <span className="text-mono" style={{ fontSize: 10, color: 'var(--text-secondary)' }}>
-                    {telemetry?.nav_limits?.max_linear_speed != null
-                      ? `${Number(telemetry.nav_limits.max_linear_speed).toFixed(2)} m/s`
-                      : '0.13 m/s'}
+                    {telemetry?.nav_limits
+                      ? `${Number(telemetry.nav_limits.cruise_linear_speed ?? 0.20).toFixed(2)} m/s cruise / ${Number(
+                          telemetry.nav_limits.effective_max_linear_speed ??
+                            ((telemetry.nav_limits.max_linear_speed ?? 0.28) * (telemetry.nav_limits.speed_cap_ratio ?? 0.70))
+                        ).toFixed(3)} m/s cap`
+                      : '0.20 m/s cruise / 0.196 m/s cap'}
                     {' · '}
                     {telemetry?.nav_limits?.use_bt ? 'BT On' : 'BT Off'}
                   </span>
@@ -642,7 +686,7 @@ export default function ControlPanel({
                 </div>
               </div>
             )}
-            {navState === 'WHEEL_SLIP' && (
+            {isWheelSlip && (
               <div
                 style={{
                   marginTop: 6,
@@ -665,6 +709,104 @@ export default function ControlPanel({
                     Clear Fault
                   </button>
                 </div>
+              </div>
+            )}
+            {isMotorStall && (
+              <div
+                style={{
+                  marginTop: 6,
+                  padding: '6px 8px',
+                  borderRadius: 5,
+                  background: 'rgba(239, 68, 68, 0.16)',
+                  border: '1px solid rgba(239, 68, 68, 0.55)',
+                  color: '#f87171',
+                  fontSize: 11,
+                  fontWeight: 600,
+                }}
+              >
+                MOTOR_STALL LATCHED: {motorFault?.side ? `${motorFault.side} wheel` : 'Drive motor'} stalled
+                {motorFault?.duty_pct != null ? ` (duty ${motorFault.duty_pct}%` : ''}
+                {motorFault?.stall_sec != null ? ` for ${motorFault.stall_sec}s)` : motorFault?.duty_pct != null ? ')' : ''}.
+                Check wheel obstruction, then clear fault to unlock drive.
+                <div className="flex-row mt-xs" style={{ gap: 6, marginTop: 6 }}>
+                  <button
+                    className="btn btn--danger btn--sm"
+                    onClick={() => bridge.clearEstop()}
+                    style={{ fontSize: 10, padding: '3px 8px' }}
+                  >
+                    Clear Fault (Reset E-STOP)
+                  </button>
+                </div>
+              </div>
+            )}
+            {isObstacleBlocked && (
+              <div
+                style={{
+                  marginTop: 6,
+                  padding: '6px 8px',
+                  borderRadius: 5,
+                  background: 'rgba(239, 68, 68, 0.15)',
+                  border: '1px solid rgba(239, 68, 68, 0.5)',
+                  color: '#f87171',
+                  fontSize: 11,
+                  fontWeight: 600,
+                }}
+              >
+                OBSTACLE_BLOCKED: Path blocked and recovery exhausted; motors halted. Clear obstacle before resuming.
+                <div className="flex-row mt-xs" style={{ gap: 6, marginTop: 6 }}>
+                  <button
+                    className="btn btn--secondary btn--sm"
+                    onClick={() => bridge.clearEstop()}
+                    style={{ fontSize: 10, padding: '3px 8px' }}
+                  >
+                    Clear Fault
+                  </button>
+                  <button
+                    className="btn btn--ghost btn--sm"
+                    onClick={handleCancelPlaceNav}
+                    style={{ fontSize: 10, padding: '3px 8px' }}
+                  >
+                    Cancel Nav
+                  </button>
+                </div>
+              </div>
+            )}
+            {(navState === 'RECOVERY' || navState === 'RECOVERING' || navState === 'DETOURING' || navState === 'RE_ROUTING' || navState === 'PREEMPTED') && (
+              <div
+                style={{
+                  marginTop: 6,
+                  padding: '5px 8px',
+                  borderRadius: 5,
+                  background:
+                    navState === 'RECOVERY' || navState === 'RECOVERING'
+                      ? 'rgba(168, 85, 247, 0.14)'
+                      : navState === 'PREEMPTED'
+                      ? 'rgba(245, 158, 11, 0.14)'
+                      : 'rgba(6, 182, 212, 0.14)',
+                  border: `1px solid ${
+                    navState === 'RECOVERY' || navState === 'RECOVERING'
+                      ? 'rgba(168, 85, 247, 0.45)'
+                      : navState === 'PREEMPTED'
+                      ? 'rgba(245, 158, 11, 0.45)'
+                      : 'rgba(6, 182, 212, 0.45)'
+                  }`,
+                  color:
+                    navState === 'RECOVERY' || navState === 'RECOVERING'
+                      ? '#c084fc'
+                      : navState === 'PREEMPTED'
+                      ? '#fbbf24'
+                      : '#38bdf8',
+                  fontSize: 11,
+                  fontWeight: 600,
+                }}
+              >
+                {navState === 'RECOVERY' || navState === 'RECOVERING'
+                  ? `${navState}: Executing LiDAR-guarded recovery maneuver...`
+                  : navState === 'DETOURING'
+                  ? 'DETOURING: Navigating dynamic detour around obstacle...'
+                  : navState === 'RE_ROUTING'
+                  ? 'RE_ROUTING: Recomputing global topological route...'
+                  : 'PREEMPTED: Active goal preempted by new dispatch or coordinator.'}
               </div>
             )}
             {!externalRunning && systemState === 'STOPPED' && (
@@ -824,24 +966,33 @@ export default function ControlPanel({
                   value={newPlaceNodeId}
                   onChange={(e) => setNewPlaceNodeId(e.target.value)}
                 >
-                  <option value="">-- Select Node ({sortedNodes.length} available) --</option>
-                  {filteredNodes.slice(0, 300).map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {n.id} (x: {n.x.toFixed(2)}, y: {n.y.toFixed(2)})
-                    </option>
-                  ))}
+                  <option value="">-- Select Node ({filteredNodes.length}/{sortedNodes.length}) --</option>
+                  {visibleNodeOptions.length === 0 ? (
+                    <option value="" disabled>No matching nodes</option>
+                  ) : (
+                    visibleNodeOptions.map((n) => (
+                      <option key={n.id} value={n.id}>
+                        {n.id} (x: {n.x.toFixed(2)}, y: {n.y.toFixed(2)})
+                      </option>
+                    ))
+                  )}
                 </select>
-                {sortedNodes.length > 30 && (
+                {sortedNodes.length > 15 && (
                   <input
                     type="text"
                     placeholder="Search node..."
                     value={nodeFilterQuery}
                     onChange={(e) => setNodeFilterQuery(e.target.value)}
                     className="input-field"
-                    style={{ width: 95, padding: '5px 6px', fontSize: 11 }}
+                    style={{ width: 105, padding: '5px 6px', fontSize: 11 }}
                   />
                 )}
               </div>
+              {filteredNodes.length > MAX_NODE_OPTIONS && (
+                <div className="text-dim" style={{ fontSize: 10, marginTop: 2 }}>
+                  Showing {visibleNodeOptions.length} of {filteredNodes.length} matches — search to narrow.
+                </div>
+              )}
               <div className="text-dim" style={{ fontSize: 10, marginTop: 3 }}>
                 Tip: You can also click any node on the map canvas to select it.
               </div>
@@ -914,11 +1065,11 @@ export default function ControlPanel({
         )}
 
         {/* Active Navigation HUD if AMR is currently navigating to a place */}
-        {activePlaceNav && (activePlaceNav.status === 'NAVIGATING' || navState === 'NAVIGATING') && (
+        {activePlaceNav && (activePlaceNav.status === 'NAVIGATING' || ACTIVE_NAV_STATES.has(navState) || isObstacleBlocked) && (
           <div className="active-place-hud-banner mt-sm">
             <div className="flex-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-              <span className="live-pill" style={{ fontSize: 10, padding: '2px 8px' }}>
-                <span className="pulse-dot" /> NAVIGATING
+              <span className={`nav-state-badge nav-state--${navState || 'NAVIGATING'}`} style={{ fontSize: 10, padding: '2px 8px' }}>
+                <span className="pulse-dot" /> {navState || activePlaceNav.status}
               </span>
               <span className="text-mono text-xs" style={{ color: 'var(--accent-cyan)' }}>
                 {activePlaceNav.distance_to_target_m != null ? `${activePlaceNav.distance_to_target_m} m away` : ''}

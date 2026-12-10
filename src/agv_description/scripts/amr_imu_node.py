@@ -69,6 +69,7 @@ class AMRIMUNode(Node):
         self.declare_parameter('bias_ema_alpha', 0.005)
         self.declare_parameter('max_bias_update_delta', 0.03)
         self.declare_parameter('odom_stale_sec', 0.5)
+        self.declare_parameter('allow_mock', True)
 
         self.bus_num = self.get_parameter('i2c_bus').value
         self.addr = self.get_parameter('i2c_address').value
@@ -92,9 +93,12 @@ class AMRIMUNode(Node):
             self.get_parameter('max_bias_update_delta').value
         )
         self.odom_stale_sec = float(self.get_parameter('odom_stale_sec').value)
+        self.allow_mock = bool(self.get_parameter('allow_mock').value)
 
         self.bus = None
         self.mock_mode = False
+        self._calibrated = not self.do_calib
+        self._last_reopen_mono = 0.0
 
         # Gyro zero-rate bias
         self.bias_gx = 0.0
@@ -125,38 +129,80 @@ class AMRIMUNode(Node):
 
         self.get_logger().info(f"AMR IMU Node online (Publishing /imu/data, /imu/pose, /imu/accel @ {self.rate} Hz)")
 
-    def _init_i2c(self):
-        try:
+    def _close_bus(self):
+        if self.bus is not None:
             try:
-                from smbus2 import SMBus
-            except ImportError:
-                from smbus import SMBus
+                self.bus.close()
+            except Exception:
+                pass
+            self.bus = None
 
-            self.bus = SMBus(self.bus_num)
+    def _open_and_init_bus(self):
+        self._close_bus()
+        try:
+            from smbus2 import SMBus
+        except ImportError:
+            from smbus import SMBus
 
-            # Wake up chip (clear SLEEP bit in PWR_MGMT_1)
-            self.bus.write_byte_data(self.addr, REG_PWR_MGMT_1, 0x00)
-            time.sleep(0.05)
+        self.bus = SMBus(self.bus_num)
 
-            # Check WHO_AM_I (0x68/0x70 for MPU6500, 0x71/0x73/0x74/0x75 for MPU9250/9255)
-            wai = self.bus.read_byte_data(self.addr, REG_WHO_AM_I)
-            if wai in (0x00, 0xFF):
-                raise RuntimeError(f"Invalid IMU WHO_AM_I=0x{wai:02X} at 0x{self.addr:02X}")
-            if wai not in (0x68, 0x70, 0x71, 0x73, 0x74, 0x75):
-                self.get_logger().warn(f"Unexpected IMU WHO_AM_I=0x{wai:02X} at 0x{self.addr:02X}")
-            self.get_logger().info(f"IMU detected at 0x{self.addr:02X} (WHO_AM_I = 0x{wai:02X})")
+        # Wake up chip (clear SLEEP bit in PWR_MGMT_1)
+        self.bus.write_byte_data(self.addr, REG_PWR_MGMT_1, 0x00)
+        time.sleep(0.05)
 
-            # Configure ±2g and ±250°/s
-            self.bus.write_byte_data(self.addr, REG_ACCEL_CONFIG, 0x00)
-            self.bus.write_byte_data(self.addr, REG_GYRO_CONFIG, 0x00)
-            time.sleep(0.02)
+        # Check WHO_AM_I (0x68/0x70 for MPU6500, 0x71/0x73/0x74/0x75 for MPU9250/9255)
+        wai = self.bus.read_byte_data(self.addr, REG_WHO_AM_I)
+        if wai in (0x00, 0xFF):
+            raise RuntimeError(f"Invalid IMU WHO_AM_I=0x{wai:02X} at 0x{self.addr:02X}")
+        if wai not in (0x68, 0x70, 0x71, 0x73, 0x74, 0x75):
+            self.get_logger().warn(f"Unexpected IMU WHO_AM_I=0x{wai:02X} at 0x{self.addr:02X}")
+        self.get_logger().info(f"IMU detected at 0x{self.addr:02X} (WHO_AM_I = 0x{wai:02X})")
 
-            if self.do_calib:
+        # Configure ±2g and ±250°/s
+        self.bus.write_byte_data(self.addr, REG_ACCEL_CONFIG, 0x00)
+        self.bus.write_byte_data(self.addr, REG_GYRO_CONFIG, 0x00)
+        time.sleep(0.02)
+
+    def _reopen_i2c(self, calibrate: bool = False) -> bool:
+        try:
+            self._open_and_init_bus()
+            if calibrate:
                 self._calibrate_gyro()
-
+            self._i2c_err_count = 0
+            return True
         except Exception as e:
-            self.get_logger().warn(f"Failed to open I2C bus {self.bus_num} ({e}). Running in MOCK mode.")
+            self._close_bus()
+            self.get_logger().warn(f"IMU SMBus reopen failed on bus {self.bus_num}: {e}")
+            return False
+
+    def _init_i2c(self):
+        max_attempts = 1 if self.allow_mock else 3
+        last_err = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                self._open_and_init_bus()
+                if self.do_calib:
+                    self._calibrate_gyro()
+                self._i2c_err_count = 0
+                return
+            except Exception as e:
+                last_err = e
+                self._close_bus()
+                if attempt < max_attempts:
+                    self.get_logger().warn(
+                        f"IMU I2C init attempt {attempt}/{max_attempts} failed ({e}); retrying..."
+                    )
+                    time.sleep(0.25)
+
+        if self.allow_mock:
+            self.get_logger().warn(f"Failed to open I2C bus {self.bus_num} ({last_err}). Running in MOCK mode.")
             self.mock_mode = True
+        else:
+            self.get_logger().error(
+                f"Failed to open I2C bus {self.bus_num} ({last_err}) with allow_mock=False; "
+                "refusing mock mode and will retry SMBus reopen."
+            )
+            self.mock_mode = False
 
     def _calibrate_gyro(self):
         self.get_logger().info("Calibrating gyroscope zero-rate bias (keep robot stationary)...")
@@ -185,6 +231,7 @@ class AMRIMUNode(Node):
         self.get_logger().info(
             f"Gyroscope calibration complete ({valid_samples}/{samples} samples): bias_z = {self.bias_gz:.4f} rad/s"
         )
+        self._calibrated = True
 
     def _now_sec(self) -> float:
         return self.get_clock().now().nanoseconds / 1e9
@@ -273,6 +320,13 @@ class AMRIMUNode(Node):
             ax, ay, az = 0.0, 0.0, GRAVITY_MSS
             gx, gy, gz = 0.0, 0.0, 0.0
         else:
+            if not self.allow_mock and self.bus is None:
+                now_mono = time.monotonic()
+                if (now_mono - self._last_reopen_mono) >= 1.0:
+                    self._last_reopen_mono = now_mono
+                    self._reopen_i2c(calibrate=(self.do_calib and not self._calibrated))
+                self.last_time = current_time
+                return
             try:
                 # Read Accel (XYZ)
                 raw_acc = self._read_raw_16(REG_ACCEL_XOUT_H, 3)
@@ -303,16 +357,14 @@ class AMRIMUNode(Node):
                 self._i2c_err_count = 0
 
             except OSError as e:
-                # Occasional I2C bus noise/transient NACK — skip sample, wake chip if sustained
+                # Occasional I2C bus noise/transient NACK — skip sample, close & reopen SMBus if sustained
                 self._i2c_err_count += 1
-                if self._i2c_err_count == 25 or (self._i2c_err_count > 25 and self._i2c_err_count % 100 == 0):
-                    self.get_logger().warn(f"IMU I2C read error streak ({self._i2c_err_count}): {e}. Re-initializing registers...")
-                    try:
-                        self.bus.write_byte_data(self.addr, REG_PWR_MGMT_1, 0x00)
-                        self.bus.write_byte_data(self.addr, REG_ACCEL_CONFIG, 0x00)
-                        self.bus.write_byte_data(self.addr, REG_GYRO_CONFIG, 0x00)
-                    except Exception:
-                        pass
+                if self._i2c_err_count == 10 or (self._i2c_err_count > 10 and self._i2c_err_count % 50 == 0):
+                    self.get_logger().warn(
+                        f"IMU I2C read error streak ({self._i2c_err_count}): {e}. Closing & reopening SMBus..."
+                    )
+                    self._last_reopen_mono = time.monotonic()
+                    self._reopen_i2c(calibrate=False)
                 self.last_time = current_time
                 return
 

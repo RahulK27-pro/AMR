@@ -3,35 +3,70 @@
  *
  * Usage:
  *   import bridge from './amrBridge';
- *   bridge.connect('192.168.1.100', 8000);
+ *   bridge.connect();
  *   bridge.onTelemetry((data) => { ... });
  *   bridge.sendGoal(x, y);
  *   bridge.sendCmdVel(linear, angular);
  *   bridge.sendStop();
  */
 
-const DEFAULT_HOST = window.location.hostname;
-const DEFAULT_PORT = 8000;
+const isBrowser = typeof window !== 'undefined' && typeof window.location !== 'undefined';
+const DEFAULT_HTTP_PROTOCOL = isBrowser && window.location.protocol === 'https:' ? 'https:' : 'http:';
+const DEFAULT_WS_PROTOCOL = DEFAULT_HTTP_PROTOCOL === 'https:' ? 'wss:' : 'ws:';
+const DEFAULT_HOST = (isBrowser && window.location.hostname) ? window.location.hostname : 'localhost';
+const DEFAULT_PORT = isBrowser
+  ? (window.location.port === '5173' ? '8000' : (window.location.port || ''))
+  : '';
+
+const CRITICAL_NAV_STATES = new Set([
+  'ESTOP',
+  'MAP_MISMATCH',
+  'WHEEL_SLIP',
+  'MOTOR_STALL',
+  'OBSTACLE_BLOCKED',
+]);
+
+const WARN_NAV_STATES = new Set([
+  'YIELDING',
+  'RECOVERY',
+  'RECOVERING',
+  'DETOURING',
+  'RE_ROUTING',
+  'PREEMPTED',
+]);
+
+function normalizePort(port) {
+  if (port === undefined || port === null) return '';
+  const s = String(port).trim();
+  if (!s || s === '0') return '';
+  return s;
+}
 
 class AmrBridgeService {
   constructor() {
-    this._host     = DEFAULT_HOST;
-    this._port     = DEFAULT_PORT;
-    this._ws       = null;
+    this._httpProtocol = DEFAULT_HTTP_PROTOCOL;
+    this._wsProtocol   = DEFAULT_WS_PROTOCOL;
+    this._host         = DEFAULT_HOST;
+    this._port         = DEFAULT_PORT;
+    this._ws           = null;
     this._telemetryCbs = [];
     this._statusCbs    = [];
     this._eventCbs     = [];
-    this._status   = 'disconnected'; // 'connected' | 'connecting' | 'disconnected' | 'error'
+    this._status       = 'disconnected'; // 'connected' | 'connecting' | 'disconnected' | 'error'
     this._reconnectTimer = null;
     this._latestTelemetry = null;
     this._lastNavState = null;
     this._lastLocStatus = null;
     this._lastAlert = null;
     this._lastWaypoint = null;
+    this._lastMotorFaultKey = null;
   }
 
-  get baseUrl()   { return `http://${this._host}:${this._port}`; }
-  get wsUrl()     { return `ws://${this._host}:${this._port}/ws/telemetry`; }
+  get host()     { return this._host; }
+  get port()     { return this._port; }
+  get hostPort() { return this._port ? `${this._host}:${this._port}` : this._host; }
+  get baseUrl()  { return `${this._httpProtocol}//${this.hostPort}`; }
+  get wsUrl()    { return `${this._wsProtocol}//${this.hostPort}/ws/telemetry`; }
   getRawMapUrl(mapName = '', theme = '') { 
     const params = new URLSearchParams();
     if (mapName) params.set('map_name', mapName);
@@ -44,8 +79,8 @@ class AmrBridgeService {
   // ---- Connection management ----
 
   connect(host = DEFAULT_HOST, port = DEFAULT_PORT) {
-    this._host = host;
-    this._port = port;
+    this._host = (host || DEFAULT_HOST).trim();
+    this._port = normalizePort(port);
     this._doConnect();
   }
 
@@ -60,7 +95,7 @@ class AmrBridgeService {
 
     ws.onopen = () => {
       this._setStatus('connected');
-      this.emitEvent('info', `Connected to AMR Bridge at ${this._host}:${this._port}`);
+      this.emitEvent('info', `Connected to AMR Bridge at ${this.hostPort}`);
       clearTimeout(this._reconnectTimer);
     };
 
@@ -89,12 +124,27 @@ class AmrBridgeService {
       const prev = this._lastNavState;
       this._lastNavState = data.nav_state;
       if (prev !== null) {
-        const level = (data.nav_state === 'ESTOP' || data.nav_state === 'MAP_MISMATCH' || data.nav_state === 'WHEEL_SLIP') ? 'critical'
-                    : data.nav_state === 'YIELDING' ? 'warn'
+        const level = CRITICAL_NAV_STATES.has(data.nav_state) ? 'critical'
+                    : WARN_NAV_STATES.has(data.nav_state) ? 'warn'
                     : data.nav_state === 'ARRIVED' ? 'success'
                     : 'info';
         this.emitEvent(level, `Navigation State: ${data.nav_state} (from ${prev})`);
       }
+    }
+
+    // Latched hardware motor fault transitions (/motor_fault)
+    const mf = data.motor_fault;
+    if (mf && typeof mf === 'object' && mf.fault) {
+      const mfKey = `${mf.fault}:${mf.side || ''}:${mf.timestamp || ''}`;
+      if (mfKey !== this._lastMotorFaultKey) {
+        this._lastMotorFaultKey = mfKey;
+        const sideLabel = mf.side ? `${mf.side} wheel` : 'drive motor';
+        const dutyLabel = mf.duty_pct != null ? `duty ${mf.duty_pct}%` : 'high duty';
+        const durLabel = mf.stall_sec != null ? `for ${mf.stall_sec}s` : '';
+        this.emitEvent('critical', `${mf.fault}: ${sideLabel} stalled (${dutyLabel} ${durLabel}). Clear E-STOP to reset.`.replace(/\s+/g, ' '));
+      }
+    } else if (this._lastMotorFaultKey !== null) {
+      this._lastMotorFaultKey = null;
     }
 
     // Localization mismatch transitions

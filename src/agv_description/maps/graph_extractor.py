@@ -179,48 +179,77 @@ def _extract_doorway_portals(
 
 
 def _sample_ml_guided_nodes(
-    pred_mask: np.ndarray,
-    seg_probs: np.ndarray,
+    pred_mask: Optional[np.ndarray],
+    seg_probs: Optional[np.ndarray],
     dist_transform: np.ndarray,
     resolution: float,
     min_clearance: float,
-    step_c_px: int,
-    step_m_px: int,
-    step_o_px: int,
+    step_c_px: float,
+    step_m_px: float,
+    step_o_px: float,
     try_add_node,
 ) -> None:
-    """Sample doorway portals, corridor ridges + grid, open room grid, and transition zones."""
-    height, width = pred_mask.shape
+    """Sample doorway portals, corridor spines, and clearance-scaled Poisson-disk nodes."""
+    height, width = dist_transform.shape
     edt_m = dist_transform * resolution
 
-    # 1. Doorway portals
-    _extract_doorway_portals(pred_mask, dist_transform, resolution, min_clearance, try_add_node)
+    sc_px = max(1.0, float(step_c_px))
+    sm_px = max(sc_px, float(step_m_px))
+    so_px = max(sm_px, float(step_o_px))
 
-    # 2. Corridor centerline ridge + grid fill with minimum spacing guard
-    min_corr_spacing_px = max(1.0, 0.75 * float(step_c_px))
-    ridge_spacing_px = max(1.0, float(step_c_px))
-    cell_sz = max(1, int(math.ceil(max(min_corr_spacing_px, ridge_spacing_px))))
-    corr_buckets: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+    def _target_spacing_px(c_m: float) -> float:
+        if c_m <= 0.35:
+            return sc_px
+        if c_m < 0.75:
+            return sc_px + ((c_m - 0.35) / 0.40) * (sm_px - sc_px)
+        if c_m < 1.25:
+            return sm_px + ((c_m - 0.75) / 0.50) * (so_px - sm_px)
+        return so_px
 
-    def _near_corridor(px: int, py: int, min_dist_px: float) -> bool:
+    max_r_px = max(2.0, so_px)
+    cell_sz = max(1, int(math.ceil(max_r_px)))
+    poisson_buckets: Dict[Tuple[int, int], List[Tuple[int, int, float]]] = {}
+    placed_nodes: List[Tuple[int, int, float]] = []
+
+    def _can_place(px: int, py: int, scale: float = 1.0) -> bool:
+        if not (0 <= px < width and 0 <= py < height):
+            return False
+        c_m = float(edt_m[py, px])
+        if c_m < min_clearance:
+            return False
+        r_px = _target_spacing_px(c_m) * scale
         bx, by = px // cell_sz, py // cell_sz
-        min_d2 = min_dist_px * min_dist_px
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
-                for ox, oy in corr_buckets.get((bx + dx, by + dy), ()):
-                    if (px - ox) * (px - ox) + (py - oy) * (py - oy) < min_d2:
-                        return True
-        return False
+                for ox, oy, o_r in poisson_buckets.get((bx + dx, by + dy), ()):
+                    min_sep = 0.5 * (r_px + o_r * scale)
+                    if (px - ox) * (px - ox) + (py - oy) * (py - oy) < min_sep * min_sep:
+                        return False
+        return True
 
-    def _register_corridor(px: int, py: int) -> None:
-        key = (px // cell_sz, py // cell_sz)
-        corr_buckets.setdefault(key, []).append((px, py))
+    def _try_add_poisson(px: int, py: int, scale: float = 1.0) -> bool:
+        if not _can_place(px, py, scale=scale):
+            return False
+        if not try_add_node(px, py):
+            return False
+        r_px = _target_spacing_px(float(edt_m[py, px]))
+        placed_nodes.append((px, py, r_px))
+        poisson_buckets.setdefault((px // cell_sz, py // cell_sz), []).append((px, py, r_px))
+        return True
 
-    # Include narrow passages (min_clearance <= c < 0.50m) that the segmenter may label as OPEN_ROOM
-    # so tight aisles between furniture/walls never lose ridge/corridor connectivity.
-    corridor_or_narrow = (pred_mask == CLASS_CORRIDOR) | (
-        (edt_m >= min_clearance) & (edt_m < 0.50)
-    )
+    # 1. Doorway portals (prioritized first when ML segmentation is available, guarded against sub-step clumps)
+    if pred_mask is not None:
+        _extract_doorway_portals(
+            pred_mask,
+            dist_transform,
+            resolution,
+            min_clearance,
+            lambda px, py: _try_add_poisson(px, py, scale=0.98),
+        )
+
+    # 2. Corridor / narrow-aisle centerline ridge spine (highest clearance first)
+    narrow_aisle = (edt_m >= min_clearance) & (edt_m < 0.50)
+    corridor_or_narrow = ((pred_mask == CLASS_CORRIDOR) | narrow_aisle) if pred_mask is not None else narrow_aisle
     local_max = cv2.dilate(edt_m, np.ones((5, 5), dtype=np.uint8))
     ridge_mask = (
         corridor_or_narrow
@@ -229,36 +258,44 @@ def _sample_ml_guided_nodes(
     )
     ry, rx = np.where(ridge_mask)
     if len(rx) > 0:
-        # Process highest-clearance ridge spine pixels first
         order = np.argsort(-edt_m[ry, rx], kind="stable")
         for idx in order:
-            px = int(rx[idx])
-            py = int(ry[idx])
-            if not _near_corridor(px, py, ridge_spacing_px):
-                if try_add_node(px, py):
-                    _register_corridor(px, py)
+            _try_add_poisson(int(rx[idx]), int(ry[idx]), scale=1.0)
 
-    # Fill remaining corridor/narrow space at step_corridor
-    for y in range(0, height, step_c_px):
-        for x in range(0, width, step_c_px):
-            if corridor_or_narrow[y, x] and edt_m[y, x] >= min_clearance:
-                if not _near_corridor(x, y, min_corr_spacing_px):
-                    if try_add_node(x, y):
-                        _register_corridor(x, y)
+    # 3. Deterministic Bridson Poisson-disk fill seeded from doorways, corridor spines, or max-clearance point
+    rng = np.random.default_rng(42)
+    k_try = 28
 
-    # 3. Open room grid
-    for y in range(0, height, step_o_px):
-        for x in range(0, width, step_o_px):
-            if pred_mask[y, x] == CLASS_OPEN_ROOM:
-                try_add_node(x, y)
+    def _run_bridson(active_indices: List[int]) -> None:
+        while active_indices:
+            pos = int(rng.integers(0, len(active_indices)))
+            node_idx = active_indices[pos]
+            sx, sy, r_px = placed_nodes[node_idx]
+            placed_any = False
+            angles = (np.arange(k_try) + rng.uniform(0.0, 1.0, size=k_try)) * (2.0 * math.pi / k_try)
+            radii = r_px * rng.uniform(1.01, 1.25, size=k_try)
+            cxs = np.rint(sx + radii * np.cos(angles)).astype(int)
+            cys = np.rint(sy + radii * np.sin(angles)).astype(int)
+            for nx, ny in zip(cxs, cys):
+                if _try_add_poisson(int(nx), int(ny), scale=1.0):
+                    active_indices.append(len(placed_nodes) - 1)
+                    placed_any = True
+            if not placed_any:
+                active_indices[pos] = active_indices[-1]
+                active_indices.pop()
 
-    # 4. Transition zones (0.5 <= c <= 1.2 or low-confidence segmentation boundary)
-    max_prob = np.max(seg_probs, axis=0)
-    for y in range(0, height, step_m_px):
-        for x in range(0, width, step_m_px):
-            c = float(edt_m[y, x])
-            if c >= min_clearance and ((0.5 <= c <= 1.2) or float(max_prob[y, x]) < 0.65):
-                try_add_node(x, y)
+    if placed_nodes:
+        _run_bridson(list(range(len(placed_nodes))))
+
+    # 4. Residual Poisson-disk fill across all remaining traversable space to eliminate pockets/gaps
+    ty, tx = np.where(edt_m >= min_clearance)
+    if len(tx) > 0:
+        perm = rng.permutation(len(tx))
+        for i in perm:
+            px = int(tx[i])
+            py = int(ty[i])
+            if _try_add_poisson(px, py, scale=1.0):
+                _run_bridson([len(placed_nodes) - 1])
 
 
 def _snap_places_file(places_path: str, nodes: List[Dict[str, Any]]) -> int:
@@ -345,86 +382,21 @@ def _sample_candidate_nodes(
                 return True
         return False
 
-    step_c_px = max(1, int(round(step_corridor / resolution)))
-    step_m_px = max(1, int(round(step_medium / resolution)))
-    step_o_px = max(1, int(round(step_open / resolution)))
+    step_c_px = max(1.0, float(step_corridor) / resolution)
+    step_m_px = max(1.0, float(step_medium) / resolution)
+    step_o_px = max(1.0, float(step_open) / resolution)
 
-    if use_ml_segmentation and pred_mask is not None and seg_probs is not None:
-        _sample_ml_guided_nodes(
-            pred_mask=pred_mask,
-            seg_probs=seg_probs,
-            dist_transform=dist_transform,
-            resolution=resolution,
-            min_clearance=min_clearance,
-            step_c_px=step_c_px,
-            step_m_px=step_m_px,
-            step_o_px=step_o_px,
-            try_add_node=try_add_node,
-        )
-        return candidate_nodes
-
-    # Legacy multi-resolution clearance sampling
-    for y in range(0, height, step_o_px):
-        for x in range(0, width, step_o_px):
-            if dist_transform[y, x] * resolution > 2.0:
-                try_add_node(x, y)
-
-    for y in range(0, height, step_m_px):
-        for x in range(0, width, step_m_px):
-            c = dist_transform[y, x] * resolution
-            if 1.0 <= c <= 2.0:
-                try_add_node(x, y)
-
-    for y in range(0, height, step_c_px):
-        for x in range(0, width, step_c_px):
-            c = dist_transform[y, x] * resolution
-            if min_clearance <= c < 1.0:
-                try_add_node(x, y)
-
-    # Legacy hardcoded hospital doorway waypoints (only when ML segmentation is disabled/unavailable)
-    if abs(width * resolution - 17.0) < 1.0 and abs(height * resolution - 13.0) < 1.0:
-        print("Hospital environment detected (legacy mode). Adding hardcoded doorway transit waypoints...")
-        hospital_waypoints = [
-            # R1 (Patient Room 1)
-            (-5.30, 0.0), (-5.30, 1.075), (-5.30, 1.60), (-6.0, 2.5), (-6.0, 4.5),
-            # R2 (Patient Room 2)
-            (-2.10, 0.0), (-2.10, 1.075), (-2.10, 1.60), (-3.2, 2.5), (-3.2, 4.5),
-            # DR (Doctor's Room): Entry and West Aisle past desk to northern area
-            (-1.00, 0.0), (-1.00, 1.075), (-1.00, 1.60), (-1.25, 2.40), (-1.25, 3.20), (-1.25, 4.00), (-0.30, 5.20),
-            # LAB (Laboratory)
-            ( 2.15, 0.0), ( 2.15, 1.075), ( 2.15, 1.60), ( 3.0, 2.8), ( 3.0, 4.5),
-            # SC (Sample Collection): Entry and West Aisle past phlebotomy chair
-            ( 5.30, 0.0), ( 5.30, 1.075), ( 5.30, 1.60), ( 5.08, 2.50), ( 5.08, 3.80), ( 6.0, 5.0),
-            # PH (Pharmacy): Doorway and clear transit aisle between counter (X=-5.45) and wall (X=-4.60)
-            (-5.10, 0.0), (-5.10, -1.075), (-5.10, -1.60),
-            (-5.05, -2.20), (-5.05, -2.80), (-5.05, -3.40), (-5.05, -4.00), (-5.05, -4.60),
-            (-5.60, -4.60), (-6.00, -4.60), (-6.00, -2.20),
-            # RW (Reception & Waiting)
-            (-1.95, 0.0), (-1.95, -1.075), (-1.95, -1.60), (-1.95, -3.0), (-1.95, -4.5),
-            # NS (Nurses Station): Entry and Middle Aisle past cabinet
-            ( 1.20, 0.0), ( 1.20, -1.075), ( 1.20, -1.60), ( 1.50, -2.50), ( 1.50, -3.50), ( 1.50, -4.80),
-            # UT (Utility)
-            ( 4.35, 0.0), ( 4.35, -1.075), ( 4.35, -1.60), ( 5.0, -2.5), ( 5.0, -4.5),
-            # Toilet M: Doorway at X=7.15
-            ( 7.15, 0.0), ( 7.15, -1.075), ( 7.15, -1.55), ( 7.15, -2.30),
-            # Toilet F: Doorway from UT at X=6.325, Y=-4.45
-            ( 5.50, -4.45), ( 5.90, -4.45), ( 6.325, -4.45), ( 6.70, -4.45), ( 7.00, -4.45), ( 7.00, -5.20),
-            # Main South Entrance
-            (-1.95, -5.20), (-1.95, -5.925),
-        ]
-        corridor_xs = [round(float(x), 2) for x in np.arange(-6.80, 6.81, 0.35)]
-        if 0.0 not in corridor_xs:
-            corridor_xs.append(0.0)
-            corridor_xs.sort()
-        for cx in corridor_xs:
-            hospital_waypoints.append((cx, 0.0))
-        for wx, wy in hospital_waypoints:
-            gx = int(round((wx - origin[0]) / resolution))
-            gy = int(round((wy - origin[1]) / resolution))
-            py = (height - 1) - gy
-            px = gx
-            try_add_node(px, py)
-
+    _sample_ml_guided_nodes(
+        pred_mask=pred_mask if use_ml_segmentation else None,
+        seg_probs=seg_probs if use_ml_segmentation else None,
+        dist_transform=dist_transform,
+        resolution=resolution,
+        min_clearance=min_clearance,
+        step_c_px=step_c_px,
+        step_m_px=step_m_px,
+        step_o_px=step_o_px,
+        try_add_node=try_add_node,
+    )
     return candidate_nodes
 
 
@@ -453,10 +425,10 @@ def extract_graph(
     robot_radius: float = 0.11,
     safety_margin: float = 0.13,
     global_search_radius: float = 2.0,
-    step_corridor: float = 0.20,
-    step_medium: float = 0.25,
-    step_open: float = 0.35,
-    max_neighbors: int = 0,
+    step_corridor: float = 0.15,
+    step_medium: float = 0.18,
+    step_open: float = 0.30,
+    max_neighbors: int = 16,
     min_density_multiplier: float = 2.0,
     output_json: str = None,
     output_vis: str = None,
@@ -468,7 +440,7 @@ def extract_graph(
     edge_cost_model_path: Optional[str] = None,
     priors_path: Optional[str] = None,
 ) -> dict:
-    """Extracts a >=2x-density topological navigation roadmap with k-NN LoS edge capping."""
+    """Extracts a >=2x-density equidistant topological roadmap with 8 nearest + 8 sector-chord LoS edges."""
     print(f"Loading map from {map_yaml_path}...")
     map_yaml_str = str(map_yaml_path)
     with open(map_yaml_str, 'r', encoding='utf-8') as f:
@@ -663,11 +635,11 @@ def extract_graph(
 
         if neigh_cap > 0:
             nearby.sort(key=lambda item: item[0])
-            local_quota = min(neigh_cap, max(4, neigh_cap // 2))
-            sector_quota = max(1, neigh_cap - local_quota)
+            local_quota = min(8, neigh_cap) if neigh_cap >= 16 else min(neigh_cap, max(4, neigh_cap // 2))
+            sector_quota = min(8, max(1, neigh_cap - local_quota))
             selected = set()
 
-            # 1. Reserve local_quota slots for the nearest valid LoS neighbors
+            # 1. Reserve local_quota (up to 8) slots for the nearest valid LoS neighbors
             for dist_px, j in nearby:
                 if len(selected) >= local_quota:
                     break
@@ -677,10 +649,11 @@ def extract_graph(
                     _add_edge(i, j, dist_px)
                     selected.add(j)
 
-            # 2. Pick the longest valid LoS shortcut in each of sector_quota angular sectors over [-pi, +pi)
+            # 2. Pick up to sector_quota (up to 8, 45-deg sectors) longer LoS chords within global_search_radius,
+            #    prioritizing 0.8-2.0m chords before falling back to 0.5-0.8m or >2.0m.
             if len(selected) < neigh_cap:
                 sector_width = (2.0 * math.pi) / float(sector_quota)
-                sector_buckets: List[List[Tuple[float, int]]] = [[] for _ in range(sector_quota)]
+                sector_buckets: List[List[Tuple[int, float, int]]] = [[] for _ in range(sector_quota)]
                 for dist_px, j in nearby:
                     if j in selected:
                         continue
@@ -694,7 +667,8 @@ def extract_graph(
                         sec = 0
                     elif sec >= sector_quota:
                         sec = sector_quota - 1
-                    sector_buckets[sec].append((dist_px, j))
+                    preferred_band = 1 if 0.80 <= dist_m <= 2.0 + 1e-9 else 0
+                    sector_buckets[sec].append((preferred_band, dist_px, j))
 
                 for sec in range(sector_quota):
                     if len(selected) >= neigh_cap:
@@ -702,8 +676,8 @@ def extract_graph(
                     candidates_sec = sector_buckets[sec]
                     if not candidates_sec:
                         continue
-                    candidates_sec.sort(key=lambda item: item[0], reverse=True)
-                    for dist_px, j in candidates_sec:
+                    candidates_sec.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                    for _, dist_px, j in candidates_sec:
                         if j in adj[i]:
                             selected.add(j)
                             break
@@ -778,7 +752,8 @@ def extract_graph(
         largest_cc = max(components, key=len)
         valid_nodes = largest_cc
 
-    print(f"Final graph has {len(valid_nodes)} nodes and {len([e for e in edges if e[0] in valid_nodes and e[1] in valid_nodes])} undirected edges.")
+    undir_count = len([e for e in edges if e[0] in valid_nodes and e[1] in valid_nodes])
+    print(f"Final graph has {len(valid_nodes)} nodes and {undir_count} undirected edges.")
 
     # Relabel nodes to be sequential
     old_to_new = {}
@@ -1008,16 +983,33 @@ if __name__ == "__main__":
     parser.add_argument("--robot-radius", type=float, default=0.11, help="Robot footprint radius in meters")
     parser.add_argument("--safety-margin", type=float, default=0.13, help="Safety margin in meters")
     parser.add_argument("--search-radius", type=float, default=2.0, help="Line of sight connection radius in meters")
-    parser.add_argument("--step-corridor", type=float, default=0.20, help="Corridor grid step in meters")
-    parser.add_argument("--step-medium", type=float, default=0.25, help="Medium space grid step in meters")
-    parser.add_argument("--step-open", type=float, default=0.35, help="Open space grid step in meters")
-    parser.add_argument("--max-neighbors", type=int, default=0, help="LoS neighbors cap per node (0=uncapped)")
+    parser.add_argument("--step-corridor", type=float, default=0.15, help="Corridor Poisson spacing in meters")
+    parser.add_argument("--step-medium", type=float, default=0.18, help="Medium space Poisson spacing in meters")
+    parser.add_argument("--step-open", type=float, default=0.30, help="Open space Poisson spacing in meters")
+    parser.add_argument(
+        "--max-neighbors",
+        type=int,
+        default=16,
+        help="LoS neighbors cap per node (0=uncapped; 16=8 nearest + 8 45-deg chords)",
+    )
     parser.add_argument("--min-density-multiplier", type=float, default=2.0, help="Minimum node multiplier over 0.40/0.55/0.85 baseline")
     parser.add_argument("--sync-default", action="store_true", help="Also copy to warehouse_graph.json in map dir")
     parser.add_argument("--output", type=str, default=None, help="Output JSON path")
     parser.add_argument("--output-vis", type=str, default=None, help="Output visualization PNG path")
-    parser.add_argument("--no-ml-segmentation", dest="use_ml_segmentation", action="store_false", default=True, help="Disable ML map segmentation")
-    parser.add_argument("--no-congestion-costs", dest="use_congestion_costs", action="store_false", default=True, help="Disable ML edge congestion costs")
+    parser.add_argument(
+        "--no-ml-segmentation",
+        dest="use_ml_segmentation",
+        action="store_false",
+        default=True,
+        help="Disable ML map segmentation",
+    )
+    parser.add_argument(
+        "--no-congestion-costs",
+        dest="use_congestion_costs",
+        action="store_false",
+        default=True,
+        help="Disable ML edge congestion costs",
+    )
     parser.add_argument("--congestion-weight", type=float, default=1.0, help="Weight applied to (congestion_multiplier - 1.0)")
     args = parser.parse_args()
 

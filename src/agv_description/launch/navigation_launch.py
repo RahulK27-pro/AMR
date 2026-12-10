@@ -69,6 +69,8 @@ def launch_setup(context, *args, **kwargs):
     world_input = LaunchConfiguration('world').perform(context).strip()
     headless_val = LaunchConfiguration('headless').perform(context).strip()
     use_rviz_val = LaunchConfiguration('use_rviz').perform(context).strip().lower() in ('true', '1')
+    use_bt_val = LaunchConfiguration('use_bt').perform(context).strip().lower() in ('true', '1')
+    launch_runner_val = LaunchConfiguration('launch_route_runner').perform(context).strip().lower() in ('true', '1')
 
     # ── 1. Resolve Map YAML File ──────────────────────────────────────
     if os.path.isabs(map_input) and os.path.exists(map_input):
@@ -131,7 +133,7 @@ def launch_setup(context, *args, **kwargs):
                 world_file = wc
                 break
 
-    # ── 3. Synchronize Active Graph Roadmap for route_runner/bt_manager ─
+    # ── 3. Synchronize Active Named Graph Roadmap (non-destructive) ────
     src_graph = None
     for root_dir in (ws_maps_dir, os.path.join(pkg_agv, 'maps'), ws_root_maps_dir):
         cand = _resolve_in_map_dir(root_dir, f'{map_stem}_graph.json')
@@ -143,11 +145,14 @@ def launch_setup(context, *args, **kwargs):
         for target_dir in [ws_maps_dir, os.path.join(pkg_agv, 'maps')]:
             if os.path.exists(target_dir):
                 json_dir = os.path.join(target_dir, 'json') if os.path.isdir(os.path.join(target_dir, 'json')) else target_dir
-                dest_graph = os.path.join(json_dir, 'warehouse_graph.json')
-                try:
-                    shutil.copy2(src_graph, dest_graph)
-                except Exception as e:
-                    print(f"[navigation_launch] Notice: Could not sync graph to {dest_graph}: {e}")
+                dest_graph = os.path.join(json_dir, os.path.basename(src_graph))
+                if os.path.abspath(src_graph) == os.path.abspath(dest_graph):
+                    continue
+                if not os.path.exists(dest_graph) or os.path.getmtime(src_graph) > os.path.getmtime(dest_graph):
+                    try:
+                        shutil.copy2(src_graph, dest_graph)
+                    except Exception as e:
+                        print(f"[navigation_launch] Notice: Could not sync graph to {dest_graph}: {e}")
 
     # ── Log Configuration ─────────────────────────────────────────────
     print("=" * 65)
@@ -228,11 +233,51 @@ def launch_setup(context, *args, **kwargs):
         ]
     )
 
-    return [
+    actions = [
         gazebo_launch,
         localization_launch,
         rviz_node,
     ]
+
+    if launch_runner_val:
+        actions.append(
+            TimerAction(
+                period=6.5,
+                actions=[
+                    Node(
+                        package='agv_navigation',
+                        executable='route_runner',
+                        name='route_runner',
+                        parameters=[{
+                            'map_name': map_stem,
+                            'use_sim_time': True,
+                            'use_bt_coordinator': use_bt_val,
+                        }],
+                        output='screen',
+                    ),
+                ],
+            )
+        )
+        if use_bt_val:
+            actions.append(
+                TimerAction(
+                    period=7.0,
+                    actions=[
+                        Node(
+                            package='agv_navigation',
+                            executable='bt_manager',
+                            name='bt_manager',
+                            parameters=[{
+                                'map_name': map_stem,
+                                'use_sim_time': True,
+                            }],
+                            output='screen',
+                        ),
+                    ],
+                )
+            )
+
+    return actions
 
 
 def generate_launch_description():
@@ -260,10 +305,24 @@ def generate_launch_description():
         description='Launch RViz2'
     )
 
+    use_bt_arg = DeclareLaunchArgument(
+        'use_bt',
+        default_value='false',
+        description='Whether to launch Behavior Tree orchestrator (bt_manager) and enable BT coordination'
+    )
+
+    launch_runner_arg = DeclareLaunchArgument(
+        'launch_route_runner',
+        default_value='false',
+        description='Whether to also launch route_runner (and bt_manager when use_bt:=true) from navigation_launch'
+    )
+
     return LaunchDescription([
         map_arg,
         world_arg,
         headless_arg,
         use_rviz_arg,
+        use_bt_arg,
+        launch_runner_arg,
         OpaqueFunction(function=launch_setup),
     ])

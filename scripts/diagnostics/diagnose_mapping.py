@@ -63,9 +63,9 @@ import tf2_ros
 
 
 class MappingDiagnosticsNode(Node):
-    def __init__(self):
+    def __init__(self, use_sim_time: bool = False):
         super().__init__('amr_mapping_diagnostics', parameter_overrides=[
-            rclpy.parameter.Parameter('use_sim_time', rclpy.parameter.Parameter.Type.BOOL, False)
+            rclpy.parameter.Parameter('use_sim_time', rclpy.parameter.Parameter.Type.BOOL, use_sim_time)
         ])
 
         # Message Counters & Timestamps
@@ -328,7 +328,7 @@ def print_hud(report):
     print("  Topic Name            │ Rate (Hz) │ Target (Hz) │ Clock Skew (ms) │ Status")
     print("  ──────────────────────┼───────────┼─────────────┼─────────────────┼─────────")
     targets = {
-        '/scan': (24.0, 15.0),
+        '/scan': (10.0, 8.0),
         '/odom': (50.0, 35.0),
         '/imu/data': (50.0, 35.0),
         '/odometry/filtered': (50.0, 35.0),
@@ -424,10 +424,13 @@ def main():
     parser.add_argument('--snapshot', action='store_true', help="Sample for a duration and output single summary")
     parser.add_argument('--duration', type=float, default=3.0, help="Sampling duration in seconds (for snapshot)")
     parser.add_argument('--json', type=str, default="", help="Path to write JSON diagnostics summary")
+    parser.add_argument('--hw', action='store_true', help="Physical hardware mode (use_sim_time=false, default)")
+    parser.add_argument('--sim', action='store_true', help="Simulation mode (use_sim_time=true)")
     args = parser.parse_args()
 
+    use_sim_time = bool(args.sim and not args.hw)
     rclpy.init()
-    diag = MappingDiagnosticsNode()
+    diag = MappingDiagnosticsNode(use_sim_time=use_sim_time)
 
     if args.snapshot:
         print(f"Sampling mapping and calibration telemetry for {args.duration:.1f} seconds...")

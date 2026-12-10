@@ -165,8 +165,8 @@ class GPIOController:
         import lgpio
         self.lgpio = lgpio
 
-        # Pi 5 RP1 → typically gpiochip4 (kernel ≥ 6.6), fallback to 0
-        for chip_num in [4, 0]:
+        # Pi 5 RP1 → typically gpiochip4 (kernel ≥ 6.6), fallback to 0, 1
+        for chip_num in [4, 0, 1]:
             try:
                 self.chip = lgpio.gpiochip_open(chip_num)
                 print(f"  [GPIO] Opened /dev/gpiochip{chip_num}")
@@ -541,7 +541,7 @@ def test_gpio_access(results, mock=False):
 
     try:
         import lgpio
-        for chip_num in [4, 0]:
+        for chip_num in [4, 0, 1]:
             try:
                 chip = lgpio.gpiochip_open(chip_num)
                 info = f"/dev/gpiochip{chip_num} opened successfully"
@@ -550,7 +550,7 @@ def test_gpio_access(results, mock=False):
                 return True
             except Exception:
                 continue
-        results.record("GPIO Access", False, "No gpiochip found (0 or 4)")
+        results.record("GPIO Access", False, "No gpiochip found (4, 0, or 1)")
         return False
     except ImportError:
         results.record("GPIO Access", False,

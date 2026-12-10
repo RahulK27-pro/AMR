@@ -71,7 +71,7 @@ def _make_sample15(
 
 
 def test_nav2_params_hardware_amcl_weights_and_transform_tolerance():
-    """Verify AMCL likelihood weights sum to 1.0 and transform_tolerance is reduced to 0.15s."""
+    """Verify AMCL likelihood weights sum to 1.0 and transform_tolerance is 0.25s (Pi 5 jitter + 10 Hz scan backdating)."""
     yaml_path = os.path.join(WS_ROOT, "src", "agv_description", "config", "nav2_params_hardware.yaml")
     with open(yaml_path, "r") as fh:
         cfg = yaml.safe_load(fh)
@@ -84,7 +84,7 @@ def test_nav2_params_hardware_amcl_weights_and_transform_tolerance():
         + float(amcl_params["z_short"])
     )
     assert z_sum == pytest.approx(1.0, abs=1e-6)
-    assert float(amcl_params["transform_tolerance"]) == pytest.approx(0.15, abs=1e-6)
+    assert float(amcl_params["transform_tolerance"]) == pytest.approx(0.25, abs=1e-6)
 
 
 # ── 2. Auto-Localizer Fine Grid, Pass-Through, and Dispatch Logging Tests ─────

@@ -33,6 +33,7 @@ slam_toolbox:
     tf_buffer_duration:    30.0       # 30-second transform cache for deep loop closure lookups
 
     # ── Real-Time Scan Matcher Configuration ─────────────────────────
+    throttle_scans: 1
     use_scan_matching: true
     use_scan_barycenter: true
     scan_buffer_size: 20
@@ -73,6 +74,6 @@ slam_toolbox:
     solver_plugin:               solver_plugins::CeresSolver
     ceres_linear_solver:         SPARSE_NORMAL_CHOLESKY
     ceres_preconditioner:        SCHUR_JACOBI
-    ceres_trust_region_strategy: LEVENBERG_MARQUARDT
+    ceres_trust_strategy:        LEVENBERG_MARQUARDT
     ceres_dogleg_type:           TRADITIONAL_DOGLEG
     ceres_loss_function:         HuberLoss

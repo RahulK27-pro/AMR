@@ -37,10 +37,15 @@ def main():
     parser.add_argument("--robot-radius", type=float, default=0.11, help="Robot footprint radius in meters")
     parser.add_argument("--safety-margin", type=float, default=0.13, help="Safety margin in meters")
     parser.add_argument("--search-radius", type=float, default=2.0, help="Line-of-sight edge radius in meters")
-    parser.add_argument("--step-corridor", type=float, default=0.20, help="Corridor grid step in meters")
-    parser.add_argument("--step-medium", type=float, default=0.25, help="Transition zone grid step in meters")
-    parser.add_argument("--step-open", type=float, default=0.35, help="Open space grid step in meters")
-    parser.add_argument("--max-neighbors", type=int, default=0, help="LoS neighbors cap per node (0=uncapped)")
+    parser.add_argument("--step-corridor", type=float, default=0.15, help="Corridor Poisson spacing in meters")
+    parser.add_argument("--step-medium", type=float, default=0.18, help="Transition zone Poisson spacing in meters")
+    parser.add_argument("--step-open", type=float, default=0.30, help="Open space Poisson spacing in meters")
+    parser.add_argument(
+        "--max-neighbors",
+        type=int,
+        default=16,
+        help="LoS neighbors cap per node (0=uncapped; 16=8 nearest + 8 45-deg chords)",
+    )
     parser.add_argument("--min-density-multiplier", type=float, default=2.0, help="Minimum node multiplier over baseline")
     args = parser.parse_args()
     map_input = args.map_input

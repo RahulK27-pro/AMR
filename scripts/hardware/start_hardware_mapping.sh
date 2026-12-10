@@ -16,16 +16,33 @@ set -e
 
 PI_IP="${1:-10.244.248.208}"
 
-# Automatically detect laptop IP on the route to the Pi
-LAPTOP_IP=$(ip route get "$PI_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' || true)
-if [ -z "$LAPTOP_IP" ]; then
-    LAPTOP_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+IS_LOCAL_PI=0
+if [ -z "$PI_IP" ] || [ "$PI_IP" = "127.0.0.1" ] || [ "$PI_IP" = "localhost" ] || [ "$PI_IP" = "::1" ]; then
+    IS_LOCAL_PI=1
+fi
+
+if [ -z "${USE_RVIZ:-}" ]; then
+    if [ "$IS_LOCAL_PI" = "1" ] || { [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; }; then
+        USE_RVIZ="false"
+    else
+        USE_RVIZ="true"
+    fi
+fi
+
+# Automatically detect laptop IP on the route to the Pi (skip loopback lock-in in local Pi mode)
+LAPTOP_IP=""
+if [ "$IS_LOCAL_PI" = "0" ]; then
+    LAPTOP_IP=$(ip route get "$PI_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' || true)
+    if [ -z "$LAPTOP_IP" ]; then
+        LAPTOP_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+    fi
 fi
 
 echo "=================================================================="
-echo "  AMR Physical Hardware SLAM Mapping Session (SLAM Toolbox + RViz)"
-echo "  Pi IP     : $PI_IP"
+echo "  AMR Physical Hardware SLAM Mapping Session (SLAM Toolbox)"
+echo "  Pi IP     : $PI_IP (local=$IS_LOCAL_PI)"
 echo "  Laptop IP : ${LAPTOP_IP:-auto}"
+echo "  USE_RVIZ  : $USE_RVIZ"
 echo "=================================================================="
 
 # 1. Source ROS 2 Jazzy Core
@@ -54,14 +71,23 @@ if [ -f "$WS_DIR/install/setup.bash" ]; then
     echo "[OK] Sourced AMR workspace"
 fi
 
-# 3. Configure CycloneDDS unicast peering (Domain 7)
-CFG_FILE="/tmp/cyclonedds_mapping_$$.xml"
-if [ -n "$LAPTOP_IP" ]; then
-    NET_IFACE_XML="<NetworkInterface address=\"$LAPTOP_IP\"/>"
+# 3. Configure CycloneDDS (Domain 7) — bypass loopback lock-in in local Pi mode
+export ROS_DOMAIN_ID=7
+export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+unset ROS_LOCALHOST_ONLY
+
+if [ "$IS_LOCAL_PI" = "1" ]; then
+    unset CYCLONEDDS_URI
+    echo "[OK] Local Pi mode ($PI_IP): CycloneDDS running without loopback-only lock-in"
+    echo "[INFO] Local Pi mode ($PI_IP) — skipping SSH clock sync and remote pkill."
 else
-    NET_IFACE_XML="<NetworkInterface autodetermine=\"true\"/>"
-fi
-cat <<EOF > "$CFG_FILE"
+    CFG_FILE="/tmp/cyclonedds_mapping_$$.xml"
+    if [ -n "$LAPTOP_IP" ] && [ "$LAPTOP_IP" != "127.0.0.1" ]; then
+        NET_IFACE_XML="<NetworkInterface address=\"$LAPTOP_IP\"/>"
+    else
+        NET_IFACE_XML="<NetworkInterface autodetermine=\"true\"/>"
+    fi
+    cat <<EOF > "$CFG_FILE"
 <?xml version="1.0" encoding="UTF-8" ?>
 <CycloneDDS xmlns="https://cdds.io/config">
   <Domain Id="7">
@@ -79,23 +105,21 @@ cat <<EOF > "$CFG_FILE"
   </Domain>
 </CycloneDDS>
 EOF
+    export CYCLONEDDS_URI="file://$CFG_FILE"
 
-export ROS_DOMAIN_ID=7
-export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-export CYCLONEDDS_URI="file://$CFG_FILE"
+    # Clean up temporary DDS config on exit
+    trap "rm -f $CFG_FILE 2>/dev/null || true" EXIT
 
-# Clean up temporary DDS config on exit
-trap "rm -f $CFG_FILE 2>/dev/null || true" EXIT
-
-# 3b. Best-effort clock sync & remote Pi SLAM collision check
-echo "[INFO] Synchronizing system clock with Raspberry Pi ($PI_IP)..."
-if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "sudo -n date -s '@$(date +%s.%N)'" 2>/dev/null; then
-    echo "  ✅ Clock synchronized successfully with Raspberry Pi!"
-else
-    echo "  ⚠️  Could not auto-sync clock over SSH without password."
+    # 3b. Best-effort clock sync & remote Pi SLAM collision check
+    echo "[INFO] Synchronizing system clock with Raspberry Pi ($PI_IP)..."
+    if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "sudo -n date -s '@$(date +%s.%N)'" 2>/dev/null; then
+        echo "  ✅ Clock synchronized successfully with Raspberry Pi!"
+    else
+        echo "  ⚠️  Could not auto-sync clock over SSH without password."
+    fi
+    ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" \
+        "pkill -INT -f '[s]lam_toolbox|[a]sync_slam_toolbox_node|[s]tatic_transform_publisher.*map.*odom' 2>/dev/null || true" 2>/dev/null || true
 fi
-ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" \
-    "pkill -INT -f '[s]lam_toolbox|[a]sync_slam_toolbox_node|[s]tatic_transform_publisher.*map.*odom' 2>/dev/null || true" 2>/dev/null || true
 
 # 4. CRITICAL: Kill any lingering local localization / static transform publishers (map -> odom)
 # In SLAM, SLAM Toolbox MUST exclusively own map -> odom!
@@ -141,4 +165,4 @@ exec ros2 launch agv_description hardware_mapping.launch.py \
     use_sim_time:=false \
     slam_params_file:="$WS_DIR/src/agv_description/config/mapper_params_hardware.yaml" \
     rviz_config:="$WS_DIR/src/agv_description/config/agv_hardware_mapping.rviz" \
-    use_rviz:=true
+    use_rviz:="$USE_RVIZ"
