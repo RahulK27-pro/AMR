@@ -1484,3 +1484,563 @@ def test_chaikin_edt_smoothing_fallback_soft_clearance_and_congestion_mode(monke
         assert all(abs(pt[1]) < 0.05 for pt in node.path_plan)
     finally:
         node.destroy_node()
+
+
+def test_094338_leg_clearance_reroute_no_loop_and_smooth_startup(monkeypatch):
+    """Replay 20261210_094338 log regressions: leg flank/pivot safety, bounded compact-room detours, short bypass TTL, smooth startup."""
+    now_holder = [2000.0]
+    node = _make_node(monkeypatch, now_holder)
+    cmds = []
+    try:
+        _install_real_room_graph(node)
+        node._load_static_map_file("my_room_map")
+        node.odom_ready = True
+        node.cmd_pub = SimpleNamespace(publish=lambda m: cmds.append((float(m.linear.x), float(m.angular.z))))
+
+        # 1. Regenerated compact my_room_map graph caps cross-room Euclidean chords (<= 1.15m), avoiding 1.7m+ jumps
+        max_edge_len = max(
+            math.hypot(node.map_data[e["to_node"]]["x"] - n["x"], node.map_data[e["to_node"]]["y"] - n["y"])
+            for n in node.map_data.values()
+            for e in n["edges"]
+        )
+        assert max_edge_len <= 1.15, f"Expected compact-room Euclidean edges <= 1.15m, got {max_edge_len:.3f}m"
+
+        # 2. Wheel-flank blind zone (-0.115 <= x_rel < -0.01) & pivot pinch at 0.163m unmapped leg
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        # Leg points right beside left wheel flank at x_rel = -0.06m, y_rel = +0.16m
+        node.obstacles = np.array([[-0.06, 0.16], [-0.04, 0.16]], dtype=np.float32)
+        d_front, _ = node.check_proximity_and_clearance()
+        assert d_front < 0.18, f"Expected wheel-flank obstacle detected in d_front, got {d_front:.3f}m"
+
+        # Standing leg in front-right at 0.163m must NOT permit in-place spin into leg
+        node.static_wall_mask = None
+        node._static_wall_edt = None
+        node.obstacles = np.array([[0.12, -0.11], [0.13, -0.10]], dtype=np.float32)
+        assert node._is_pure_pivot_clear_of_forward_pinch(0.163) is False
+
+        # 3. 09:45:23 scenario: Pose=(-0.96, 0.10), Goal=(-0.27, 0.56), obs=(-1.21, -0.21) + (-0.59, -0.27)
+        # Replan must not detour backward across the entire room (> 1.4m from goal / > 1.8m path length)
+        node._load_static_map_file("my_room_map")
+        node.current_x = -0.96
+        node.current_y = 0.10
+        node.current_yaw = math.radians(150.0)
+        node.final_goal_x = -0.27
+        node.final_goal_y = 0.56
+        node.target_node = node.find_closest_node(node.final_goal_x, node.final_goal_y)
+        node._obstacle_memory = [{"pos": (-0.59, -0.27), "radius": 0.34, "expire_time": now_holder[0] + 20.0}]
+        path, chosen_start = node._plan_best_node_path(
+            node.target_node,
+            ox=-1.21,
+            oy=-0.21,
+            safe_radius=0.34,
+            exclude_same_node=True,
+            obstacle_centers=[(-1.21, -0.21, 0.34)],
+            reject_core_collision=True,
+        )
+        assert path, "Expected valid avoidance path in compact room"
+        if chosen_start in node.map_data:
+            s_goal_d = math.hypot(
+                node.map_data[chosen_start]["x"] - node.final_goal_x,
+                node.map_data[chosen_start]["y"] - node.final_goal_y,
+            )
+            assert s_goal_d < 1.15, f"Chosen start {chosen_start} regressed across room (dist to goal={s_goal_d:.2f}m)"
+
+        # 4. 09:45:28 scenario: _try_local_detour skips post-pivot (>38 deg) misalignment and expires quickly (<5s)
+        node.static_wall_mask = None
+        node._static_wall_edt = None
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = math.radians(60.0)
+        node.path_plan = [(0.1 * k, 0.0, 0.0) for k in range(21)]
+        node.current_target_index = 0
+        node.active_detour = None
+        node._obstacle_memory.clear()
+        corridor_obs = {
+            "obstacle_pos": (0.75, 0.0),
+            "obstacle_radius": 0.18,
+            "safe_radius": 0.39,
+            "passable": True,
+            "best_side": "LEFT",
+            "clearance_left": 0.60,
+            "clearance_right": 0.45,
+            "lateral_offset": 0.40,
+            "d_obs_lat": 0.0,
+            "block_idx": 7,
+            "block_start_idx": 2,
+            "block_rejoin_idx": 13,
+        }
+        assert node._try_local_detour(corridor_obs, now_holder[0]) is False
+        node.current_yaw = 0.0
+        assert node._try_local_detour(corridor_obs, now_holder[0]) is True
+        assert len(node._obstacle_memory) == 1
+        assert (node._obstacle_memory[0]["expire_time"] - now_holder[0]) <= 5.0
+
+        # 5. Startup S-curve from rest (last_pub_v = 0.0): must NOT jump straight to min_linear_speed (0.04) on tick 1
+        node.active_detour = None
+        node.state = "NAVIGATING"
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.final_goal_x = 2.0
+        node.final_goal_y = 0.0
+        node.path_plan = [(0.1 * k, 0.0, 0.0) for k in range(21)]
+        node.current_target_index = 0
+        node.obstacles = np.empty((0, 2), dtype=np.float32)
+        node.dynamic_obstacles = []
+        node._is_pivoting = False
+        node.last_cmd_v = 0.0
+        node.last_pub_v = 0.0
+        node.last_target_v = 0.0
+        node._scurve_filter.reset(0.0, 0.0)
+        node._scurve_synced_v = 0.0
+        node._scurve_synced_w = 0.0
+        monkeypatch.setattr(node, "check_proximity_and_clearance", lambda: (3.0, 3.0))
+
+        cmds.clear()
+        for tick in range(6):
+            now_holder[0] = 2100.0 + 0.1 * tick
+            node.control_loop()
+        launch_vs = [v for (v, _) in cmds]
+        assert launch_vs[0] < 0.025, f"Startup tick-1 jumped abruptly to {launch_vs[0]:.4f} m/s ({launch_vs})"
+        assert launch_vs[-1] >= node.min_linear_speed - 1e-6
+    finally:
+        node.destroy_node()
+
+
+def test_obstacle_edge_penalty_length_normalized_and_full_path_sharp_turn_guard(monkeypatch):
+    """Fix 1: length-normalized obstacle edge penalty & full-path >85 deg sharp-turn guard (12:34:19 Replan 2/3)."""
+    now_holder = [2200.0]
+    node = _make_node(monkeypatch, now_holder)
+    try:
+        # 1. Outer/halo length normalization: 3 collinear 0.25m hops vs 1 collinear 0.75m chord -> ratio in [0.9, 1.1]
+        hops_3 = [
+            (0.00, 0.0, 0.25, 0.0),
+            (0.25, 0.0, 0.50, 0.0),
+            (0.50, 0.0, 0.75, 0.0),
+        ]
+        chord_1 = (0.00, 0.0, 0.75, 0.0)
+        for obs in [(0.375, 0.28, 0.36), (0.375, 0.36, 0.36), (0.12, 0.28, 0.36)]:
+            pen_3 = sum(
+                node._compute_obstacle_edge_penalty(x1, y1, x2, y2, centers=[obs])
+                for x1, y1, x2, y2 in hops_3
+            )
+            pen_1 = node._compute_obstacle_edge_penalty(*chord_1, centers=[obs])
+            assert pen_1 > 0.0
+            ratio = pen_3 / pen_1
+            assert 0.9 <= ratio <= 1.1, f"Expected normalized ratio in [0.9, 1.1] for {obs}, got {ratio:.3f} ({pen_3:.3f}/{pen_1:.3f})"
+
+        # Core collision zone (< 0.22m) still enforces >= 10.0 collision barrier even on short edges
+        short_core = node._compute_obstacle_edge_penalty(0.0, 0.0, 0.10, 0.0, centers=[(0.05, 0.15, 0.36)])
+        mid_core = node._compute_obstacle_edge_penalty(0.0, 0.0, 0.50, 0.0, centers=[(0.25, 0.15, 0.36)])
+        assert short_core >= 10.0
+        assert mid_core >= 10.0
+
+        # 2. _plan_best_node_path: near-zero-offset start candidate with 165+ deg hairpin loses to smooth <= 45 deg multi-hop path
+        # Robot at (0.0, 0.0), target G at (3.00, 0.0).
+        # S_hair (0.04, 0.0) -> P_rev (-0.20, 0.04) -> G (3.00, 0.0) is closer (0.04m vs 0.10m) and shorter (3.05m vs 3.15m)
+        # than S_smooth (0.08, -0.06) -> M1 -> M2 -> G, so only the >85 deg hairpin penalty flips it!
+        _install_graph_dict(node, {
+            "S_hair": (0.04, 0.0, [("P_rev", 0.25)]),
+            "P_rev": (-0.20, 0.04, [("S_hair", 0.25), ("G", 2.80)]),
+            "S_smooth": (0.08, -0.06, [("M1", 1.05)]),
+            "M1": (1.08, -0.12, [("S_smooth", 1.05), ("M2", 1.05)]),
+            "M2": (2.08, -0.06, [("M1", 1.05), ("G", 1.05)]),
+            "G": (3.00, 0.0, [("P_rev", 2.80), ("M2", 1.05)]),
+        })
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.final_goal_x = 3.00
+        node.final_goal_y = 0.0
+        node.target_node = "G"
+        for yaw_deg in (0.0, 170.0):
+            node.current_yaw = math.radians(yaw_deg)
+            path_hp, start_hp = node._plan_best_node_path("G")
+            assert start_hp == "S_smooth"
+            assert "P_rev" not in path_hp
+            assert path_hp == ["S_smooth", "M1", "M2", "G"]
+
+        # When M1->M2 is blocked by a d_seg < 0.22m obstacle, planner still avoids the core obstacle!
+        path_obs, _ = node._plan_best_node_path("G", obstacle_centers=[(1.58, -0.09, 0.36)])
+        assert "P_rev" in path_obs
+
+        # 3. Replay 12:34:19 Replan 2/3 on my_room_map: direct southern hallway (N42->N32->N1->N39)
+        # must beat 165 deg north hairpin (N42->N44->N39) and north-west detour (N31->N9->N39).
+        _install_real_room_graph(node)
+        node._load_static_map_file("my_room_map")
+        node.current_x = -0.104
+        node.current_y = -0.468
+        node.current_yaw = math.radians(-90.0)
+        node.final_goal_x = -0.104
+        node.final_goal_y = -1.268
+        node.target_node = "N39"
+        # Place side obstacle in east bypass near (0.22, -0.75) so N42->N32->N1->N39 and N44->N39 are both in halo/outer zone
+        east_obs = [(0.22, -0.75, 0.36)]
+        south_pen = sum(
+            node._compute_obstacle_edge_penalty(
+                node.map_data[u]["x"], node.map_data[u]["y"],
+                node.map_data[v]["x"], node.map_data[v]["y"],
+                centers=east_obs,
+            )
+            for u, v in [("N42", "N32"), ("N32", "N1"), ("N1", "N39")]
+        )
+        n44_pen = node._compute_obstacle_edge_penalty(
+            node.map_data["N44"]["x"], node.map_data["N44"]["y"],
+            node.map_data["N39"]["x"], node.map_data["N39"]["y"],
+            centers=east_obs,
+        )
+        assert south_pen < n44_pen
+
+        # Even if robot briefly points north (+72 deg) at N42 after recovery spin, _plan_best_node_path
+        # must not take N42->N44->N39 or N31->N9->N39 over the direct southern progression.
+        node.current_yaw = math.radians(72.0)
+        replan_path, _ = node._plan_best_node_path(
+            "N39", exclude_same_node=True, obstacle_centers=east_obs
+        )
+        assert replan_path
+        assert "N44" not in replan_path
+        assert "N9" not in replan_path
+    finally:
+        node.destroy_node()
+
+
+def test_corner_safe_string_pulling_preserves_n29_clearance_and_tight_aisle(monkeypatch):
+    """Fix 2: multi-hop string-pulling preserves >=0.23m corner clearance while keeping 0.19-0.20m tight-aisle fallback."""
+    now_holder = [2300.0]
+    node = _make_node(monkeypatch, now_holder)
+    try:
+        _install_real_room_graph(node)
+        node._load_static_map_file("my_room_map")
+        node.odom_ready = True
+        node.cmd_pub = SimpleNamespace(publish=lambda m: None)
+        node.path_pub = SimpleNamespace(publish=lambda m: None)
+        node.agv_state_pub = SimpleNamespace(publish=lambda m: None)
+        node.mission_pub = SimpleNamespace(publish=lambda m: None)
+        node.obs_marker_pub = SimpleNamespace(publish=lambda m: None)
+        node.obs_alert_pub = SimpleNamespace(publish=lambda m: None)
+        node.enable_congestion_aware_routing = False
+        node.obstacles = np.empty((0, 2), dtype=np.float32)
+
+        # 1. Replay Goal 2 (N59 -> N39 at (-0.02, -1.36)) and Goal 5 (N26 -> N39 at (-0.13, -1.35))
+        # Multi-hop shortcuts N16->goal (0.20m) and N26->N41 (0.212m across N29) must NOT erase protective waypoints.
+        for start_nid, goal_xy, forbidden_collapsed, expected_bend_nodes in [
+            ("N59", (-0.02, -1.36), ["N16"], {"N16"}),
+            ("N26", (-0.13, -1.35), ["N41"], {"N16", "N33", "N34"}),
+        ]:
+            node.current_x = node.map_data[start_nid]["x"]
+            node.current_y = node.map_data[start_nid]["y"]
+            node.current_yaw = 0.0
+            node.state = "IDLE"
+            node.goal_callback(SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(x=goal_xy[0], y=goal_xy[1]))))
+            assert node.state == "NAVIGATING"
+            assert node.node_path != forbidden_collapsed, (
+                f"{start_nid}->{goal_xy} collapsed to {node.node_path}"
+            )
+            assert "N39" in node.node_path and (set(node.node_path) & expected_bend_nodes), (
+                f"Expected protective bend node {expected_bend_nodes} + N39 in {node.node_path}"
+            )
+            cb_n29_clrs = [
+                node._segment_min_clearance_static(p1[0], p1[1], p2[0], p2[1])
+                for p1, p2 in zip(node.path_plan[:-1], node.path_plan[1:])
+                if min(p1[1], p2[1]) > -1.20
+            ]
+            assert cb_n29_clrs and min(cb_n29_clrs) >= 0.22, (
+                f"Expected goal_callback N29 bend clearance >= 0.22m for {start_nid}->{goal_xy}, got {min(cb_n29_clrs):.4f}m"
+            )
+
+            # Also verify direct _set_node_path_plan on the full Dijkstra chain does not collapse
+            node._set_node_path_plan([start_nid, "N57", "N16", "N41", "N39"], start_nid, goal_xy[0], goal_xy[1])
+            assert node.node_path != forbidden_collapsed
+            assert "N16" in node.node_path and "N39" in node.node_path
+
+            # Dense waypoints rounding the N29 corner (y > -1.20) must stay well clear of 0.19-0.212m grazing
+            n29_clrs = [
+                node._segment_min_clearance_static(p1[0], p1[1], p2[0], p2[1])
+                for p1, p2 in zip(node.path_plan[:-1], node.path_plan[1:])
+                if min(p1[1], p2[1]) > -1.20
+            ]
+            assert n29_clrs and min(n29_clrs) >= 0.22, (
+                f"Expected N29 bend clearance >= 0.22m for {start_nid}->{goal_xy}, got {min(n29_clrs):.4f}m"
+            )
+
+        # 2. Synthetic corner + tight target_node: j == i + 2 only skips tight target_node, never earlier turn node
+        res = 0.05
+        w, h = 80, 80
+        node.static_map_resolution = res
+        node.static_map_origin_x = -2.0
+        node.static_map_origin_y = -2.0
+        node.static_map_width = w
+        node.static_map_height = h
+        occ = np.zeros((h, w), dtype=bool)
+        occ[0, :] = True
+        occ[-1, :] = True
+        occ[:, 0] = True
+        occ[:, -1] = True
+        # Corner wall block leaves (0,0)->(1.0,0)->(1.0,1.0) >=0.25m clear,
+        # while direct diagonal (0,0)->(1.08, 0.95) passes <0.18m from the block
+        for gy in range(h):
+            wy = -2.0 + (gy + 0.5) * res
+            for gx in range(w):
+                wx = -2.0 + (gx + 0.5) * res
+                if 0.20 <= wx <= 0.35 and 0.45 <= wy <= 0.60:
+                    occ[gy, gx] = True
+        # Second wall near y=1.175 so T_tight=(1.0, 1.0) has edt=0.15m (<0.22m), while goal=(1.08, 0.95) has >=0.20m
+        for gx in range(w):
+            wx = -2.0 + (gx + 0.5) * res
+            if 0.70 <= wx <= 1.30:
+                gy_w = int((1.16 - (-2.0)) / res)
+                occ[gy_w, gx] = True
+        _install_graph_dict(node, {
+            "S": (0.0, 0.0, [("C", 1.0)]),
+            "C": (1.0, 0.0, [("S", 1.0), ("T_tight", 1.0)]),
+            "T_tight": (1.0, 1.0, [("C", 1.0)]),
+        })
+        node.static_wall_mask = occ
+        node._static_wall_edt = distance_transform_edt(~occ).astype(np.float32) * np.float32(res)
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.target_node = "T_tight"
+        node._set_node_path_plan(["S", "C", "T_tight"], "S", 1.08, 0.95)
+        assert "C" in node.node_path, f"Turn node C was wrongly erased: {node.node_path}"
+        assert "T_tight" not in node.node_path, f"Tight target_node T_tight should be skipped from C: {node.node_path}"
+
+        # 3. Tight 0.20m straight aisle (sub-chain <= 0.21m) STILL allows multi-hop string-pulling at 0.19-0.20m
+        occ_aisle = np.zeros((h, w), dtype=bool)
+        occ_aisle[0, :] = True
+        occ_aisle[-1, :] = True
+        occ_aisle[:, 0] = True
+        occ_aisle[:, -1] = True
+        for gx in range(w):
+            wx = -2.0 + (gx + 0.5) * res
+            if -0.2 <= wx <= 1.7:
+                gy_w = int((0.20 - (-2.0)) / res)
+                occ_aisle[gy_w, gx] = True
+        _install_graph_dict(node, {
+            "A0": (0.0, 0.0, [("A1", 0.5)]),
+            "A1": (0.5, 0.0, [("A0", 0.5), ("A2", 0.5)]),
+            "A2": (1.0, 0.0, [("A1", 0.5), ("A3", 0.5)]),
+            "A3": (1.5, 0.0, [("A2", 0.5)]),
+        })
+        node.static_wall_mask = occ_aisle
+        node._static_wall_edt = distance_transform_edt(~occ_aisle).astype(np.float32) * np.float32(res)
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node._set_node_path_plan(["A0", "A1", "A2", "A3"], "A0", 1.5, 0.0)
+        assert node.node_path == ["A3"]
+        assert all(abs(pt[1]) < 0.02 for pt in node.path_plan)
+    finally:
+        node.destroy_node()
+
+
+def test_recovery_and_reroute_pin_close_pinch_over_distant_background(monkeypatch):
+    """Fix 3: close 0.18m corner pinch pins _last_recovery_hazard & _obstacle_memory without promoting 0.60m background."""
+    now_holder = [2400.0]
+    node = _make_node(monkeypatch, now_holder)
+    try:
+        _install_graph_dict(node, {
+            "S": (0.0, 0.0, [("F", 0.7), ("B", 0.5)]),
+            "F": (0.7, 0.0, [("S", 0.7), ("G", 0.8)]),
+            "B": (0.1, -0.45, [("S", 0.5), ("B2", 0.7)]),
+            "B2": (0.8, -0.45, [("B", 0.7), ("G", 0.6)]),
+            "G": (1.5, 0.0, [("F", 0.8), ("B2", 0.6)]),
+        })
+        res = 0.05
+        w, h = 80, 80
+        node.static_map_resolution = res
+        node.static_map_origin_x = -2.0
+        node.static_map_origin_y = -2.0
+        node.static_map_width = w
+        node.static_map_height = h
+        occ = np.zeros((h, w), dtype=bool)
+        occ[0, :] = True
+        occ[-1, :] = True
+        occ[:, 0] = True
+        occ[:, -1] = True
+        # Static hallway walls + protruding corner at (0.18, 0.02)
+        for gy in range(h):
+            wy = -2.0 + (gy + 0.5) * res
+            for gx in range(w):
+                wx = -2.0 + (gx + 0.5) * res
+                if (wy >= 0.35 or wy <= -0.75) and -0.4 <= wx <= 1.8:
+                    occ[gy, gx] = True
+                if 0.15 <= wx <= 0.25 and 0.00 <= wy <= 0.15:
+                    occ[gy, gx] = True
+        node.static_wall_mask = occ
+        node._static_wall_edt = distance_transform_edt(~occ).astype(np.float32) * np.float32(res)
+        node.odom_ready = True
+        node.cmd_pub = SimpleNamespace(publish=lambda m: None)
+        node.path_pub = SimpleNamespace(publish=lambda m: None)
+        node.agv_state_pub = SimpleNamespace(publish=lambda m: None)
+        node.mission_pub = SimpleNamespace(publish=lambda m: None)
+
+        node.current_x = 0.0
+        node.current_y = 0.0
+        node.current_yaw = 0.0
+        node.target_node = "G"
+        node.final_goal_x = 1.5
+        node.final_goal_y = 0.0
+        node.node_path = ["S", "F", "G"]
+        node._unpruned_node_path = ["S", "F", "G"]
+        node.path_plan = [(0.08 * k, 0.0, 0.0) for k in range(18)]
+
+        # Static corner pinch at ~0.18m ahead AND unmapped background cluster at ~0.60m ahead
+        pinch_obs = np.array([[0.18, 0.02]], dtype=np.float32)
+        bg_cluster = np.array([[0.60, 0.00], [0.62, 0.04], [0.61, -0.04]], dtype=np.float32)
+        node.obstacles = np.vstack([pinch_obs, bg_cluster])
+
+        monkeypatch.setattr(node, "check_proximity_and_clearance", lambda: (0.18, 1.0))
+        node._recovery_phase = None
+        node.hazard_zones = []
+        node._obstacle_memory = []
+        node._proximity_escape_times = []
+        node._proximity_escape_anchor = None
+
+        node._execute_recovery()
+        assert node._recovery_phase == "BACKUP"
+        assert node.hazard_zones == [], f"Background 0.60m cluster leaked into hazard_zones: {node.hazard_zones}"
+        assert node._last_recovery_hazard is not None
+        hx, hy = node._last_recovery_hazard["pos"]
+        assert math.hypot(hx - 0.18, hy - 0.02) < 0.03
+        assert len(node._obstacle_memory) == 1
+        assert math.hypot(node._obstacle_memory[0]["pos"][0] - 0.18, node._obstacle_memory[0]["pos"][1] - 0.02) < 0.03
+        assert node._obstacle_memory[0]["radius"] <= 0.30
+        assert math.isclose(node._obstacle_memory[0]["expire_time"], now_holder[0] + 12.0, abs_tol=1e-6)
+
+        # trigger_reroute must plan around the ~0.18m pinch_pt, NOT the 0.60m background cluster
+        seen_replan_xy = []
+        orig_replan = node.replan_around_obstacle
+
+        def _spy_replan(ox, oy, r_safe=0.42):
+            seen_replan_xy.append((ox, oy, r_safe))
+            return orig_replan(ox, oy, r_safe=r_safe)
+
+        monkeypatch.setattr(node, "replan_around_obstacle", _spy_replan)
+        node._yield_reroute_attempts = 0
+        node.state = "YIELDING"
+        node.trigger_reroute()
+        assert len(seen_replan_xy) == 1
+        assert math.hypot(seen_replan_xy[0][0] - 0.18, seen_replan_xy[0][1] - 0.02) < 0.03
+        assert node.state == "NAVIGATING"
+
+        # Without _last_recovery_hazard and without corridor_obs, direct close-pinch scan still beats 0.60m background
+        seen_replan_xy.clear()
+        node._last_recovery_hazard = None
+        node.path_plan = [(0.0, 0.0, 0.0)]  # disable corridor_obs (< 3 pts)
+        node.state = "YIELDING"
+        node.trigger_reroute()
+        assert len(seen_replan_xy) == 1
+        assert math.hypot(seen_replan_xy[0][0] - 0.18, seen_replan_xy[0][1] - 0.02) < 0.03
+
+        # Unmapped close cluster (<0.32m) in open corridor still registers 0.45m 30s hazard_zone,
+        # while 0.60m cluster on streak==1 does not
+        node.current_x = 0.80
+        node.current_y = -0.35
+        node._recovery_phase = None
+        node.hazard_zones = []
+        node._obstacle_memory = []
+        node._proximity_escape_times = []
+        node._proximity_escape_anchor = None
+        node.obstacles = np.array([[1.02, -0.37], [1.04, -0.33]], dtype=np.float32)  # unmapped in open corridor
+        node._execute_recovery()
+        assert len(node.hazard_zones) == 1
+        assert math.hypot(node.hazard_zones[0]["pos"][0] - 1.02, node.hazard_zones[0]["pos"][1] + 0.37) < 0.05
+
+        now_holder[0] = 2425.0
+        node._recovery_phase = None
+        node.hazard_zones = []
+        node._obstacle_memory = []
+        node._proximity_escape_times = []
+        node._proximity_escape_anchor = None
+        node.obstacles = np.array([[1.40, -0.35], [1.42, -0.31], [1.41, -0.39]], dtype=np.float32)  # 0.60m away
+        node._execute_recovery()
+        assert node.hazard_zones == []
+    finally:
+        node.destroy_node()
+
+
+def test_164512_smooth_wall_cushion_and_n15_escape_over_n11_detour(monkeypatch):
+    """Replay 16:45:12 midway detour: N15 beats north hook N11 when clearing (-0.84,-0.83), and 0.24m wall cushion nudges clear."""
+    np.random.seed(0)
+    now_holder = [2600.0]
+    node = _make_node(monkeypatch, now_holder)
+    cmds = []
+    try:
+        graph_path = os.path.join(WS_ROOT, "maps", "json", "my_room_map_graph.json")
+        with open(graph_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        node.map_data = {
+            n["id"]: {
+                "x": float(n["x"]),
+                "y": float(n["y"]),
+                "edges": [],
+                **({"clearance": float(n["clearance"])} if "clearance" in n else {}),
+            }
+            for n in raw["nodes"]
+        }
+        for e in raw["edges"]:
+            bc = float(e.get("base_cost", e["cost"]))
+            node.map_data[e["from"]]["edges"].append({
+                "to_node": e["to"],
+                "base_cost": bc,
+                "distance_m": bc,
+                "congestion_multiplier": e.get("congestion_multiplier"),
+            })
+        node.node_ids = list(node.map_data.keys())
+        node.node_coords = np.array([[node.map_data[nid]["x"], node.map_data[nid]["y"]] for nid in node.node_ids])
+        node.node_kdtree = KDTree(node.node_coords)
+        node.enable_congestion_aware_routing = False
+        node._load_static_map_file("my_room_map")
+        node.odom_ready = True
+        node.cmd_pub = SimpleNamespace(publish=lambda m: cmds.append((float(m.linear.x), float(m.angular.z))))
+
+        # 1. Replan 1 @ (-0.91, -0.63, -19.6 deg) around (-0.84, -0.83) must NOT hook north to N11
+        node.current_x = -0.91
+        node.current_y = -0.63
+        node.current_yaw = math.radians(-19.6)
+        node.final_goal_x = -0.53
+        node.final_goal_y = -1.29
+        node.target_node = "N66"
+        node._obstacle_memory = [{"pos": (-0.84, -0.83), "radius": 0.30, "expire_time": now_holder[0] + 12.0}]
+        node.hazard_zones = []
+        path, chosen_start = node._plan_best_node_path(
+            "N66",
+            ox=-0.84,
+            oy=-0.83,
+            safe_radius=0.34,
+            exclude_same_node=True,
+            obstacle_centers=[(-0.84, -0.83, 0.34)],
+            reject_core_collision=True,
+        )
+        assert path, "Expected valid avoidance path"
+        assert chosen_start != "N11", f"Should not detour North to N11 when N15 escapes cleanly; got {path}"
+        assert chosen_start in ("N15", "N10", "N3", "N34")
+
+        # 2. Static wall repulsion dist >= 0.24m nudges left away from right-hand wall point (-0.84, -0.83) at 0.20m
+        assert node.static_repulsive_dist >= 0.23
+        node.state = "NAVIGATING"
+        node.current_x = -0.84
+        node.current_y = -0.63
+        node.current_yaw = 0.0
+        node.current_target_index = 0
+        node.path_plan = [(-0.84 + 0.1 * k, -0.63, 0.0) for k in range(15)]
+        node.final_goal_x = 0.56
+        node.final_goal_y = -0.63
+        # Points at y=-0.83 are near mapped bed wall (static corner) and 0.20m right of path
+        node.obstacles = np.array([[-0.84, -0.83], [-0.74, -0.83], [-0.64, -0.83]], dtype=np.float32)
+        node.dynamic_obstacles = []
+        node._is_pivoting = False
+        node.last_cmd_v = 0.10
+        node.last_pub_v = 0.10
+        node.last_target_v = 0.10
+        node._scurve_filter.reset(0.10, 0.0)
+        node._scurve_synced_v = 0.10
+        node._scurve_synced_w = 0.0
+        monkeypatch.setattr(node, "check_proximity_and_clearance", lambda: (0.20, 2.0))
+        cmds.clear()
+        for step in range(5):
+            now_holder[0] = 2610.0 + 0.1 * step
+            node.control_loop()
+        assert cmds[-1][1] > 0.01, f"Expected positive left steering cushion from right wall, got {cmds}"
+    finally:
+        node.destroy_node()
