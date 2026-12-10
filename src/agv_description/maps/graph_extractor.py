@@ -576,6 +576,22 @@ def extract_graph(
 
     # Build Graph using Fast Spatial Bucketing + Nearest-k LoS Edge Capping (O(N) edges)
     print("Connecting nodes using Line of Sight checks...")
+    free_ys, free_xs = np.where(binary > 0)
+    if len(free_xs) > 0:
+        free_span_m = max(
+            float(free_xs.max() - free_xs.min()) * resolution,
+            float(free_ys.max() - free_ys.min()) * resolution,
+        )
+    else:
+        free_span_m = max(width * resolution, height * resolution)
+    # Prevent cross-room chord jumps on compact room maps (<6m) while preserving >=0.80m diagonal shortcuts
+    if free_span_m < 4.5:
+        sector_max_m = min(float(global_search_radius), max(0.86, 0.28 * free_span_m))
+    elif free_span_m < 6.0:
+        sector_max_m = min(float(global_search_radius), max(0.95, 0.36 * free_span_m))
+    else:
+        sector_max_m = float(global_search_radius)
+    pref_hi_m = min(2.0, sector_max_m)
     radius_px = global_search_radius / resolution
     cell_size = max(1.0, radius_px)
     grid_buckets: Dict[Tuple[int, int], List[int]] = {}
@@ -598,15 +614,19 @@ def extract_graph(
                 return cached
         x0, y0 = candidate_nodes[u]
         x1, y1 = candidate_nodes[v]
-        for (lx, ly) in bresenham_line(x0, y0, x1, y1):
-            if lx < 0 or lx >= width or ly < 0 or ly >= height:
-                if use_cache:
-                    los_cache[pair] = False
-                return False
-            if dist_transform[ly, lx] * resolution < thresh:
-                if use_cache:
-                    los_cache[pair] = False
-                return False
+        lines = (bresenham_line(x0, y0, x1, y1),)
+        if thresh > min_clearance + 1e-9:
+            lines = (lines[0], bresenham_line(x1, y1, x0, y0))
+        for pts in lines:
+            for (lx, ly) in pts:
+                if lx < 0 or lx >= width or ly < 0 or ly >= height:
+                    if use_cache:
+                        los_cache[pair] = False
+                    return False
+                if dist_transform[ly, lx] * resolution < thresh:
+                    if use_cache:
+                        los_cache[pair] = False
+                    return False
         if use_cache:
             los_cache[pair] = True
         return True
@@ -658,7 +678,7 @@ def extract_graph(
                     if j in selected:
                         continue
                     dist_m = dist_px * resolution
-                    if dist_m < 0.50 or dist_m > global_search_radius + 1e-9:
+                    if dist_m < 0.50 or dist_m > sector_max_m + 1e-9:
                         continue
                     x1, y1 = candidate_nodes[j]
                     angle = math.atan2(y1 - y0, x1 - x0)
@@ -667,7 +687,7 @@ def extract_graph(
                         sec = 0
                     elif sec >= sector_quota:
                         sec = sector_quota - 1
-                    preferred_band = 1 if 0.80 <= dist_m <= 2.0 + 1e-9 else 0
+                    preferred_band = 1 if 0.80 <= dist_m <= pref_hi_m + 1e-9 else 0
                     sector_buckets[sec].append((preferred_band, dist_px, j))
 
                 for sec in range(sector_quota):
@@ -681,7 +701,9 @@ def extract_graph(
                         if j in adj[i]:
                             selected.add(j)
                             break
-                        if _has_los(i, j):
+                        dist_m = dist_px * resolution
+                        chord_thresh = (min_clearance + 0.03) if dist_m >= 0.78 else min_clearance
+                        if _has_los(i, j, clearance_thresh=chord_thresh):
                             _add_edge(i, j, dist_px)
                             selected.add(j)
                             break
@@ -692,9 +714,13 @@ def extract_graph(
                     break
                 if j in selected:
                     continue
+                dist_m = dist_px * resolution
+                if dist_m > sector_max_m + 1e-9:
+                    break
+                chord_thresh = (min_clearance + 0.03) if dist_m >= 0.78 else min_clearance
                 if j in adj[i]:
                     selected.add(j)
-                elif _has_los(i, j):
+                elif _has_los(i, j, clearance_thresh=chord_thresh):
                     _add_edge(i, j, dist_px)
                     selected.add(j)
         else:

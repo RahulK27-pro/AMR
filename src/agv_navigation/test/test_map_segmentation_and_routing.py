@@ -365,6 +365,51 @@ def test_graph_extractor_equidistant_poisson_and_angular_chords(tmp_path):
     assert float(no_ml_dd[:, 1].min()) >= 0.149
 
 
+def test_graph_extractor_compact_room_chord_cap_and_clearance(tmp_path):
+    """Verify compact-room chord cap (<=0.87m on my_room_map) and >=0.27m clearance for >=0.78m chords."""
+    import cv2
+    import yaml
+    import graph_extractor
+
+    room_yaml = os.path.join(WS_ROOT, "maps", "yaml", "my_room_map.yaml")
+    res = graph_extractor.extract_graph(
+        room_yaml,
+        output_json=str(tmp_path / "my_room_capped.json"),
+        output_vis=str(tmp_path / "my_room_capped.png"),
+        sync_default=False,
+    )
+    assert res["ok"] is True
+    assert res["metrics"]["connected_components"] == 1
+
+    nodes = res["nodes"]
+    edges = res["edges"]
+    node_by_id = {n["id"]: n for n in nodes}
+
+    # 1. All edges satisfy base_cost <= 0.87 + 1e-6 (eliminating 0.95-1.04m cross-room chords like N44->N39 and N9->N39)
+    max_edge_cost = max(float(e["base_cost"]) for e in edges)
+    assert max_edge_cost <= 0.87 + 1e-6, f"Expected compact-room max base_cost <= 0.87m, got {max_edge_cost:.4f}m"
+
+    # 2. All chords with base_cost >= 0.78m maintain >= 0.27m EDT clearance along the segment
+    with open(room_yaml, "r", encoding="utf-8") as f:
+        map_info = yaml.safe_load(f)
+    resolution = float(map_info["resolution"])
+    pgm_path = os.path.join(WS_ROOT, "maps", "pgm", os.path.basename(map_info["image"]))
+    img = cv2.imread(pgm_path, cv2.IMREAD_GRAYSCALE)
+    _, binary = cv2.threshold(img, 250, 255, cv2.THRESH_BINARY)
+    dist_transform = cv2.distanceTransform(binary, cv2.DIST_L2, 5)
+
+    long_chords = [e for e in edges if float(e["base_cost"]) >= 0.78 - 1e-6]
+    assert len(long_chords) > 0
+    for e in long_chords:
+        u = node_by_id[e["from"]]
+        v = node_by_id[e["to"]]
+        pts = graph_extractor.bresenham_line(u["px"], u["py"], v["px"], v["py"])
+        min_clr = min(float(dist_transform[ly, lx] * resolution) for lx, ly in pts)
+        assert min_clr >= 0.27 - 1e-6, (
+            f"Long chord {e['from']}->{e['to']} ({e['base_cost']:.3f}m) skimmed wall at {min_clr:.4f}m < 0.27m"
+        )
+
+
 # ── Test 4: RouteRunner Congestion-Aware Dijkstra Ablation & Online Decay ────
 
 
