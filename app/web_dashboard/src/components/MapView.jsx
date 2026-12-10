@@ -546,20 +546,21 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
       const curHoveredNode = hoveredNodeRef.current;
       const curHoveredPlace = hoveredPlaceRef.current;
 
-      // ── Layer 2: Topological Graph Nodes & Edges (Offscreen Cached) ────
+      // ── Layer 2: Topological Graph Nodes & Edges (HiDPI Offscreen Cached) ──
       if (showGraph && graphNodes.length > 0) {
         const denseScale = graphNodes.length > 800 ? 0.85 : 1.0;
         const zoomBucket = Math.max(0.5, Math.round(zoom * 4) / 4);
+        const dprBucket = Math.max(1, Math.round(dpr * 2) / 2);
         const baseR = Math.min(1.05, (4.8 * denseScale) / zoomBucket);
         const hoverR = Math.min(1.8, 6.4 / zoom);
         const selR = Math.min(2.2, 7.2 / zoom);
-        const cacheKey = `${activeMap}|${isWhiteFloor ? 'light' : 'dark'}|${graphNodes.length}|${graphEdges.length}|${zoomBucket}|${meta.width}x${meta.height}`;
+        const cacheKey = `${activeMap}|${isWhiteFloor ? 'light' : 'dark'}|${graphNodes.length}|${graphEdges.length}|${zoomBucket}|${dprBucket}|${meta.width}x${meta.height}`;
 
         if (graphCacheRef.current.key !== cacheKey || !graphCacheRef.current.canvas) {
           const maxDim = 4096;
           const mapW = Math.max(1, meta.width || MAP_WIDTH_PX);
           const mapH = Math.max(1, meta.height || MAP_HEIGHT_PX);
-          const cacheScale = Math.max(1, Math.min(4, zoomBucket, maxDim / Math.max(mapW, mapH)));
+          const cacheScale = Math.max(1, Math.min(16, zoomBucket * dprBucket, maxDim / Math.max(mapW, mapH)));
           const offCanvas = graphCacheRef.current.canvas || document.createElement('canvas');
           offCanvas.width = Math.max(1, Math.round(mapW * cacheScale));
           offCanvas.height = Math.max(1, Math.round(mapH * cacheScale));
@@ -567,11 +568,16 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
           offCtx.setTransform(cacheScale, 0, 0, cacheScale, 0, 0);
           offCtx.clearRect(0, 0, mapW, mapH);
 
-          // Static edges batched into a single path
+          // Static edges batched into local links + ultra-subtle long diagonal chords (deduped undirected)
           if (graphEdges.length > 0) {
-            offCtx.beginPath();
+            const seenEdges = new Set();
+            const localSegs = [];
+            const chordSegs = [];
             for (let i = 0; i < graphEdges.length; i++) {
               const e = graphEdges[i];
+              const edgeKey = e.from < e.to ? `${e.from}|${e.to}` : `${e.to}|${e.from}`;
+              if (seenEdges.has(edgeKey)) continue;
+              seenEdges.add(edgeKey);
               const a = graphNodeById.get(e.from);
               const b = graphNodeById.get(e.to);
               if (!a || !b) continue;
@@ -579,15 +585,38 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
               const ay = a.py != null ? a.py : worldToPixel(a.x, a.y).py;
               const bx = b.px != null ? b.px : worldToPixel(b.x, b.y).px;
               const by = b.py != null ? b.py : worldToPixel(b.x, b.y).py;
-              offCtx.moveTo(ax, ay);
-              offCtx.lineTo(bx, by);
+              const distM = e.base_cost != null ? e.base_cost : Math.hypot(b.x - a.x, b.y - a.y);
+              if (distM > 0.55) {
+                chordSegs.push(ax, ay, bx, by);
+              } else {
+                localSegs.push(ax, ay, bx, by);
+              }
             }
-            offCtx.strokeStyle = isWhiteFloor ? 'rgba(2, 132, 199, 0.16)' : 'rgba(0, 212, 255, 0.13)';
-            offCtx.lineWidth = Math.min(0.65, 1.0 / zoomBucket);
-            offCtx.stroke();
+
+            if (chordSegs.length > 0) {
+              offCtx.beginPath();
+              for (let i = 0; i < chordSegs.length; i += 4) {
+                offCtx.moveTo(chordSegs[i], chordSegs[i + 1]);
+                offCtx.lineTo(chordSegs[i + 2], chordSegs[i + 3]);
+              }
+              offCtx.strokeStyle = isWhiteFloor ? 'rgba(2, 132, 199, 0.05)' : 'rgba(0, 212, 255, 0.035)';
+              offCtx.lineWidth = Math.min(0.18, 0.65 / zoomBucket);
+              offCtx.stroke();
+            }
+
+            if (localSegs.length > 0) {
+              offCtx.beginPath();
+              for (let i = 0; i < localSegs.length; i += 4) {
+                offCtx.moveTo(localSegs[i], localSegs[i + 1]);
+                offCtx.lineTo(localSegs[i + 2], localSegs[i + 3]);
+              }
+              offCtx.strokeStyle = isWhiteFloor ? 'rgba(2, 132, 199, 0.14)' : 'rgba(0, 212, 255, 0.10)';
+              offCtx.lineWidth = Math.min(0.28, 0.90 / zoomBucket);
+              offCtx.stroke();
+            }
           }
 
-          // Static nodes batched into a single path
+          // Static nodes batched cleanly with crisp HiDPI rim
           offCtx.beginPath();
           for (let i = 0; i < graphNodes.length; i++) {
             const n = graphNodes[i];
@@ -596,8 +625,11 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
             offCtx.moveTo(npx + baseR, npy);
             offCtx.arc(npx, npy, baseR, 0, Math.PI * 2);
           }
-          offCtx.fillStyle = isWhiteFloor ? 'rgba(2, 132, 199, 0.75)' : 'rgba(0,240,255,0.45)';
+          offCtx.fillStyle = isWhiteFloor ? 'rgba(2, 132, 199, 0.80)' : 'rgba(0, 240, 255, 0.58)';
           offCtx.fill();
+          offCtx.strokeStyle = isWhiteFloor ? 'rgba(15, 23, 42, 0.25)' : 'rgba(0, 255, 255, 0.35)';
+          offCtx.lineWidth = Math.min(0.18, 0.65 / zoomBucket);
+          offCtx.stroke();
 
           graphCacheRef.current = { key: cacheKey, canvas: offCanvas };
         }
@@ -1244,41 +1276,41 @@ export default function MapView({ telemetry, selectedNodes = [], onSelectNode, a
   const viewportAlertClass = isCriticalFault
     ? 'map-viewport--critical'
     : isRecoveryState
-    ? 'map-viewport--recovery'
-    : isWarnState
-    ? 'map-viewport--warn'
-    : '';
+      ? 'map-viewport--recovery'
+      : isWarnState
+        ? 'map-viewport--warn'
+        : '';
   const alertSeverity = isCriticalFault
     ? 'critical'
     : isRecoveryState
-    ? 'recovery'
-    : isWarnState
-    ? 'warn'
-    : isDetourState
-    ? 'info'
-    : null;
+      ? 'recovery'
+      : isWarnState
+        ? 'warn'
+        : isDetourState
+          ? 'info'
+          : null;
   const alertMessage =
     effectiveNavState === 'ESTOP'
       ? '🛑 E-STOP ACTIVE — Robot halted'
       : effectiveNavState === 'MOTOR_STALL'
-      ? `🛑 MOTOR_STALL (${telemetry?.motor_fault?.side || 'drive'} wheel) — Clear E-STOP to reset`
-      : effectiveNavState === 'OBSTACLE_BLOCKED'
-      ? '🛑 OBSTACLE_BLOCKED — Path blocked & recovery exhausted'
-      : effectiveNavState === 'MAP_MISMATCH' || locStatus === 'MAP_MISMATCH'
-      ? '🛑 MAP_MISMATCH — LiDAR scan does not match floorplan'
-      : effectiveNavState === 'WHEEL_SLIP'
-      ? '⚠️ WHEEL_SLIP HALT — Encoder/LiDAR mismatch'
-      : effectiveNavState === 'RECOVERY' || effectiveNavState === 'RECOVERING'
-      ? `🔄 ${effectiveNavState} — LiDAR-guarded recovery maneuver`
-      : effectiveNavState === 'DETOURING'
-      ? '↪️ DETOURING — Dynamic obstacle bypass active'
-      : effectiveNavState === 'RE_ROUTING'
-      ? '🧭 RE_ROUTING — Recomputing global path'
-      : effectiveNavState === 'YIELDING'
-      ? '⚠️ YIELDING — Slowing/holding for dynamic obstacle'
-      : effectiveNavState === 'PREEMPTED'
-      ? '⚡ PREEMPTED — Goal superseded'
-      : null;
+        ? `🛑 MOTOR_STALL (${telemetry?.motor_fault?.side || 'drive'} wheel) — Clear E-STOP to reset`
+        : effectiveNavState === 'OBSTACLE_BLOCKED'
+          ? '🛑 OBSTACLE_BLOCKED — Path blocked & recovery exhausted'
+          : effectiveNavState === 'MAP_MISMATCH' || locStatus === 'MAP_MISMATCH'
+            ? '🛑 MAP_MISMATCH — LiDAR scan does not match floorplan'
+            : effectiveNavState === 'WHEEL_SLIP'
+              ? '⚠️ WHEEL_SLIP HALT — Encoder/LiDAR mismatch'
+              : effectiveNavState === 'RECOVERY' || effectiveNavState === 'RECOVERING'
+                ? `🔄 ${effectiveNavState} — LiDAR-guarded recovery maneuver`
+                : effectiveNavState === 'DETOURING'
+                  ? '↪️ DETOURING — Dynamic obstacle bypass active'
+                  : effectiveNavState === 'RE_ROUTING'
+                    ? '🧭 RE_ROUTING — Recomputing global path'
+                    : effectiveNavState === 'YIELDING'
+                      ? '⚠️ YIELDING — Slowing/holding for dynamic obstacle'
+                      : effectiveNavState === 'PREEMPTED'
+                        ? '⚡ PREEMPTED — Goal superseded'
+                        : null;
 
   return (
     <div
