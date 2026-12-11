@@ -4,8 +4,10 @@
 # ==============================================================================
 #
 # Usage:
-#   ./scripts/hardware/sync_to_pi.sh                       # Push src + scripts + maps to Pi (default)
+#   ./scripts/hardware/sync_to_pi.sh [push|pull|both] [PI_IP] [--no-build]
+#   ./scripts/hardware/sync_to_pi.sh                       # Push src + scripts + maps to Pi (default; rebuilds Pi pkgs if src/ changed)
 #   ./scripts/hardware/sync_to_pi.sh push [PI_IP]          # Same as default
+#   ./scripts/hardware/sync_to_pi.sh push --no-build       # Push without running remote colcon build
 #   ./scripts/hardware/sync_to_pi.sh pull [PI_IP]          # Pull maps & logs saved on Pi back to laptop
 #   ./scripts/hardware/sync_to_pi.sh both [PI_IP]          # Push first, then pull
 #   ./scripts/hardware/sync_to_pi.sh [PI_IP]               # IP as first arg → push
@@ -29,6 +31,7 @@ WS_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # Argument & environment configuration
 # ---------------------------------------------------------------------------
 DIRECTION="push"
+DO_BUILD=true
 PI_IP="${PI_IP:-${AMR_PI_IP:-10.244.248.208}}"
 PI_USER="${PI_USER:-${AMR_PI_USER:-amr}}"
 PI_DIR="${PI_DIR:-${AMR_PI_DIR:-}}"
@@ -36,6 +39,7 @@ PI_DIR="${PI_DIR:-${AMR_PI_DIR:-}}"
 while [ $# -gt 0 ]; do
     case "$1" in
         push|pull|both) DIRECTION="$1"; shift ;;
+        --no-build) DO_BUILD=false; shift ;;
         --user)
             if [ $# -lt 2 ]; then echo "[FAIL] --user requires a value" >&2; exit 1; fi
             PI_USER="$2"; shift 2 ;;
@@ -100,15 +104,38 @@ PI_AMR="$PI:$PI_DIR"
 info "Target Pi workspace: $PI_DIR"
 
 # ---------------------------------------------------------------------------
-# 1. Clock sync (reduce SLAM TF message-filter drops)
+# 1. Clock sync (sub-second RTT-compensated to reduce SLAM TF message-filter drops)
 # ---------------------------------------------------------------------------
-info "Syncing system clock..."
-if ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
-       "$PI" "sudo date -s '@$(date +%s)'" &>/dev/null; then
-    ok "Clock synchronized."
+info "Syncing system clock (sub-second RTT-compensated)..."
+T0=$(date +%s.%N)
+if ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no "$PI" "true" &>/dev/null; then
+    T1=$(date +%s.%N)
+    TARGET_EPOCH=$(python3 -c "t0=float('$T0'); t1=float('$T1'); print(f'{t1 + 0.5*(t1-t0):.6f}')" 2>/dev/null || date +%s.%N)
+    if ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
+           "$PI" "sudo -n date -u -s '@${TARGET_EPOCH}'" &>/dev/null; then
+        M0=$(date +%s.%N)
+        PI_EPOCH=$(ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
+            "$PI" "python3 -c 'import time; print(f\"{time.time():.6f}\")' 2>/dev/null || date +%s.%N" 2>/dev/null || true)
+        M1=$(date +%s.%N)
+        if [ -n "$PI_EPOCH" ]; then
+            SKEW_MS=$(python3 -c "m0=float('$M0'); m1=float('$M1'); pe=float('$PI_EPOCH'); mid=0.5*(m0+m1); print(f'{(pe-mid)*1000.0:.1f}')" 2>/dev/null || true)
+            OVER_50=$(python3 -c "print(1 if abs(float('${SKEW_MS:-0}')) > 50.0 else 0)" 2>/dev/null || echo 0)
+            if [ -n "$SKEW_MS" ] && [ "$OVER_50" = "1" ]; then
+                warn "Clock synced, but residual skew is ${SKEW_MS} ms (> 50 ms)."
+            elif [ -n "$SKEW_MS" ]; then
+                ok "Clock synchronized (skew=${SKEW_MS} ms)."
+            else
+                ok "Clock synchronized."
+            fi
+        else
+            ok "Clock synchronized."
+        fi
+    else
+        warn "Could not sync clock (passwordless sudo may not be configured)."
+        warn "  Run manually on Pi: sudo date -u -s '@$(date +%s.%N)'"
+    fi
 else
-    warn "Could not sync clock (passwordless sudo may not be configured)."
-    warn "  Run manually on Pi: sudo date -s \"$(date -u +"%Y-%m-%d %H:%M:%S")\""
+    warn "Could not reach Pi over passwordless SSH for clock sync."
 fi
 
 # ---------------------------------------------------------------------------
@@ -122,12 +149,17 @@ do_push() {
 
     # 1. ROS2 source packages (Python nodes, launch files, URDF, configs)
     info "[1/6] Syncing src/ (ROS2 packages)..."
-    rsync -avz --delete \
+    SRC_SYNC_OUT=$(rsync -avz --delete --itemize-changes \
         --exclude='build' --exclude='install' --exclude='log' \
         --exclude='.git' --exclude='*.pyc' --exclude='__pycache__' \
         --exclude='node_modules' --exclude='.venv*' \
         --exclude='cyclonedds.xml' \
-        "$WS_DIR/src/" "$PI_AMR/src/"
+        "$WS_DIR/src/" "$PI_AMR/src/")
+    echo "$SRC_SYNC_OUT"
+    SRC_CHANGED=0
+    if echo "$SRC_SYNC_OUT" | grep -qE '^[<>ch.*]'; then
+        SRC_CHANGED=1
+    fi
     ok "src/ synced."
 
     # 2. Hardware & diagnostic scripts (exclude laptop-specific config/cyclonedds.xml)
@@ -192,12 +224,27 @@ do_push() {
 
     echo ""
     ok "PUSH complete."
+
+    if [ "$DO_BUILD" = true ]; then
+        NEED_BUILD="$SRC_CHANGED"
+        if [ "$NEED_BUILD" -eq 0 ]; then
+            if ! ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
+                    "$PI" "[ -d ${PI_DIR_REMOTE}/install/agv_description ] && [ -d ${PI_DIR_REMOTE}/install/agv_navigation ]" &>/dev/null; then
+                NEED_BUILD=1
+            fi
+        fi
+        if [ "$NEED_BUILD" -eq 1 ]; then
+            info "Running remote colcon build on Pi (agv_description agv_navigation)..."
+            ssh -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no \
+                "$PI" "source /opt/ros/jazzy/setup.bash && cd ${PI_DIR_REMOTE} && colcon build --packages-select agv_description agv_navigation --symlink-install"
+            ok "Remote colcon build complete."
+        else
+            info "No src/ changes detected and install/ present — skipping remote colcon build."
+        fi
+    else
+        info "--no-build specified — skipping remote colcon build."
+    fi
     echo ""
-    warn "Now run on Pi to rebuild:"
-    echo "    ssh $PI"
-    echo "    cd $PI_DIR && colcon build --symlink-install"
-    echo "    # or for quick iteration (Python-only changes):"
-    echo "    # colcon build --packages-select agv_description agv_navigation --symlink-install"
 }
 
 # ---------------------------------------------------------------------------

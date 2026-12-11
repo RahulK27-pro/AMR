@@ -38,6 +38,7 @@ def generate_launch_description():
     default_slam_params = os.path.join(pkg_agv, 'config', 'mapper_params_hardware.yaml')
     default_rviz_config = os.path.join(pkg_agv, 'config', 'agv_hardware_mapping.rviz')
     default_explore_params = os.path.join(pkg_agv, 'config', 'nav2_params_hardware_explore.yaml')
+    default_explore_bt_xml = os.path.join(pkg_agv, 'config', 'nav2_explore_bt.xml')
 
     # Fallback to source directory paths if share directory is not yet built (honoring AMR_WS)
     env_ws = os.environ.get('AMR_WS', '').strip()
@@ -57,6 +58,8 @@ def generate_launch_description():
         default_rviz_config = os.path.join(ws_src_config, 'agv_hardware_mapping.rviz')
     if not os.path.exists(default_explore_params) and os.path.exists(os.path.join(ws_src_config, 'nav2_params_hardware_explore.yaml')):
         default_explore_params = os.path.join(ws_src_config, 'nav2_params_hardware_explore.yaml')
+    if not os.path.exists(default_explore_bt_xml) and os.path.exists(os.path.join(ws_src_config, 'nav2_explore_bt.xml')):
+        default_explore_bt_xml = os.path.join(ws_src_config, 'nav2_explore_bt.xml')
 
     # Arguments
     declare_sim_time = DeclareLaunchArgument(
@@ -130,7 +133,10 @@ def generate_launch_description():
     hw_nav2_explore_stack = TimerAction(
         period=4.0,
         actions=[
-            LogInfo(msg='[HW_MAPPING] Starting speed-capped Nav2 stack (vx<=0.196 m/s, wz<=0.45 rad/s) + collision_monitor...'),
+            LogInfo(
+                msg='[HW_MAPPING] Starting speed-capped Nav2 stack (vx<=0.196 m/s, wz<=0.45 rad/s) + velocity_smoother + collision_monitor + cmd_vel_mux...',
+                condition=IfCondition(run_explore),
+            ),
             Node(
                 package='nav2_controller',
                 executable='controller_server',
@@ -141,19 +147,31 @@ def generate_launch_description():
                 output='screen',
             ),
             Node(
-                package='nav2_collision_monitor',
-                executable='collision_monitor',
-                name='collision_monitor',
-                parameters=[explore_params_file, {'use_sim_time': False}],
-                condition=IfCondition(run_explore),
-                output='screen',
-            ),
-            Node(
                 package='nav2_velocity_smoother',
                 executable='velocity_smoother',
                 name='velocity_smoother',
                 parameters=[explore_params_file, {'use_sim_time': False}],
-                remappings=[('cmd_vel', 'cmd_vel_safe'), ('cmd_vel_smoothed', '/cmd_vel')],
+                remappings=[('cmd_vel', 'cmd_vel_nav'), ('cmd_vel_smoothed', 'cmd_vel_smoothed')],
+                condition=IfCondition(run_explore),
+                output='screen',
+            ),
+            Node(
+                package='agv_navigation',
+                executable='scurve_smoother',
+                name='scurve_smoother',
+                parameters=[{'use_sim_time': False}],
+                remappings=[('cmd_vel_in', 'cmd_vel_smoothed'), ('cmd_vel_out', 'cmd_vel_scurve')],
+                condition=IfCondition(PythonExpression([
+                    "'", run_explore, "'.lower() in ['true', '1'] and '",
+                    use_scurve_smoother, "'.lower() in ['true', '1']"
+                ])),
+                output='screen',
+            ),
+            Node(
+                package='nav2_collision_monitor',
+                executable='collision_monitor',
+                name='collision_monitor',
+                parameters=[explore_params_file, {'use_sim_time': False}],
                 condition=IfCondition(PythonExpression([
                     "'", run_explore, "'.lower() in ['true', '1'] and '",
                     use_scurve_smoother, "'.lower() not in ['true', '1']"
@@ -161,11 +179,11 @@ def generate_launch_description():
                 output='screen',
             ),
             Node(
-                package='nav2_velocity_smoother',
-                executable='velocity_smoother',
-                name='velocity_smoother',
+                package='nav2_collision_monitor',
+                executable='collision_monitor',
+                name='collision_monitor',
                 parameters=[explore_params_file, {'use_sim_time': False}],
-                remappings=[('cmd_vel', 'cmd_vel_safe'), ('cmd_vel_smoothed', 'cmd_vel_smoothed')],
+                remappings=[('cmd_vel_smoothed', 'cmd_vel_scurve')],
                 condition=IfCondition(PythonExpression([
                     "'", run_explore, "'.lower() in ['true', '1'] and '",
                     use_scurve_smoother, "'.lower() in ['true', '1']"
@@ -174,14 +192,10 @@ def generate_launch_description():
             ),
             Node(
                 package='agv_navigation',
-                executable='scurve_smoother',
-                name='scurve_smoother',
-                parameters=[{'use_sim_time': False}],
-                remappings=[('cmd_vel_in', 'cmd_vel_smoothed'), ('cmd_vel_out', '/cmd_vel')],
-                condition=IfCondition(PythonExpression([
-                    "'", run_explore, "'.lower() in ['true', '1'] and '",
-                    use_scurve_smoother, "'.lower() in ['true', '1']"
-                ])),
+                executable='cmd_vel_mux',
+                name='cmd_vel_mux',
+                parameters=[{'use_sim_time': False, 'teleop_timeout_sec': 1.2}],
+                condition=IfCondition(run_explore),
                 output='screen',
             ),
             Node(
@@ -205,7 +219,13 @@ def generate_launch_description():
                 package='nav2_bt_navigator',
                 executable='bt_navigator',
                 name='bt_navigator',
-                parameters=[explore_params_file, {'use_sim_time': False}],
+                parameters=[
+                    explore_params_file,
+                    {
+                        'use_sim_time': False,
+                        'default_nav_to_pose_bt_xml': default_explore_bt_xml,
+                    },
+                ],
                 condition=IfCondition(run_explore),
                 output='screen',
             ),
@@ -244,7 +264,10 @@ def generate_launch_description():
     hw_explore_node = TimerAction(
         period=8.0,
         actions=[
-            LogInfo(msg='[HW_MAPPING] Starting explore_lite frontier explorer (use_sim_time:=false)...'),
+            LogInfo(
+                msg='[HW_MAPPING] Starting explore_lite frontier explorer (use_sim_time:=false)...',
+                condition=IfCondition(run_explore),
+            ),
             Node(
                 package='explore_lite',
                 executable='explore',
@@ -265,10 +288,10 @@ def generate_launch_description():
         declare_launch_slam,
         declare_explore_params,
         declare_use_scurve_smoother,
-        LogInfo(msg="================================================================"),
-        LogInfo(msg="  Starting AMR Physical Hardware SLAM Mapping Session           "),
-        LogInfo(msg="  Fixed Frame: map (slam_toolbox dynamic scan matching)         "),
-        LogInfo(msg="================================================================"),
+        LogInfo(msg="================================================================", condition=IfCondition(launch_slam)),
+        LogInfo(msg="  Starting AMR Physical Hardware SLAM Mapping Session           ", condition=IfCondition(launch_slam)),
+        LogInfo(msg="  Fixed Frame: map (slam_toolbox dynamic scan matching)         ", condition=IfCondition(launch_slam)),
+        LogInfo(msg="================================================================", condition=IfCondition(launch_slam)),
         slam_toolbox_launch,
         rviz2_node,
         hw_nav2_explore_stack,

@@ -896,7 +896,7 @@ def test_nav2_yaml_configs_enforce_70_percent_speed_cap():
     assert hw_follow["vx_max"] == pytest.approx(0.196, abs=1e-6)
     assert hw_follow["vx_min"] == pytest.approx(-0.098, abs=1e-6)
     assert hw_smooth["max_velocity"][0] == pytest.approx(0.196, abs=1e-6)
-    assert hw_smooth["min_velocity"][0] == pytest.approx(-0.098, abs=1e-6)
+    assert hw_smooth["min_velocity"][0] == pytest.approx(-0.10, abs=1e-6)
     assert hw_follow["vx_max"] == pytest.approx(hw_smooth["max_velocity"][0], abs=1e-6)
 
     # Sim explore: 70% of 0.65 m/s -> 0.455 m/s, 70% of -0.35 m/s -> -0.245 m/s

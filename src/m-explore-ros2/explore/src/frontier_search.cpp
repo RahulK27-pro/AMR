@@ -181,7 +181,9 @@ Frontier FrontierSearch::buildNewFrontier(unsigned int initial_cell,
   output.centroid.x /= output.size;
   output.centroid.y /= output.size;
 
-  // Compute safe_target in confirmed FREE_SPACE with obstacle clearance
+  // Compute safe_target in confirmed FREE_SPACE without pulling clear frontiers back
+  // into ~0.40 m robot proximity (>= 0.55 m preferred unless already closer).
+  constexpr double kPreferredMinTargetDist = 0.55;
   output.safe_target = output.middle;
   unsigned int mx, my;
   if (costmap_->worldToMap(output.middle.x, output.middle.y, mx, my)) {
@@ -196,21 +198,27 @@ Frontier FrontierSearch::buildNewFrontier(unsigned int initial_cell,
       output.safe_target.x = wx;
       output.safe_target.y = wy;
 
-      // Inset away from the frontier boundary so safe_target is not pinned against an obstacle wall,
-      // while keeping the target outside min_target_distance_ (0.35m) to prevent premature retirement.
-      double dx = reference_x - wx;
-      double dy = reference_y - wy;
-      double d = std::sqrt(dx * dx + dy * dy);
-      if (d > 0.45) {
-        double step = std::min(0.25, d - 0.38);
-        double cand_x = wx + (dx / d) * step;
-        double cand_y = wy + (dy / d) * step;
-        unsigned int cand_mx, cand_my;
-        if (costmap_->worldToMap(cand_x, cand_y, cand_mx, cand_my)) {
-          unsigned char cost = costmap_->getCost(cand_mx, cand_my);
-          if (cost < nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE && cost != NO_INFORMATION) {
-            output.safe_target.x = cand_x;
-            output.safe_target.y = cand_y;
+      // Only nudge minimally toward the robot if needed to enter FREE_SPACE (cost == 0),
+      // never pulling closer than kPreferredMinTargetDist unless already closer.
+      unsigned char clear_cost = costmap_->getCost(cx, cy);
+      if (clear_cost != FREE_SPACE) {
+        double dx = reference_x - wx;
+        double dy = reference_y - wy;
+        double d = std::sqrt(dx * dx + dy * dy);
+        if (d > kPreferredMinTargetDist) {
+          double max_nudge = std::min(0.20, d - kPreferredMinTargetDist);
+          double res = costmap_->getResolution();
+          for (double step = res; step <= max_nudge + 1e-6; step += res) {
+            double cand_x = wx + (dx / d) * step;
+            double cand_y = wy + (dy / d) * step;
+            unsigned int cand_mx, cand_my;
+            if (costmap_->worldToMap(cand_x, cand_y, cand_mx, cand_my)) {
+              if (costmap_->getCost(cand_mx, cand_my) == FREE_SPACE) {
+                output.safe_target.x = cand_x;
+                output.safe_target.y = cand_y;
+                break;
+              }
+            }
           }
         }
       }
@@ -257,12 +265,12 @@ double FrontierSearch::frontierCost(const Frontier& frontier)
   double gain_reward = gain_scale_ * capped_size;
   double base_cost = dist_penalty - gain_reward;
 
-  // 4. Section/Room-First Local Priority:
-  // If the frontier is within the local room radius (default 3.5m),
-  // give a substantial negative bonus (-100.0) so it decisively beats ANY distant frontier!
-  // This guarantees that the robot completes the current section/room before moving on.
-  if (distance_m <= local_radius_) {
-    base_cost -= 100.0;
+  // 4. Smooth Section/Room-First Local Priority:
+  // Continuous linear distance ramp within local_radius_ (eliminates -100.0 step discontinuity).
+  if (local_radius_ > 0.0 && distance_m < local_radius_) {
+    constexpr double kLocalPriorityWeight = 12.0;
+    double local_ratio = 1.0 - (distance_m / local_radius_);
+    base_cost -= kLocalPriorityWeight * local_ratio;
   }
 
   // 5. Wall proximity bonus: frontier hugging a wall scores lower cost
@@ -308,12 +316,8 @@ double FrontierSearch::wallProximityBonus(const Frontier& frontier)
 
 double FrontierSearch::momentumBonus(const Frontier& frontier)
 {
-  // Do not penalize heading turns for local room frontiers
-  if (frontier.min_distance <= local_radius_) {
-    return 0.0;
-  }
-
-  // Direction vector from robot to frontier centroid
+  // Direction vector from robot to frontier centroid (enabled inside local_radius_ too
+  // so the robot sweeps smoothly along walls/rooms instead of ping-ponging).
   double dx = frontier.centroid.x - robot_pos_x_;
   double dy = frontier.centroid.y - robot_pos_y_;
   double dist = std::sqrt(dx * dx + dy * dy);
@@ -326,10 +330,9 @@ double FrontierSearch::momentumBonus(const Frontier& frontier)
   // Dot product with robot heading (cosine similarity: 1.0 = same direction)
   double dot = dx * robot_heading_x_ + dy * robot_heading_y_;
 
-  // Mild penalty for 180-degree reversal between distant global corridors,
-  // without locking out any direction:
+  // Continuous penalty for turning backward (dot < 0), without a hard step at 90 degrees:
   if (dot < 0.0) {
-    return -2.0;
+    return 2.0 * dot;
   }
 
   // Otherwise, scale [0, 1] for positive dot product

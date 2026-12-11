@@ -24,7 +24,7 @@ slam_toolbox:
     minimum_travel_heading:  0.09     # ~5.2 degrees rotation (registers turns cleanly without smearing)
 
     # ── YDLIDAR X2 Sensor Range Constraints ──────────────────────────
-    min_laser_range: 0.12             # Chassis radius is 0.11m; 0.12m rejects body/bracket reflections
+    min_laser_range: 0.15             # Rejects close-range chassis/bracket reflections (< 0.15 m, aligned with range_min)
     max_laser_range: 8.0              # YDLIDAR X2 maximum specification range
 
     # ── Network & TF Latency Tolerances ──────────────────────────────

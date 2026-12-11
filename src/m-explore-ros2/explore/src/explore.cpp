@@ -59,6 +59,7 @@ Explore::Explore()
   , costmap_client_(*this, &tf_buffer_)
   , prev_distance_(0)
   , last_markers_count_(0)
+  , cancel_wait_until_(this->now())
 {
   double timeout;
   double min_frontier_size;
@@ -241,6 +242,16 @@ void Explore::visualizeFrontiers(
 
 void Explore::makePlan()
 {
+  if (cancel_pending_) {
+    if (this->now() < cancel_wait_until_) {
+      RCLCPP_DEBUG(logger_,
+                   "Waiting for Nav2 goal cancellation to settle before replanning.");
+      return;
+    }
+    RCLCPP_DEBUG(logger_, "Cancel wait window elapsed; clearing cancel_pending_.");
+    cancel_pending_ = false;
+  }
+
   // find frontiers
   auto pose = costmap_client_.getRobotPose();
 
@@ -254,16 +265,19 @@ void Explore::makePlan()
       last_progress_ = this->now();
       prev_distance_ = current_dist_to_active;
     } else if (this->now() - last_progress_ > tf2::durationFromSec(progress_timeout_)) {
-      // Robot made NO progress for > progress_timeout_ (8.0s) — hard constraint triggered!
+      // Robot made NO progress for > progress_timeout_ — hard constraint triggered!
       RCLCPP_WARN(logger_,
                   "STALL CONSTRAINT TRIGGERED: Robot motionless for %.1f s towards (%.2f, %.2f). "
-                  "Cancelling active Nav2 goal, blacklisting stuck target, and forcing immediate re-plan.",
+                  "Cancelling active Nav2 goal, blacklisting stuck target, and deferring replan.",
                   progress_timeout_, prev_goal_.x, prev_goal_.y);
       frontier_blacklist_.push_back(prev_goal_);
-      move_base_client_->async_cancel_all_goals();
+      cancel_pending_ = true;
+      cancel_wait_until_ = this->now() + rclcpp::Duration::from_seconds(0.35);
       goal_active_ = false;
       last_progress_ = this->now();
       prev_distance_ = 0.0;
+      move_base_client_->async_cancel_all_goals();
+      return;
     }
   }
 
@@ -312,46 +326,56 @@ void Explore::makePlan()
     visualizeFrontiers(frontiers);
   }
 
-  // Find the first frontier that is neither blacklisted nor inside the robot's immediate body reach (< min_target_distance_)
+  // Find the first frontier that is neither too close (< min_target_distance_) nor blacklisted.
+  // Skip too-close frontiers cleanly without mutating frontier_blacklist_.
+  size_t skipped_too_close = 0;
+  size_t skipped_blacklisted = 0;
   auto frontier = frontiers.end();
   for (auto it = frontiers.begin(); it != frontiers.end(); ++it) {
-    if (goalOnBlacklist(it->safe_target)) {
-      continue;
-    }
     double dist_to_robot = std::hypot(it->safe_target.x - pose.position.x,
                                       it->safe_target.y - pose.position.y);
-    if (dist_to_robot < min_target_distance_) {
-      // Robot is already within physical reach of this frontier target.
-      // Retire it to blacklist so it doesn't trigger 0-motion Nav2 instant-completion loops.
+    if (it->min_distance < min_target_distance_ || dist_to_robot < min_target_distance_) {
+      ++skipped_too_close;
       RCLCPP_DEBUG(logger_,
-                   "Frontier at (%.2f, %.2f) is within robot reach (%.2fm < %.2fm). Retiring to blacklist.",
-                   it->safe_target.x, it->safe_target.y, dist_to_robot, min_target_distance_);
-      frontier_blacklist_.push_back(it->safe_target);
+                   "Skipping too-close frontier at (%.2f, %.2f) "
+                   "[min_dist=%.2fm, target_dist=%.2fm < %.2fm] without blacklisting.",
+                   it->safe_target.x, it->safe_target.y,
+                   it->min_distance, dist_to_robot, min_target_distance_);
+      continue;
+    }
+    if (goalOnBlacklist(it->safe_target)) {
+      ++skipped_blacklisted;
       continue;
     }
     frontier = it;
     break;
   }
 
-  if (frontier == frontiers.end()) {
-    // If all frontiers are blacklisted or inside reach, reset blacklist once so the robot
-    // re-evaluates previously obstructed areas with the latest expanded map
-    if (!frontier_blacklist_.empty()) {
-      RCLCPP_INFO(logger_, "All active frontiers were blacklisted or reached. Resetting blacklist to re-evaluate with current map.");
-      frontier_blacklist_.clear();
-      for (auto it = frontiers.begin(); it != frontiers.end(); ++it) {
-        double dist_to_robot = std::hypot(it->safe_target.x - pose.position.x,
-                                          it->safe_target.y - pose.position.y);
-        if (dist_to_robot >= min_target_distance_) {
-          frontier = it;
-          break;
-        }
+  if (frontier == frontiers.end() && skipped_blacklisted > 0 && !frontier_blacklist_.empty()) {
+    // Reset blacklist only when it is non-empty AND all non-too-close frontiers
+    // were exhausted after genuine navigation completions/failures.
+    RCLCPP_INFO(logger_,
+                "All %zu reachable frontiers exhausted on blacklist "
+                "(%zu blacklisted, %zu too-close skipped). "
+                "Resetting blacklist (%zu entries) to re-evaluate with current map.",
+                skipped_blacklisted, skipped_blacklisted, skipped_too_close,
+                frontier_blacklist_.size());
+    frontier_blacklist_.clear();
+    for (auto it = frontiers.begin(); it != frontiers.end(); ++it) {
+      double dist_to_robot = std::hypot(it->safe_target.x - pose.position.x,
+                                        it->safe_target.y - pose.position.y);
+      if (it->min_distance >= min_target_distance_ && dist_to_robot >= min_target_distance_) {
+        frontier = it;
+        break;
       }
     }
   }
 
   if (frontier == frontiers.end()) {
-    RCLCPP_WARN(logger_, "All frontiers traversed/tried out, stopping.");
+    RCLCPP_WARN(logger_,
+                "All reachable frontiers traversed/tried out "
+                "(total=%zu, too_close=%zu, blacklisted=%zu), stopping.",
+                frontiers.size(), skipped_too_close, skipped_blacklisted);
     auto status_msg = explore_lite_msgs::msg::ExploreStatus();
     status_msg.status = explore_lite_msgs::msg::ExploreStatus::EXPLORATION_COMPLETE;
     status_pub_->publish(status_msg);
@@ -399,12 +423,20 @@ void Explore::makePlan()
   // send goal to move_base if we have something new to pursue
   auto goal = nav2_msgs::action::NavigateToPose::Goal();
   goal.pose.pose.position = target_position;
-  goal.pose.pose.orientation.w = 1.;
+  double yaw = std::atan2(target_position.y - pose.position.y,
+                          target_position.x - pose.position.x);
+  goal.pose.pose.orientation.x = 0.0;
+  goal.pose.pose.orientation.y = 0.0;
+  goal.pose.pose.orientation.z = std::sin(yaw * 0.5);
+  goal.pose.pose.orientation.w = std::cos(yaw * 0.5);
   goal.pose.header.frame_id = costmap_client_.getGlobalFrameID();
   goal.pose.header.stamp = this->now();
 
   goal_active_ = true;
   goal_dispatched_time_ = this->now();
+  auto status_msg = explore_lite_msgs::msg::ExploreStatus();
+  status_msg.status = explore_lite_msgs::msg::ExploreStatus::EXPLORATION_IN_PROGRESS;
+  status_pub_->publish(status_msg);
   auto send_goal_options = rclcpp_action::Client<
       nav2_msgs::action::NavigateToPose>::SendGoalOptions();
 
@@ -413,6 +445,7 @@ void Explore::makePlan()
         if (!goal_handle) {
           RCLCPP_ERROR(logger_, "Goal was REJECTED by the action server");
           goal_active_ = false;
+          cancel_pending_ = false;
         } else {
           active_goal_id_ = goal_handle->get_goal_id();
           RCLCPP_DEBUG(logger_, "Goal ACCEPTED, uuid: %s",
@@ -476,6 +509,7 @@ void Explore::reachedGoal(const NavigationGoalHandle::WrappedResult& result,
   }
 
   goal_active_ = false;
+  cancel_pending_ = false;
   switch (result.code) {
     case rclcpp_action::ResultCode::SUCCEEDED:
       RCLCPP_INFO(logger_, "Goal at (%.2f, %.2f) SUCCEEDED — retiring frontier to blacklist",
@@ -493,28 +527,21 @@ void Explore::reachedGoal(const NavigationGoalHandle::WrappedResult& result,
                     frontier_goal.x, frontier_goal.y);
         frontier_blacklist_.push_back(frontier_goal);
       }
-      makePlan();
-      return;
+      break;
     case rclcpp_action::ResultCode::CANCELED:
       RCLCPP_DEBUG(logger_, "Goal at (%.2f, %.2f) was canceled",
                    frontier_goal.x, frontier_goal.y);
-      // If goal canceled might be because exploration stopped from topic. Don't make new plan.
+      // If goal canceled might be because exploration stopped from topic. Don't make new plan here.
       return;
     default:
       RCLCPP_WARN(logger_, "Unknown result code from move base nav2");
       break;
   }
-  // find new goal immediately regardless of planning frequency.
-  // execute via timer to prevent dead lock in move_base_client (this is
-  // callback for sendGoal, which is called in makePlan). the timer must live
-  // until callback is executed.
-  // oneshot_ = relative_nh_.createTimer(
-  //     ros::Duration(0, 0), [this](const ros::TimerEvent&) { makePlan(); },
-  //     true);
-
-  // Because of the 1-thread-executor nature of ros2 I think timer is not
-  // needed.
-  makePlan();
+  // Defer next planning cycle to exploring_timer_ rather than calling makePlan()
+  // synchronously inside the action result callback.
+  if (exploring_timer_ && !exploring_timer_->is_canceled()) {
+    exploring_timer_->reset();
+  }
 }
 
 void Explore::start()
@@ -530,6 +557,8 @@ void Explore::stop(bool finished_exploring)
   RCLCPP_INFO(logger_, "Exploration stopped.");
 
   goal_active_ = false;
+  cancel_pending_ = true;
+  cancel_wait_until_ = this->now() + rclcpp::Duration::from_seconds(0.35);
   // Only publish paused status if manually stopped (not finished exploring)
   if (!finished_exploring) {
     auto status_msg = explore_lite_msgs::msg::ExploreStatus();

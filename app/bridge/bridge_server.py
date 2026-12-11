@@ -179,7 +179,11 @@ def _write_cyclonedds_xml(ws_root: Path, pi_ip: str) -> Path:
         '      <Interfaces>\n'
         f'        {net_iface_xml}\n'
         '      </Interfaces>\n'
+        '      <AllowMulticast>false</AllowMulticast>\n'
         '    </General>\n'
+        '    <Internal>\n'
+        '      <SocketReceiveBufferSize max="10MB"/>\n'
+        '    </Internal>\n'
         '    <Discovery>\n'
         '      <Peers>\n'
         f'{peers_xml}\n'
@@ -216,8 +220,26 @@ def _configure_dds_environment(mode: str, pi_ip: str):
 AMR_MODE, AMR_PI_IP = _parse_runtime_args()
 AMR_BRIDGE_PORT = _parse_bridge_port()
 os.environ["AMR_BRIDGE_PORT"] = str(AMR_BRIDGE_PORT)
+def _resolve_default_pi_dir() -> str:
+    env_dir = os.environ.get("AMR_PI_DIR", "").strip()
+    if env_dir:
+        return env_dir
+    home = Path.home()
+    if (home / "AMR" / "AMR-main" / "src").is_dir() or (
+        home / "AMR" / "AMR-main" / "scripts" / "hardware" / "start_hardware.sh"
+    ).is_file():
+        return "~/AMR/AMR-main"
+    if (home / "AMR" / "src").is_dir() or (
+        home / "AMR" / "scripts" / "hardware" / "start_hardware.sh"
+    ).is_file():
+        return "~/AMR"
+    if _WS_EARLY.name == "AMR-main" and _WS_EARLY.parent.name == "AMR":
+        return "~/AMR/AMR-main"
+    return "~/AMR"
+
+
 AMR_PI_USER = os.environ.get("AMR_PI_USER", "amr").strip() or "amr"
-AMR_PI_DIR = os.environ.get("AMR_PI_DIR", "~/AMR").strip() or "~/AMR"
+AMR_PI_DIR = _resolve_default_pi_dir()
 if "PYTEST_CURRENT_TEST" not in os.environ:
     _configure_dds_environment(AMR_MODE, AMR_PI_IP)
 _PENDING_REEXEC: Optional[Tuple[str, str]] = None
@@ -325,18 +347,18 @@ HW_TELEOP_LIMITS = {
 # Hardware SLAM mapping teleop limits calibrated for ~10 Hz YDLIDAR X2 + 35% PWM cap
 HW_MAPPING_TELEOP_LIMITS = {
     'max_linear': 0.20,
-    'max_reverse_linear': 0.12,
+    'max_reverse_linear': 0.14,
     'min_linear': 0.04,
-    'default_linear': 0.13,
+    'default_linear': 0.16,
     'linear_step': 0.02,
-    'max_angular': 0.50,
+    'max_angular': 0.60,
     'min_angular': 0.20,
-    'default_angular': 0.35,
+    'default_angular': 0.40,
     'angular_step': 0.05,
     'presets': [
-        {'label': 'Slow', 'linear': 0.08, 'angular': 0.25},
-        {'label': 'Normal', 'linear': 0.13, 'angular': 0.35},
-        {'label': 'Fast', 'linear': 0.18, 'angular': 0.50},
+        {'label': 'Slow', 'linear': 0.12, 'angular': 0.30},
+        {'label': 'Normal', 'linear': 0.16, 'angular': 0.40},
+        {'label': 'Fast', 'linear': 0.19, 'angular': 0.55},
     ],
 }
 HW_NAV_LIMITS = {
@@ -666,6 +688,7 @@ class MappingManager:
         self.active_log_path: Optional[str] = None
         self.target_world = 'hospital.world'
         self.run_explore = False
+        self.explore_paused = False
         self.is_saved: bool = False
         self.saved_map_name: Optional[str] = None
         self.saved_paths: Dict[str, str] = {}
@@ -696,6 +719,69 @@ class MappingManager:
                     return True
         return False
 
+    @staticmethod
+    def _terminate_proc_group(proc: Optional[subprocess.Popen]):
+        if proc and proc.poll() is None:
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGINT)
+                try:
+                    proc.wait(timeout=2.5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(pgid, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(pgid, signal.SIGKILL)
+            except Exception:
+                pass
+
+    def is_explore_stack_running(self) -> bool:
+        """Return True if explore_node / velocity_smoother / collision_monitor stack is running."""
+        if self.explore_proc is not None and self.explore_proc.poll() is None:
+            return True
+        if (
+            self.state == 'MAPPING'
+            and self.proc is not None
+            and self.proc.poll() is None
+            and (self.run_explore or self.explore_paused)
+        ):
+            return True
+        if AMR_MODE == 'hardware' and (self.state == 'MAPPING' or self.is_external_mapping_running()):
+            try:
+                res = subprocess.run(
+                    ['pgrep', '-f', r'[e]xplore_node|[v]elocity_smoother|[c]ollision_monitor'],
+                    capture_output=True, text=True, timeout=1.0
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _poll_explore_proc_locked(self) -> Optional[str]:
+        """Poll managed explore_proc; clean up handle if exited and record non-zero exit error."""
+        if self.explore_proc is None:
+            return None
+        rc = self.explore_proc.poll()
+        if rc is None:
+            return None
+        self.explore_proc = None
+        if self.explore_log is not None:
+            try:
+                self.explore_log.close()
+            except Exception:
+                pass
+            self.explore_log = None
+        self.run_explore = False
+        self.explore_paused = False
+        if rc != 0:
+            err = f"Explore process exited unexpectedly with code {rc}."
+            self.error_msg = err
+            logger.error(f"[MappingManager] {err}")
+            return err
+        return None
+
     def _cleanup_processes(self, hold_lock: bool = True):
         if hold_lock:
             with self.lock:
@@ -714,19 +800,7 @@ class MappingManager:
             self.mapping_log = None
 
         for proc in procs:
-            if proc and proc.poll() is None:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGINT)
-                    try:
-                        proc.wait(timeout=2.5)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                        try:
-                            proc.wait(timeout=1.5)
-                        except subprocess.TimeoutExpired:
-                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
-                    pass
+            self._terminate_proc_group(proc)
 
         for log_f in logs:
             if log_f:
@@ -768,6 +842,12 @@ class MappingManager:
                     'status_code': 409,
                     'error': 'Navigation stack is currently active. Stop navigation before starting SLAM mapping.'
                 }
+            if self.proc is not None and self.proc.poll() is None:
+                return {
+                    'ok': False,
+                    'status_code': 409,
+                    'error': 'Mapping session is already running. Stop the active session before starting a new one.'
+                }
             if self.proc is None and self.is_external_mapping_running():
                 return {
                     'ok': False,
@@ -796,6 +876,7 @@ class MappingManager:
             self.error_msg = None
             self.stage_text = None
             self.run_explore = bool(run_explore)
+            self.explore_paused = False
             self._stop_pi_on_stop = bool(stop_pi_on_stop) if AMR_MODE == 'hardware' else False
 
             if AMR_MODE == 'hardware':
@@ -875,7 +956,14 @@ class MappingManager:
 
         # Clear any remote Pi slam_toolbox / static map->odom TF & sync clock
         pi_remote_mgr.clear_remote_slam_tf(AMR_PI_IP)
-        pi_remote_mgr.sync_clock(AMR_PI_IP)
+        clock_ok = pi_remote_mgr.sync_clock(AMR_PI_IP)
+        skew_ms = getattr(pi_remote_mgr, 'last_clock_skew_ms', getattr(pi_remote_mgr, 'clock_skew_ms', None))
+        if not clock_ok or (skew_ms is not None and abs(skew_ms) > 50.0):
+            warn_detail = getattr(pi_remote_mgr, 'clock_sync_warning', None) or (
+                f"Clock sync failed or residual skew {skew_ms} ms > 50 ms against Pi ({AMR_PI_IP})"
+            )
+            logger.error(f"[ERROR] [MappingManager] [WARN] Pi clock sync warning: {warn_detail}")
+            self.stage_text = f"[WARN] {warn_detail}"
         for pat in ['amcl', 'map_server', 'lifecycle_manager_localization', 'static_transform_publisher.*map.*odom']:
             try:
                 subprocess.run(['pkill', '-f', pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -898,7 +986,6 @@ class MappingManager:
             f"export QT_QPA_PLATFORM=xcb && "
             f"export LIBGL_ALWAYS_SOFTWARE=1 && "
             f"export GALLIUM_DRIVER=llvmpipe && "
-            f"export MESA_GL_VERSION_OVERRIDE=4.5 && "
         ) if use_rviz else ""
 
         hw_cmd = (
@@ -960,14 +1047,18 @@ class MappingManager:
             if self.state != 'MAPPING':
                 return {'ok': False, 'status_code': 409, 'error': 'Start SLAM mapping before activating Auto-Explore.'}
 
+            self._poll_explore_proc_locked()
+            self.error_msg = None
             self.run_explore = True
-            is_running = False
-            try:
-                res = subprocess.run(['pgrep', '-f', '[e]xplore_node'], stdout=subprocess.PIPE)
-                if res.returncode == 0 and res.stdout.strip():
-                    is_running = True
-            except Exception:
-                pass
+            self.explore_paused = False
+            is_running = self.explore_proc is not None and self.explore_proc.poll() is None
+            if not is_running:
+                try:
+                    res = subprocess.run(['pgrep', '-f', '[e]xplore_node'], stdout=subprocess.PIPE)
+                    if res.returncode == 0 and res.stdout.strip():
+                        is_running = True
+                except Exception:
+                    pass
 
             if is_running:
                 if ros_node:
@@ -1048,6 +1139,7 @@ class MappingManager:
         """Pause exploration without killing the node, allowing manual driving."""
         with self.lock:
             self.run_explore = False
+            self.explore_paused = True
             if ros_node:
                 ros_node.publish_explore_resume(False)
             return True
@@ -1058,15 +1150,67 @@ class MappingManager:
             return {'ok': False, 'status_code': 409, 'error': 'E-STOP active. Clear E-STOP before resuming exploration.'}
         with self.lock:
             self.run_explore = True
+            self.explore_paused = False
             if ros_node:
                 ros_node.publish_explore_resume(True)
             return {'ok': True}
+
+    def stop_auto_explore(self, ros_node=None) -> dict:
+        """Stop autonomous exploration subprocess without killing SLAM mapping."""
+        with self.lock:
+            proc = self.explore_proc
+            log_f = self.explore_log
+            self.explore_proc = None
+            self.explore_log = None
+            self.run_explore = False
+            self.explore_paused = False
+
+        self._terminate_proc_group(proc)
+        if log_f:
+            try:
+                log_f.close()
+            except Exception:
+                pass
+
+        n = ros_node if ros_node is not None else globals().get('node')
+        if n is not None:
+            try:
+                if hasattr(n, 'explore_resume_pub') and n.explore_resume_pub is not None:
+                    b = Bool()
+                    b.data = False
+                    n.explore_resume_pub.publish(b)
+            except Exception:
+                pass
+            try:
+                if hasattr(n, 'cancel_nav2_goal'):
+                    n.cancel_nav2_goal()
+            except Exception:
+                pass
+            try:
+                n.is_exploring = False
+                n.is_explore_paused = False
+                n.explore_raw_status = 'idle'
+                n.explore_status_label = 'Not started'
+                n.frontiers = []
+                n.frontiers_count = 0
+            except Exception:
+                pass
+            try:
+                if hasattr(n, 'publish_cmd_vel'):
+                    n.publish_cmd_vel(0.0, 0.0)
+                elif hasattr(n, 'cmd_pub') and n.cmd_pub is not None:
+                    n.cmd_pub.publish(Twist())
+            except Exception:
+                pass
+        logger.info("[MappingManager] Stopped auto-explore cleanly while preserving SLAM mapping.")
+        return {'ok': True}
 
     def stop(self, stop_pi: Optional[bool] = None) -> dict:
         with self.lock:
             self.state = 'STOPPED'
             self.stop_time = time.time()
             self.run_explore = False
+            self.explore_paused = False
             should_stop_pi = (
                 AMR_MODE == 'hardware'
                 and (stop_pi if stop_pi is not None else self._stop_pi_on_stop)
@@ -1089,6 +1233,7 @@ class MappingManager:
     def redo(self, stop_pi: Optional[bool] = None) -> dict:
         with self.lock:
             self.run_explore = False
+            self.explore_paused = False
             should_stop_pi = (
                 AMR_MODE == 'hardware'
                 and (stop_pi if stop_pi is not None else self._stop_pi_on_stop)
@@ -1258,6 +1403,7 @@ class MappingManager:
 
     def get_status(self, has_map_data: bool = False, map_info: Optional[dict] = None, ros_node=None) -> dict:
         with self.lock:
+            self._poll_explore_proc_locked()
             if self.state == 'MAPPING' and self.proc and self.proc.poll() is not None:
                 log_p = self.active_log_path or '/tmp/amr_mapping.log'
                 tail = SystemLaunchManager._tail_log(log_p)
@@ -1291,11 +1437,12 @@ class MappingManager:
             else:
                 map_status_text = "Ready to start mapping"
 
+            is_paused = bool(getattr(self, 'explore_paused', False) or (ros_node.is_explore_paused if ros_node else False))
             exp_info = {
                 'active': getattr(self, 'run_explore', False),
                 'raw_status': ros_node.explore_raw_status if ros_node else 'idle',
-                'status_label': ros_node.explore_status_label if ros_node else 'Not started',
-                'is_paused': ros_node.is_explore_paused if ros_node else False,
+                'status_label': ros_node.explore_status_label if ros_node else ('Exploration paused' if is_paused else 'Not started'),
+                'is_paused': is_paused,
                 'is_exploring': ros_node.is_exploring if ros_node else False,
                 'frontiers_count': ros_node.frontiers_count if ros_node else 0,
                 'frontiers': ros_node.frontiers if ros_node else [],
@@ -1310,6 +1457,7 @@ class MappingManager:
                 'map_name': self.map_name,
                 'world': getattr(self, 'target_world', 'hospital.world'),
                 'run_explore': getattr(self, 'run_explore', False),
+                'explore_paused': is_paused,
                 'elapsed_sec': round(elapsed, 1),
                 'elapsed_str': elapsed_str,
                 'has_map_data': has_map_data,
@@ -1345,9 +1493,11 @@ class PiRemoteManager:
         r"[r]obot_state_publisher"
     )
 
-    def __init__(self, pi_user: str = AMR_PI_USER, pi_dir: str = AMR_PI_DIR):
+    def __init__(self, pi_user: str = AMR_PI_USER, pi_dir: Optional[str] = None):
         self.pi_user = pi_user
-        self.pi_dir = pi_dir
+        self._pi_dir_explicit = (pi_dir is not None) or bool(os.environ.get("AMR_PI_DIR", "").strip())
+        self._pi_dir_probed_ips: set = set()
+        self.pi_dir = (pi_dir if pi_dir is not None else AMR_PI_DIR).strip() or "~/AMR"
         self.lock = threading.Lock()
         self.state = 'STOPPED'  # 'STOPPED' | 'STARTING' | 'RUNNING' | 'STOPPING' | 'ERROR'
         self.ssh_ready = False
@@ -1361,6 +1511,7 @@ class PiRemoteManager:
         self.clock_synced: Optional[bool] = None
         self.clock_sync_at: Optional[float] = None
         self.clock_skew_ms: Optional[float] = None
+        self.last_clock_skew_ms: Optional[float] = None
         self.clock_sync_warning: Optional[str] = None
         self._refresh_inflight = False
         self._local_proc: Optional[subprocess.Popen] = None
@@ -1454,10 +1605,23 @@ class PiRemoteManager:
                     self.start_time = None
                 return self._snapshot_locked(target_ip)
 
-        dir_expr = self._remote_dir_expr()
+        if not self._pi_dir_explicit:
+            dir_detect_snippet = (
+                'if [ -d "$HOME/AMR/AMR-main/src" ] || [ -f "$HOME/AMR/AMR-main/scripts/hardware/start_hardware.sh" ]; then '
+                '  PI_DIR="$HOME/AMR/AMR-main"; PI_DIR_NAME="~/AMR/AMR-main"; '
+                'elif [ -d "$HOME/AMR/src" ] || [ -f "$HOME/AMR/scripts/hardware/start_hardware.sh" ]; then '
+                '  PI_DIR="$HOME/AMR"; PI_DIR_NAME="~/AMR"; '
+                'else '
+                '  PI_DIR="$HOME/AMR"; PI_DIR_NAME="~/AMR"; '
+                'fi; '
+            )
+        else:
+            dir_expr = self._remote_dir_expr()
+            dir_detect_snippet = f'PI_DIR={dir_expr}; PI_DIR_NAME={shlex.quote(self.pi_dir)}; '
+
         probe_script = (
-            f'PI_DIR={dir_expr}; '
-            f'PID_FILE="$PI_DIR/logs/pi_hardware.pid"; '
+            dir_detect_snippet
+            + f'PID_FILE="$PI_DIR/logs/pi_hardware.pid"; '
             f'MANAGED=""; '
             f'if [ -f "$PID_FILE" ]; then '
             f'  MP=$(cat "$PID_FILE" 2>/dev/null || true); '
@@ -1465,7 +1629,7 @@ class PiRemoteManager:
             f'fi; '
             f'PIDS=$(pgrep -f {shlex.quote(self._PROC_PGREP_PATTERN)} 2>/dev/null | tr "\\n" "," || true); '
             f'SCRIPT_OK=0; ([ -x "$PI_DIR/scripts/hardware/start_hardware.sh" ] || [ -x "$PI_DIR/start_hardware.sh" ]) && SCRIPT_OK=1; '
-            f'echo "SSH_OK=1|SCRIPT_OK=$SCRIPT_OK|MANAGED=$MANAGED|PIDS=$PIDS"'
+            f'echo "SSH_OK=1|PI_DIR_NAME=$PI_DIR_NAME|SCRIPT_OK=$SCRIPT_OK|MANAGED=$MANAGED|PIDS=$PIDS"'
         )
         try:
             res = self._run_ssh(target_ip, probe_script, timeout=4.5)
@@ -1509,6 +1673,11 @@ class PiRemoteManager:
                     k, v = part.split('=', 1)
                     parsed[k.strip()] = v.strip()
 
+            detected_dir = parsed.get('PI_DIR_NAME', '').strip()
+            if not self._pi_dir_explicit and detected_dir:
+                self.pi_dir = detected_dir
+                self._pi_dir_probed_ips.add(target_ip)
+
             pids = [p for p in parsed.get('PIDS', '').split(',') if p.strip().isdigit()]
             mp_str = parsed.get('MANAGED', '')
             self.pids = pids
@@ -1532,6 +1701,7 @@ class PiRemoteManager:
         eff_state = self.state
         if sensors_ready and eff_state != 'STOPPING':
             eff_state = 'RUNNING'
+        skew_val = self.last_clock_skew_ms if self.last_clock_skew_ms is not None else self.clock_skew_ms
         return {
             'ok': True,
             'pi_ip': (pi_ip or AMR_PI_IP).strip(),
@@ -1546,7 +1716,7 @@ class PiRemoteManager:
             'last_error': self.last_error,
             'clock_synced': self.clock_synced,
             'clock_sync_at': round(self.clock_sync_at, 2) if self.clock_sync_at else None,
-            'clock_skew_ms': round(self.clock_skew_ms, 2) if self.clock_skew_ms is not None else None,
+            'clock_skew_ms': round(skew_val, 2) if skew_val is not None else None,
             'clock_sync_warning': self.clock_sync_warning,
             'checked_at': round(self.last_check_time, 2) if self.last_check_time else None,
         }
@@ -1598,6 +1768,7 @@ class PiRemoteManager:
             with self.lock:
                 self.clock_synced = True
                 self.clock_skew_ms = 0.0
+                self.last_clock_skew_ms = 0.0
                 self.clock_sync_warning = None
                 self.clock_sync_at = time.time()
             return True
@@ -1605,20 +1776,20 @@ class PiRemoteManager:
             pre = self._measure_clock_offset_ms(target_ip)
             half_rtt_s = (pre[1] / 2000.0) if pre is not None else 0.0
             epoch_str = f"{time.time() + half_rtt_s:.6f}"
-            res = self._run_ssh(target_ip, f"sudo -n date -s '@{epoch_str}'", timeout=3.5)
+            res = self._run_ssh(target_ip, f"sudo -n date -u -s '@{epoch_str}'", timeout=3.5)
             set_ok = (res.returncode == 0)
 
             post = self._measure_clock_offset_ms(target_ip)
             measured_skew = post[0] if post is not None else (0.0 if set_ok else (pre[0] if pre is not None else None))
             within_tol = (measured_skew is not None and abs(measured_skew) <= max_skew_ms)
-            ok = set_ok or within_tol
+            ok = within_tol if measured_skew is not None else set_ok
 
             warn_msg: Optional[str] = None
             if measured_skew is not None and abs(measured_skew) > max_skew_ms:
                 warn_msg = (
                     f"Pi-to-Laptop clock skew {measured_skew:+.1f} ms exceeds {max_skew_ms:.0f} ms "
                     f"(set_ok={set_ok}); AMCL/TF scan drops possible. "
-                    f"On Pi run: sudo date -s '@{time.time():.3f}' (WSL2 host: sudo hwclock -s)."
+                    f"On Pi run: sudo date -u -s '@{time.time():.3f}' (WSL2 host: sudo hwclock -s)."
                 )
                 logger.warning(f"[PiRemoteManager] {warn_msg}")
             elif not ok:
@@ -1631,6 +1802,7 @@ class PiRemoteManager:
             with self.lock:
                 self.clock_synced = ok
                 self.clock_skew_ms = measured_skew
+                self.last_clock_skew_ms = measured_skew
                 self.clock_sync_warning = warn_msg
                 if ok:
                     self.clock_sync_at = time.time()
@@ -1639,6 +1811,7 @@ class PiRemoteManager:
             with self.lock:
                 self.clock_synced = False
                 self.clock_skew_ms = None
+                self.last_clock_skew_ms = None
                 self.clock_sync_warning = f"Clock sync exception against {target_ip}"
             return False
 
@@ -2308,7 +2481,16 @@ class SystemLaunchManager:
                     self.stage_text = f'2/3 Syncing Pi clock & launching hardware navigation ({map_name})...'
 
             pi_remote_mgr.clear_remote_slam_tf(AMR_PI_IP)
-            pi_remote_mgr.sync_clock(AMR_PI_IP)
+            clock_ok = pi_remote_mgr.sync_clock(AMR_PI_IP)
+            skew_ms = getattr(pi_remote_mgr, 'last_clock_skew_ms', getattr(pi_remote_mgr, 'clock_skew_ms', None))
+            if not clock_ok or (skew_ms is not None and abs(skew_ms) > 50.0):
+                warn_detail = getattr(pi_remote_mgr, 'clock_sync_warning', None) or (
+                    f"Clock sync failed or residual skew {skew_ms} ms > 50 ms against Pi ({AMR_PI_IP})"
+                )
+                logger.error(f"[ERROR] [SystemLaunchManager] [WARN] Pi clock sync warning: {warn_detail}")
+                with self.lock:
+                    if not cancel_evt.is_set() and self.state not in ('STOPPING', 'STOPPED'):
+                        self.stage_text = f"2/3 [WARN] {warn_detail}"
 
             if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
                 return
@@ -2823,6 +3005,7 @@ class AmrBridgeNode(Node):
             reliability=QoSReliabilityPolicy.RELIABLE,
         )
         self.cmd_pub          = self.create_publisher(Twist,                      '/cmd_vel',       10)
+        self.teleop_mux_pub   = self.create_publisher(Twist,                      '/cmd_vel_teleop', 10)
         self.goal_pub         = self.create_publisher(PoseStamped,                '/goal_pose',     10)
         self.estop_pub        = self.create_publisher(Bool,                       '/agv_estop',     10)
         self.init_pose_pub    = self.create_publisher(PoseWithCovarianceStamped,  '/initialpose',   init_pose_qos)
@@ -3236,6 +3419,7 @@ class AmrBridgeNode(Node):
             'exploration_in_progress': 'Exploring frontier...',
             'exploration_paused': 'Exploration paused',
             'exploration_complete': 'All frontiers explored (Complete)',
+            'exploration_stopped': 'Exploration stopped',
             'returning_to_origin': 'Returning to starting pose...',
             'returned_to_origin': 'Returned to starting pose',
         }
@@ -3243,6 +3427,10 @@ class AmrBridgeNode(Node):
         self.explore_status_label = status_map.get(msg.status, msg.status)
         self.is_exploring = msg.status in ['exploration_started', 'exploration_in_progress']
         self.is_explore_paused = (msg.status == 'exploration_paused')
+        mm = globals().get('mapping_mgr')
+        if mm is not None and msg.status in ('exploration_complete', 'exploration_stopped') and not self.is_explore_paused:
+            mm.run_explore = False
+            mm.explore_paused = False
 
     def _explore_frontiers_cb(self, msg):
         pts = []
@@ -3333,6 +3521,17 @@ class AmrBridgeNode(Node):
         except Exception as e:
             return {'ok': False, 'error': str(e)}
 
+    def cancel_nav2_goal(self) -> bool:
+        """Send an async CancelGoal request to /navigate_to_pose/_action/cancel_goal if ready."""
+        if _CANCEL_GOAL_AVAILABLE and getattr(self, '_nav_cancel_client', None) is not None:
+            try:
+                if self._nav_cancel_client.service_is_ready():
+                    self._nav_cancel_client.call_async(CancelGoal.Request())
+                    return True
+            except Exception as e:
+                logger.debug(f"[bridge] cancel_nav2_goal failed: {e}")
+        return False
+
     def publish_cmd_vel(self, linear: float, angular: float):
         if (self._estop_latched or self.nav_state == 'ESTOP') and (abs(linear) > 1e-4 or abs(angular) > 1e-4):
             return False
@@ -3346,7 +3545,11 @@ class AmrBridgeNode(Node):
         t = Twist()
         t.linear.x  = lin
         t.angular.z = ang
-        self.cmd_pub.publish(t)
+        mm = globals().get('mapping_mgr')
+        if AMR_MODE == 'hardware' and mm is not None and mm.is_explore_stack_running():
+            self.teleop_mux_pub.publish(t)
+        else:
+            self.cmd_pub.publish(t)
         return True
 
     def publish_goal(self, x: float, y: float, yaw: float = 0.0):
@@ -3387,6 +3590,8 @@ class AmrBridgeNode(Node):
                 self.active_place_nav['status'] = 'ESTOP'
             try:
                 self.cmd_pub.publish(Twist())
+                if hasattr(self, 'teleop_mux_pub') and self.teleop_mux_pub is not None:
+                    self.teleop_mux_pub.publish(Twist())
             except Exception:
                 pass
             mm = globals().get('mapping_mgr')
@@ -3396,12 +3601,7 @@ class AmrBridgeNode(Node):
                 self.publish_goal_sequence([])
             except Exception:
                 pass
-            if _CANCEL_GOAL_AVAILABLE and getattr(self, '_nav_cancel_client', None) is not None:
-                try:
-                    if self._nav_cancel_client.service_is_ready():
-                        self._nav_cancel_client.call_async(CancelGoal.Request())
-                except Exception:
-                    pass
+            self.cancel_nav2_goal()
         else:
             self._estop_latched = False
             self.motor_fault = None
@@ -4078,9 +4278,13 @@ async def post_cmd_vel(req: CmdVelRequest):
     if node:
         if node._estop_latched and (req.linear != 0.0 or req.angular != 0.0):
             return JSONResponse({'ok': False, 'error': 'E-STOP active. Clear E-STOP before driving.'}, status_code=409)
-        # Seamless manual takeover: If user drives manually with non-zero command, pause auto-explore so Nav2 does not fight the user
-        if (req.linear != 0.0 or req.angular != 0.0) and mapping_mgr.run_explore:
+        # Seamless manual takeover: If user drives manually with non-zero command, pause auto-explore and cancel Nav2 goal
+        if (req.linear != 0.0 or req.angular != 0.0) and (
+            mapping_mgr.run_explore or mapping_mgr.is_explore_stack_running()
+        ):
             mapping_mgr.pause_auto_explore(ros_node=node)
+            if hasattr(node, 'cancel_nav2_goal'):
+                node.cancel_nav2_goal()
         node.publish_cmd_vel(req.linear, req.angular)
     return {'ok': True}
 
@@ -4274,6 +4478,22 @@ async def post_explore_resume():
         return JSONResponse(
             {'ok': False, 'error': res.get('error', 'Failed to resume auto-explore'), 'mapping': status_payload},
             status_code=int(res.get('status_code', 409)),
+        )
+    return {'ok': True, 'mapping': status_payload}
+
+
+@app.post('/api/mapping/explore/stop')
+async def post_explore_stop():
+    if node is None:
+        return JSONResponse({'ok': False, 'error': 'ROS node not ready'}, status_code=503)
+    res = await asyncio.to_thread(mapping_mgr.stop_auto_explore, ros_node=node)
+    has_map = node._has_live_map if node else False
+    map_info = node.get_live_map_info() if node else {}
+    status_payload = mapping_mgr.get_status(has_map, map_info, ros_node=node)
+    if not res.get('ok'):
+        return JSONResponse(
+            {'ok': False, 'error': res.get('error', 'Failed to stop auto-explore'), 'mapping': status_payload},
+            status_code=int(res.get('status_code', 500)),
         )
     return {'ok': True, 'mapping': status_payload}
 

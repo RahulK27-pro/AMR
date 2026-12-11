@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import nipplejs from 'nipplejs';
 import bridge from '../services/amrBridge';
 
@@ -47,7 +47,13 @@ export default function ControlInterlock({
   const [teleopTarget, setTeleopTarget] = useState('robot');
 
   const isHardware = mode === 'hardware';
-  const limits = telemetry?.limits;
+  const mappingStatus = telemetry?.mapping_status || telemetry?.mapping;
+  const isMappingLimitsActive =
+    isHardware &&
+    (mappingStatus?.state === 'MAPPING' || Boolean(mappingStatus?.external_running));
+  const limits = isMappingLimitsActive
+    ? (telemetry?.mapping_limits || telemetry?.limits)
+    : telemetry?.limits;
   const hwMinLinear = isHardware && limits?.min_linear != null ? Number(limits.min_linear) : HW_MIN_LINEAR;
   const hwMaxLinear = isHardware && limits?.max_linear != null ? Number(limits.max_linear) : HW_MAX_LINEAR;
   const hwStepLinear = isHardware && limits?.linear_step != null ? Number(limits.linear_step) : HW_STEP_LINEAR;
@@ -56,9 +62,16 @@ export default function ControlInterlock({
   const hwStepAngular = isHardware && limits?.angular_step != null ? Number(limits.angular_step) : HW_STEP_ANGULAR;
   const simMaxLinear = !isHardware && limits?.max_linear != null ? Number(limits.max_linear) : SIM_MAX_LINEAR;
   const simMaxAngular = !isHardware && limits?.max_angular != null ? Number(limits.max_angular) : SIM_MAX_ANGULAR;
-  const hwPresets = isHardware && Array.isArray(limits?.presets) && limits.presets.length > 0
-    ? limits.presets.map((p, idx) => ({ key: String(idx + 1), label: p.label, linear: Number(p.linear), angular: Number(p.angular) }))
-    : HW_PRESETS;
+  const hwPresetsKey = isHardware && Array.isArray(limits?.presets) && limits.presets.length > 0
+    ? limits.presets.map((p, idx) => `${idx + 1}:${p.label}:${Number(p.linear)}:${Number(p.angular)}`).join('|')
+    : '';
+  const hwPresets = useMemo(() => {
+    if (!hwPresetsKey) return HW_PRESETS;
+    return hwPresetsKey.split('|').map((entry) => {
+      const [key, label, linear, angular] = entry.split(':');
+      return { key, label, linear: Number(linear), angular: Number(angular) };
+    });
+  }, [hwPresetsKey]);
 
   // Simulation drive speed throttle (0.1 - 1.0)
   const [robotSpeed, setRobotSpeed] = useState(0.8);
@@ -82,7 +95,12 @@ export default function ControlInterlock({
   simMaxAngularRef.current = simMaxAngular;
 
   const navState = telemetry?.nav_state;
+  const motorFault = telemetry?.motor_fault;
+  const isMotorStall =
+    navState === 'MOTOR_STALL' ||
+    (motorFault && typeof motorFault === 'object' && motorFault.fault === 'MOTOR_STALL');
   const isEstopActive = navState === 'ESTOP' || Boolean(telemetry?.estop_active);
+  const isTeleopFaultLocked = isEstopActive || isMotorStall;
   const dynObs = telemetry?.dynamic_obstacle;
 
   // Reset speed sync guard on mode switch
@@ -90,7 +108,22 @@ export default function ControlInterlock({
     hasUserChangedSpeedRef.current = false;
   }, [mode]);
 
-  // Sync defaults from backend telemetry?.limits if user hasn't adjusted speeds
+  // Clamp hardware speeds if runtime bounds tighten (e.g. entering mapping mode)
+  useEffect(() => {
+    if (!isHardware) return;
+    setHwLinear((prev) => {
+      const clamped = Math.min(hwMaxLinear, Math.max(hwMinLinear, prev));
+      hwLinearRef.current = clamped;
+      return clamped;
+    });
+    setHwAngular((prev) => {
+      const clamped = Math.min(hwMaxAngular, Math.max(hwMinAngular, prev));
+      hwAngularRef.current = clamped;
+      return clamped;
+    });
+  }, [isHardware, hwMinLinear, hwMaxLinear, hwMinAngular, hwMaxAngular]);
+
+  // Sync defaults from backend telemetry?.limits / mapping_limits if user hasn't adjusted speeds
   useEffect(() => {
     if (!limits || hasUserChangedSpeedRef.current) return;
     if (isHardware) {
@@ -109,7 +142,7 @@ export default function ControlInterlock({
       setRobotSpeed(ratio);
       robotSpeedRef.current = ratio;
     }
-  }, [isHardware, limits?.default_linear, limits?.default_angular, limits?.max_linear]);
+  }, [isHardware, isMappingLimitsActive, limits?.default_linear, limits?.default_angular, limits?.max_linear]);
 
   const applyHwSpeed = (nextLin, nextAng) => {
     hasUserChangedSpeedRef.current = true;
@@ -128,7 +161,7 @@ export default function ControlInterlock({
       const scaledLin = Math.abs(linRatio) > 1e-4 ? Math.sign(linRatio) * Math.min(clampedLin, Math.abs(linRatio) * clampedLin) : 0;
       const scaledAng = Math.abs(angRatio) > 1e-4 ? Math.sign(angRatio) * Math.min(clampedAng, Math.abs(angRatio) * clampedAng) : 0;
       cmdRef.current = { linear: scaledLin, angular: scaledAng };
-      if (controlMode === 'manual' && !isEstopActive && teleopTarget === 'robot') {
+      if (controlMode === 'manual' && !isTeleopFaultLocked && teleopTarget === 'robot') {
         bridge.sendCmdVel(scaledLin, scaledAng);
       }
     }
@@ -141,10 +174,10 @@ export default function ControlInterlock({
   }, [isHardware, teleopTarget]);
 
   useEffect(() => {
-    if (isEstopActive) {
+    if (isTeleopFaultLocked) {
       cmdRef.current = { linear: 0, angular: 0 };
     }
-  }, [isEstopActive]);
+  }, [isTeleopFaultLocked]);
 
   // External listener to switch teleop target (e.g. from ControlPanel)
   useEffect(() => {
@@ -170,11 +203,11 @@ export default function ControlInterlock({
     if (!joystickRef.current) return;
 
     const isObstacle = !isHardware && teleopTarget === 'obstacle';
-    const isRobotManual = teleopTarget === 'robot' && controlMode === 'manual' && !isEstopActive;
+    const isRobotManual = teleopTarget === 'robot' && controlMode === 'manual' && !isTeleopFaultLocked;
     const isInteractive = isObstacle || isRobotManual;
 
     const isLight = theme === 'light';
-    const joyColor = isEstopActive
+    const joyColor = isTeleopFaultLocked
       ? '#ef4444'
       : isObstacle
         ? '#ea580c'
@@ -239,14 +272,14 @@ export default function ControlInterlock({
       manager.destroy();
       clearInterval(cmdTimerRef.current);
     };
-  }, [teleopTarget, controlMode, isHardware, isEstopActive, theme]);
+  }, [teleopTarget, controlMode, isHardware, isTeleopFaultLocked, theme]);
 
   // Keyboard & window blur safety listener (W/A/S/D, Arrow keys, Q/E curve, +/- speed, 1/2/3 presets)
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
       const isObstacle = !isHardware && teleopTarget === 'obstacle';
-      const isRobotManual = teleopTarget === 'robot' && controlMode === 'manual' && !isEstopActive;
+      const isRobotManual = teleopTarget === 'robot' && controlMode === 'manual' && !isTeleopFaultLocked;
       if (!isObstacle && !isRobotManual) return;
 
       if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) {
@@ -297,7 +330,7 @@ export default function ControlInterlock({
         cmdRef.current = { linear: 0, angular: 0 };
         if (!isHardware && teleopTarget === 'obstacle') {
           bridge.sendObstacleCmdVel(0, 0);
-        } else if (controlMode === 'manual' && !isEstopActive) {
+        } else if (controlMode === 'manual' && !isTeleopFaultLocked) {
           bridge.sendCmdVel(0, 0);
         }
       }
@@ -320,7 +353,7 @@ export default function ControlInterlock({
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleWindowBlur);
     };
-  }, [teleopTarget, controlMode, isHardware, isEstopActive, hwMinLinear, hwMaxLinear, hwStepLinear, hwMinAngular, hwMaxAngular, hwStepAngular, simMaxLinear, simMaxAngular, hwPresets]);
+  }, [teleopTarget, controlMode, isHardware, isTeleopFaultLocked, hwMinLinear, hwMaxLinear, hwStepLinear, hwMinAngular, hwMaxAngular, hwStepAngular, simMaxLinear, simMaxAngular, hwPresets]);
 
   const handleSwitchRobotMode = (nextMode) => {
     if (setControlMode) setControlMode(nextMode);
@@ -338,7 +371,7 @@ export default function ControlInterlock({
       bridge.sendObstacleCmdVel(linear, angular);
       return;
     }
-    if (controlMode !== 'manual' || isEstopActive) return;
+    if (controlMode !== 'manual' || isTeleopFaultLocked) return;
     const linear = isHardware
       ? (linScale > 0 ? hwLinearRef.current : linScale < 0 ? -hwLinearRef.current : 0)
       : linScale * robotSpeedRef.current;
@@ -389,7 +422,7 @@ export default function ControlInterlock({
         flexDirection: 'column',
         height: '100%',
         overflow: 'hidden',
-        border: isEstopActive
+        border: isTeleopFaultLocked
           ? '1px solid #ef4444'
           : isObstacleMode
             ? '1px solid rgba(234, 88, 12, 0.45)'
@@ -433,6 +466,10 @@ export default function ControlInterlock({
           <span className="badge badge--fail" style={{ fontWeight: 700 }}>
             E-STOP LOCKED
           </span>
+        ) : isMotorStall ? (
+          <span className="badge badge--fail" style={{ fontWeight: 700 }}>
+            MOTOR STALL
+          </span>
         ) : !isObstacleMode ? (
           <span className={`badge ${controlMode === 'auto' ? 'badge--cyan' : 'badge--yellow'}`}>
             {controlMode === 'auto' ? 'AUTONOMOUS' : 'MANUAL TELEOP'}
@@ -451,6 +488,23 @@ export default function ControlInterlock({
           </span>
         )}
       </div>
+
+      {isMotorStall && (
+        <div
+          style={{
+            marginBottom: 6,
+            padding: '5px 8px',
+            fontSize: 11,
+            borderRadius: 6,
+            background: 'rgba(239, 68, 68, 0.14)',
+            border: '1px solid rgba(239, 68, 68, 0.45)',
+            color: '#fca5a5',
+            fontWeight: 600,
+          }}
+        >
+          🛑 MOTOR_STALL latched ({motorFault?.side ? `${motorFault.side} wheel` : 'drive motor'}). Clear E-STOP to unlock manual drive.
+        </div>
+      )}
 
       {/* Main Body: Left Controls + Right Joystick */}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px', gap: 10, flex: 1, minHeight: 0 }}>
@@ -492,7 +546,7 @@ export default function ControlInterlock({
                     <button
                       type="button"
                       className="btn btn--xs btn--ghost"
-                      disabled={controlMode !== 'manual' || isEstopActive}
+                      disabled={controlMode !== 'manual' || isTeleopFaultLocked}
                       onClick={() => applyHwSpeed(hwLinear - hwStepLinear, hwAngular - hwStepAngular)}
                       style={{ padding: '2px 7px', fontWeight: 700 }}
                       title={`Decrease speed (-${hwStepLinear.toFixed(2)} m/s)`}
@@ -505,7 +559,7 @@ export default function ControlInterlock({
                       max={hwMaxLinear}
                       step={0.01}
                       value={hwLinear}
-                      disabled={controlMode !== 'manual' || isEstopActive}
+                      disabled={controlMode !== 'manual' || isTeleopFaultLocked}
                       onChange={(e) => {
                         const v = Number(e.target.value);
                         const ratio = hwMaxLinear > hwMinLinear ? (v - hwMinLinear) / (hwMaxLinear - hwMinLinear) : 0;
@@ -516,7 +570,7 @@ export default function ControlInterlock({
                     <button
                       type="button"
                       className="btn btn--xs btn--ghost"
-                      disabled={controlMode !== 'manual' || isEstopActive}
+                      disabled={controlMode !== 'manual' || isTeleopFaultLocked}
                       onClick={() => applyHwSpeed(hwLinear + hwStepLinear, hwAngular + hwStepAngular)}
                       style={{ padding: '2px 7px', fontWeight: 700 }}
                       title={`Increase speed (+${hwStepLinear.toFixed(2)} m/s)`}
@@ -529,7 +583,7 @@ export default function ControlInterlock({
                       <button
                         key={p.key}
                         type="button"
-                        disabled={controlMode !== 'manual' || isEstopActive}
+                        disabled={controlMode !== 'manual' || isTeleopFaultLocked}
                         className={`btn-preset ${Math.abs(hwLinear - p.linear) < 0.005 ? 'btn-preset--active' : ''}`}
                         onClick={() => applyHwSpeed(p.linear, p.angular)}
                         style={{ flex: 1, fontSize: 10, padding: '2px 4px' }}
@@ -557,7 +611,7 @@ export default function ControlInterlock({
                     max="1.0"
                     step="0.05"
                     value={robotSpeed}
-                    disabled={controlMode !== 'manual' || isEstopActive}
+                    disabled={controlMode !== 'manual' || isTeleopFaultLocked}
                     onChange={(e) => {
                       hasUserChangedSpeedRef.current = true;
                       const nextSpd = Number(e.target.value);
@@ -647,7 +701,7 @@ export default function ControlInterlock({
                 key={btn.label}
                 type="button"
                 className="btn btn--ghost btn--sm"
-                disabled={!isObstacleMode && (controlMode !== 'manual' || isEstopActive)}
+                disabled={!isObstacleMode && (controlMode !== 'manual' || isTeleopFaultLocked)}
                 onMouseDown={() => startHoldMove(btn.lin, btn.ang)}
                 onMouseUp={stopHoldMove}
                 onMouseLeave={stopHoldMove}
@@ -689,17 +743,17 @@ export default function ControlInterlock({
             style={{
               width: 125,
               height: 125,
-              opacity: isObstacleMode || (controlMode === 'manual' && !isEstopActive) ? 1 : 0.25,
-              pointerEvents: isObstacleMode || (controlMode === 'manual' && !isEstopActive) ? 'auto' : 'none',
+              opacity: isObstacleMode || (controlMode === 'manual' && !isTeleopFaultLocked) ? 1 : 0.25,
+              pointerEvents: isObstacleMode || (controlMode === 'manual' && !isTeleopFaultLocked) ? 'auto' : 'none',
               transition: 'opacity 0.2s ease',
             }}
           />
-          {!isObstacleMode && (isEstopActive || controlMode === 'auto') && (
+          {!isObstacleMode && (isTeleopFaultLocked || controlMode === 'auto') && (
             <div className="joystick-lock-overlay" style={{ padding: 6, gap: 4 }}>
-              <span style={{ fontSize: 9, fontWeight: 700, color: isEstopActive ? '#f87171' : '#94a3b8' }}>
-                {isEstopActive ? 'E-STOP LOCKED' : 'LOCKED (AUTO)'}
+              <span style={{ fontSize: 9, fontWeight: 700, color: isTeleopFaultLocked ? '#f87171' : '#94a3b8' }}>
+                {isEstopActive ? 'E-STOP LOCKED' : isMotorStall ? 'MOTOR STALL HALT' : 'LOCKED (AUTO)'}
               </span>
-              {!isEstopActive && (
+              {!isTeleopFaultLocked && (
                 <button
                   className="btn btn--xs btn--ghost"
                   onClick={() => handleSwitchRobotMode('manual')}

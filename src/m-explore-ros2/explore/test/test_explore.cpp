@@ -36,7 +36,10 @@
 
 #include <gtest/gtest.h>
 #include <geometry_msgs/msg/point.hpp>
+#include <geometry_msgs/msg/quaternion.hpp>
+#include <algorithm>
 #include <cmath>
+#include <vector>
 
 #define private public
 
@@ -47,6 +50,82 @@ inline static bool same_point(const geometry_msgs::msg::Point& one,
   double dy = one.y - two.y;
   double dist = sqrt(dx * dx + dy * dy);
   return dist < 0.01;
+}
+
+inline static geometry_msgs::msg::Quaternion bearing_quaternion(
+    const geometry_msgs::msg::Point& from,
+    const geometry_msgs::msg::Point& to)
+{
+  double yaw = std::atan2(to.y - from.y, to.x - from.x);
+  geometry_msgs::msg::Quaternion q;
+  q.x = 0.0;
+  q.y = 0.0;
+  q.z = std::sin(yaw * 0.5);
+  q.w = std::cos(yaw * 0.5);
+  return q;
+}
+
+struct TestFrontierCandidate
+{
+  double min_distance;
+  geometry_msgs::msg::Point safe_target;
+};
+
+inline static bool on_blacklist(
+    const geometry_msgs::msg::Point& goal,
+    const std::vector<geometry_msgs::msg::Point>& blacklist)
+{
+  constexpr double blacklist_radius = 0.35;
+  for (const auto& entry : blacklist) {
+    if (std::hypot(goal.x - entry.x, goal.y - entry.y) < blacklist_radius) {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline static int select_frontier_index(
+    const std::vector<TestFrontierCandidate>& frontiers,
+    const geometry_msgs::msg::Point& pose,
+    double min_target_distance,
+    std::vector<geometry_msgs::msg::Point>& blacklist)
+{
+  size_t skipped_blacklisted = 0;
+  for (size_t i = 0; i < frontiers.size(); ++i) {
+    double dist_to_robot = std::hypot(frontiers[i].safe_target.x - pose.x,
+                                      frontiers[i].safe_target.y - pose.y);
+    if (frontiers[i].min_distance < min_target_distance ||
+        dist_to_robot < min_target_distance) {
+      continue;
+    }
+    if (on_blacklist(frontiers[i].safe_target, blacklist)) {
+      ++skipped_blacklisted;
+      continue;
+    }
+    return static_cast<int>(i);
+  }
+
+  if (skipped_blacklisted > 0 && !blacklist.empty()) {
+    blacklist.clear();
+    for (size_t i = 0; i < frontiers.size(); ++i) {
+      double dist_to_robot = std::hypot(frontiers[i].safe_target.x - pose.x,
+                                        frontiers[i].safe_target.y - pose.y);
+      if (frontiers[i].min_distance >= min_target_distance &&
+          dist_to_robot >= min_target_distance) {
+        return static_cast<int>(i);
+      }
+    }
+  }
+  return -1;
+}
+
+inline static double local_priority_ramp(double distance_m, double local_radius)
+{
+  if (local_radius <= 0.0 || distance_m >= local_radius) {
+    return 0.0;
+  }
+  constexpr double kLocalPriorityWeight = 12.0;
+  return kLocalPriorityWeight * (1.0 - (distance_m / local_radius));
 }
 
 TEST(Explore, testSameGoal)
@@ -68,6 +147,75 @@ TEST(Explore, testSameGoal)
     goal2.z = goal1.z;
     same_goal = same_point(goal1, goal2);
     EXPECT_TRUE(same_goal);
+}
+
+TEST(Explore, testGoalBearingQuaternion)
+{
+    geometry_msgs::msg::Point pose;
+    pose.x = 1.0;
+    pose.y = 1.0;
+
+    geometry_msgs::msg::Point target_north;
+    target_north.x = 1.0;
+    target_north.y = 3.0;
+    auto q_north = bearing_quaternion(pose, target_north);
+    EXPECT_NEAR(q_north.x, 0.0, 1e-9);
+    EXPECT_NEAR(q_north.y, 0.0, 1e-9);
+    EXPECT_NEAR(q_north.z, std::sin(M_PI_4), 1e-9);
+    EXPECT_NEAR(q_north.w, std::cos(M_PI_4), 1e-9);
+    EXPECT_GT(std::abs(q_north.z), 0.1);
+
+    geometry_msgs::msg::Point target_sw;
+    target_sw.x = 0.0;
+    target_sw.y = 0.0;
+    auto q_sw = bearing_quaternion(pose, target_sw);
+    double expected_yaw = std::atan2(-1.0, -1.0);
+    EXPECT_NEAR(q_sw.z, std::sin(expected_yaw * 0.5), 1e-9);
+    EXPECT_NEAR(q_sw.w, std::cos(expected_yaw * 0.5), 1e-9);
+    EXPECT_NEAR(q_sw.z * q_sw.z + q_sw.w * q_sw.w, 1.0, 1e-9);
+}
+
+TEST(Explore, testFrontierSelectionNoBlacklistPollution)
+{
+    geometry_msgs::msg::Point pose;
+    pose.x = 0.0;
+    pose.y = 0.0;
+
+    std::vector<geometry_msgs::msg::Point> blacklist;
+    geometry_msgs::msg::Point prior_fail;
+    prior_fail.x = 5.0;
+    prior_fail.y = 0.0;
+    blacklist.push_back(prior_fail);
+
+    // Only a too-close frontier exists (< 0.35 m): must be skipped without
+    // adding to blacklist and without clearing prior_fail.
+    geometry_msgs::msg::Point close_pt;
+    close_pt.x = 0.25;
+    close_pt.y = 0.0;
+    std::vector<TestFrontierCandidate> only_too_close{{0.25, close_pt}};
+    int idx = select_frontier_index(only_too_close, pose, 0.35, blacklist);
+    EXPECT_EQ(idx, -1);
+    ASSERT_EQ(blacklist.size(), 1u);
+    EXPECT_TRUE(same_point(blacklist[0], prior_fail));
+
+    // When a reachable non-too-close frontier is blacklisted and exhausted,
+    // blacklist resets once and selects it.
+    std::vector<TestFrontierCandidate> all_blacklisted{
+        {0.25, close_pt},
+        {5.0, prior_fail},
+    };
+    idx = select_frontier_index(all_blacklisted, pose, 0.35, blacklist);
+    EXPECT_EQ(idx, 1);
+    EXPECT_TRUE(blacklist.empty());
+}
+
+TEST(Explore, testSmoothLocalPriorityRamp)
+{
+    constexpr double kLocalRadius = 3.0;
+    double just_inside = local_priority_ramp(2.99, kLocalRadius);
+    double just_outside = local_priority_ramp(3.01, kLocalRadius);
+    EXPECT_LT(std::abs(just_inside - just_outside), 0.1);
+    EXPECT_GT(local_priority_ramp(0.5, kLocalRadius), local_priority_ramp(2.0, kLocalRadius));
 }
 
 int main(int argc, char** argv)

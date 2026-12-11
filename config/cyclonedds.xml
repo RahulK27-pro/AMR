@@ -5,7 +5,11 @@
       <Interfaces>
         <NetworkInterface address="172.19.213.140"/>
       </Interfaces>
+      <AllowMulticast>false</AllowMulticast>
     </General>
+    <Internal>
+      <SocketReceiveBufferSize max="10MB"/>
+    </Internal>
     <Discovery>
       <Peers>
         <Peer Address="127.0.0.1"/>

@@ -18,7 +18,7 @@ ydlidar_ros2_driver_node:
     angle_max: 180.0
     angle_min: -180.0
     range_max: 8.0
-    range_min: 0.10
+    range_min: 0.15
     frequency: 10.0
     invalid_range_is_inf: false
 

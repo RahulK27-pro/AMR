@@ -101,9 +101,11 @@ class _ControlTabState extends State<ControlTab> {
       _joyLinear = linear * _speedFactor;
       _joyAngular = angular * _speedFactor;
     });
+    unawaited(widget.service.sendCmdVel(_joyLinear, _joyAngular));
   }
 
   void _stopMove() {
+    if (_joyLinear == 0 && _joyAngular == 0) return;
     setState(() {
       _joyLinear = 0;
       _joyAngular = 0;
@@ -124,19 +126,27 @@ class _ControlTabState extends State<ControlTab> {
   }
 
   Widget _dpadBtn(IconData icon, double lin, double ang, {double size = 56}) {
-    return GestureDetector(
-      onTapDown: (_) => _startMove(lin, ang),
-      onTapUp: (_) => _stopMove(),
-      onTapCancel: () => _stopMove(),
-      child: Container(
-        width: size,
-        height: size,
-        decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: Colors.white24),
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (_) => _startMove(lin, ang),
+      onPointerUp: (_) => _stopMove(),
+      onPointerCancel: (_) => _stopMove(),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        // Claim pan gestures so SingleChildScrollView / TabBarView cannot steal held D-pad presses.
+        onPanStart: (_) {},
+        onPanEnd: (_) => _stopMove(),
+        onPanCancel: () => _stopMove(),
+        child: Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: Colors.white24),
+          ),
+          child: Icon(icon, size: 24),
         ),
-        child: Icon(icon, size: 24),
       ),
     );
   }

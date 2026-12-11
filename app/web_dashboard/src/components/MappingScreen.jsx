@@ -15,17 +15,17 @@ import bridge from '../services/amrBridge';
 const HW_MAPPING_FALLBACK_LIMITS = {
   min_linear: 0.04,
   max_linear: 0.20,
-  max_reverse_linear: 0.12,
-  default_linear: 0.13,
+  max_reverse_linear: 0.14,
+  default_linear: 0.16,
   linear_step: 0.02,
   min_angular: 0.20,
-  max_angular: 0.50,
-  default_angular: 0.35,
+  max_angular: 0.60,
+  default_angular: 0.40,
   angular_step: 0.05,
   presets: [
-    { label: 'Slow', linear: 0.08, angular: 0.25 },
-    { label: 'Normal', linear: 0.13, angular: 0.35 },
-    { label: 'Fast', linear: 0.18, angular: 0.50 },
+    { label: 'Slow', linear: 0.12, angular: 0.30 },
+    { label: 'Normal', linear: 0.16, angular: 0.40 },
+    { label: 'Fast', linear: 0.19, angular: 0.55 },
   ],
 };
 
@@ -97,12 +97,57 @@ export default function MappingScreen({
   const externalMappingActive = Boolean(mappingData?.external_running);
   const navStackActive = telemetry?.system_status?.state === 'RUNNING' || Boolean(telemetry?.system_status?.external_running);
 
+  const rawMappingLimits = mode === 'hardware'
+    ? (telemetry?.mapping_limits || HW_MAPPING_FALLBACK_LIMITS)
+    : (telemetry?.mapping_limits || telemetry?.limits || SIM_MAPPING_FALLBACK_LIMITS);
+  const fallbackMappingLimits = mode === 'hardware' ? HW_MAPPING_FALLBACK_LIMITS : SIM_MAPPING_FALLBACK_LIMITS;
+  const limMinLinear = rawMappingLimits?.min_linear != null ? Number(rawMappingLimits.min_linear) : fallbackMappingLimits.min_linear;
+  const limMaxLinear = rawMappingLimits?.max_linear != null ? Number(rawMappingLimits.max_linear) : fallbackMappingLimits.max_linear;
+  const limMaxReverse = rawMappingLimits?.max_reverse_linear != null
+    ? Number(rawMappingLimits.max_reverse_linear)
+    : (fallbackMappingLimits.max_reverse_linear ?? limMaxLinear);
+  const limDefaultLinear = rawMappingLimits?.default_linear != null ? Number(rawMappingLimits.default_linear) : fallbackMappingLimits.default_linear;
+  const limLinearStep = rawMappingLimits?.linear_step != null ? Number(rawMappingLimits.linear_step) : fallbackMappingLimits.linear_step;
+  const limMinAngular = rawMappingLimits?.min_angular != null ? Number(rawMappingLimits.min_angular) : fallbackMappingLimits.min_angular;
+  const limMaxAngular = rawMappingLimits?.max_angular != null ? Number(rawMappingLimits.max_angular) : fallbackMappingLimits.max_angular;
+  const limDefaultAngular = rawMappingLimits?.default_angular != null ? Number(rawMappingLimits.default_angular) : fallbackMappingLimits.default_angular;
+  const limAngularStep = rawMappingLimits?.angular_step != null ? Number(rawMappingLimits.angular_step) : fallbackMappingLimits.angular_step;
+  const limPresetsKey = Array.isArray(rawMappingLimits?.presets)
+    ? rawMappingLimits.presets.map((p) => `${p.label}:${Number(p.linear)}:${Number(p.angular)}`).join('|')
+    : '';
+
   const activeLimits = useMemo(() => {
-    if (mode === 'hardware') {
-      return telemetry?.mapping_limits || HW_MAPPING_FALLBACK_LIMITS;
-    }
-    return telemetry?.mapping_limits || telemetry?.limits || SIM_MAPPING_FALLBACK_LIMITS;
-  }, [mode, telemetry?.mapping_limits, telemetry?.limits]);
+    const presets = limPresetsKey
+      ? limPresetsKey.split('|').map((entry) => {
+          const [label, lin, ang] = entry.split(':');
+          return { label, linear: Number(lin), angular: Number(ang) };
+        })
+      : (mode === 'hardware' ? HW_MAPPING_FALLBACK_LIMITS.presets : undefined);
+    return {
+      min_linear: limMinLinear,
+      max_linear: limMaxLinear,
+      max_reverse_linear: limMaxReverse,
+      default_linear: limDefaultLinear,
+      linear_step: limLinearStep,
+      min_angular: limMinAngular,
+      max_angular: limMaxAngular,
+      default_angular: limDefaultAngular,
+      angular_step: limAngularStep,
+      ...(presets ? { presets } : {}),
+    };
+  }, [
+    mode,
+    limMinLinear,
+    limMaxLinear,
+    limMaxReverse,
+    limDefaultLinear,
+    limLinearStep,
+    limMinAngular,
+    limMaxAngular,
+    limDefaultAngular,
+    limAngularStep,
+    limPresetsKey,
+  ]);
 
   const [mapName, setMapName] = useState(
     mappingData.map_name || (mode === 'hardware' ? 'hardware_map' : 'hospital_map')
@@ -518,14 +563,85 @@ export default function MappingScreen({
   }, []);
 
   const handleResumeExplore = useCallback(async () => {
-    if (isEstopActive) return;
+    if (isTeleopFaultLocked) return;
     setIsProcessing(true);
     try {
       await bridge.resumeAutoExplore();
     } finally {
       setIsProcessing(false);
     }
-  }, [isEstopActive]);
+  }, [isTeleopFaultLocked]);
+
+  const handleStopExplore = useCallback(async () => {
+    setIsProcessing(true);
+    setSaveErrorMsg(null);
+    try {
+      let res;
+      if (typeof bridge.stopAutoExplore === 'function') {
+        res = await bridge.stopAutoExplore();
+      } else {
+        const resp = await fetch(`${bridge.baseUrl}/api/mapping/explore/stop`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        const data = await resp.json().catch(() => ({}));
+        res = {
+          ...data,
+          ok: resp.ok && Boolean(data?.ok ?? true),
+          error: data?.error || (!resp.ok ? `Request failed (HTTP ${resp.status})` : undefined),
+        };
+      }
+      if (res?.ok) {
+        setRunExplore(false);
+        bridge.emitEvent?.('warn', 'Stopped autonomous exploration');
+      } else {
+        setSaveErrorMsg(res?.error || 'Failed to stop autonomous exploration');
+      }
+    } catch (err) {
+      setSaveErrorMsg(err?.message || 'Failed to stop autonomous exploration');
+    } finally {
+      setIsProcessing(false);
+    }
+  }, []);
+
+  // Latest-value refs so NippleJS & Keyboard listeners stay stable across 5 Hz telemetry
+  const activeLimitsRef = useRef(activeLimits);
+  activeLimitsRef.current = activeLimits;
+  const sendDriveRef = useRef(sendDrive);
+  sendDriveRef.current = sendDrive;
+  const runExploreRef = useRef(runExplore);
+  runExploreRef.current = runExplore;
+  const exploreIsActiveRef = useRef(exploreIsActive);
+  exploreIsActiveRef.current = exploreIsActive;
+  const exploreIsPausedRef = useRef(exploreIsPaused);
+  exploreIsPausedRef.current = exploreIsPaused;
+  const handlePauseExploreRef = useRef(handlePauseExplore);
+  handlePauseExploreRef.current = handlePauseExplore;
+  const handleResumeExploreRef = useRef(handleResumeExplore);
+  handleResumeExploreRef.current = handleResumeExplore;
+  const pressedKeysRef = useRef(new Set());
+
+  const startHoldMove = useCallback((linDir, angDir) => {
+    if ((status !== 'MAPPING' && !externalMappingActive) || isTeleopFaultLocked) return;
+    if (runExploreRef.current && exploreIsActiveRef.current && !exploreIsPausedRef.current) {
+      handlePauseExploreRef.current?.();
+    }
+    const limits = activeLimitsRef.current;
+    const spd = speedRef.current;
+    const ang = angularSpeedRef.current;
+    const maxRev = limits.max_reverse_linear ?? limits.max_linear;
+    const linear = linDir > 0 ? spd : linDir < 0 ? -Math.min(spd * 0.85, maxRev) : 0;
+    const angular = angDir > 0 ? ang : angDir < 0 ? -ang : 0;
+    cmdRef.current = { linear, angular };
+    sendDriveRef.current(linear, angular);
+  }, [status, externalMappingActive, isTeleopFaultLocked]);
+
+  const stopHoldMove = useCallback(() => {
+    if (cmdRef.current.linear === 0 && cmdRef.current.angular === 0) return;
+    cmdRef.current = { linear: 0, angular: 0 };
+    sendDriveRef.current(0, 0);
+  }, []);
 
   const applyExploreModeSwitch = useCallback(async (enableExplore) => {
     setSaveErrorMsg(null);
@@ -556,7 +672,7 @@ export default function MappingScreen({
     await applyExploreModeSwitch(enableExplore);
   }, [mode, applyExploreModeSwitch]);
 
-  // NippleJS Virtual Joystick Setup (Interactive when mapping & E-STOP is not active)
+  // NippleJS Virtual Joystick Setup (Interactive when mapping & E-STOP/fault is not active)
   useEffect(() => {
     if (!joystickRef.current) return;
 
@@ -575,13 +691,14 @@ export default function MappingScreen({
     manager.on('move', (_, data) => {
       if (!isInteractive || !data.vector) return;
       // If auto explore is active, seamlessly pause it on first joystick motion
-      if (runExplore && exploreIsActive && !exploreIsPaused) {
-        handlePauseExplore();
+      if (runExploreRef.current && exploreIsActiveRef.current && !exploreIsPausedRef.current) {
+        handlePauseExploreRef.current?.();
       }
+      const limits = activeLimitsRef.current;
       const linearRaw = data.vector.y;
       const angularRaw = -data.vector.x;
       const f = data.force ? Math.min(data.force, 1) : 1;
-      const maxRev = activeLimits.max_reverse_linear ?? activeLimits.max_linear;
+      const maxRev = limits.max_reverse_linear ?? limits.max_linear;
       const linScale = linearRaw >= 0 ? speedRef.current : Math.min(speedRef.current, maxRev);
 
       cmdRef.current = {
@@ -592,7 +709,7 @@ export default function MappingScreen({
 
     manager.on('end', () => {
       cmdRef.current = { linear: 0, angular: 0 };
-      sendDrive(0, 0);
+      sendDriveRef.current(0, 0);
     });
 
     // 10 Hz continuous velocity stream
@@ -600,111 +717,143 @@ export default function MappingScreen({
       if (!isInteractive) return;
       const { linear, angular } = cmdRef.current;
       if (linear !== 0 || angular !== 0) {
-        sendDrive(linear, angular);
+        sendDriveRef.current(linear, angular);
       }
     }, 100);
 
     return () => {
       cmdRef.current = { linear: 0, angular: 0 };
-      sendDrive(0, 0);
+      sendDriveRef.current(0, 0);
       manager.destroy();
       clearInterval(cmdTimerRef.current);
     };
-  }, [status, externalMappingActive, isTeleopFaultLocked, runExplore, exploreIsActive, exploreIsPaused, currentStep, activeLimits, sendDrive, handlePauseExplore]);
+  }, [status, externalMappingActive, isTeleopFaultLocked, mode]);
 
   // Keyboard driving controls (W/A/S/D & Arrow keys) + window blur zeroing
   useEffect(() => {
     if ((status !== 'MAPPING' && !externalMappingActive) || isTeleopFaultLocked) return;
 
+    const driveKeys = new Set([
+      'ArrowUp',
+      'ArrowDown',
+      'ArrowLeft',
+      'ArrowRight',
+      'w',
+      'a',
+      's',
+      'd',
+    ]);
+
+    const normalizeKey = (k) => (k && k.length === 1 ? k.toLowerCase() : k);
+
     const zeroMotors = () => {
+      pressedKeysRef.current.clear();
       cmdRef.current = { linear: 0, angular: 0 };
-      sendDrive(0, 0);
+      sendDriveRef.current(0, 0);
+    };
+
+    const computeDriveFromKeys = () => {
+      const held = pressedKeysRef.current;
+      if (held.size === 0) {
+        cmdRef.current = { linear: 0, angular: 0 };
+        sendDriveRef.current(0, 0);
+        return;
+      }
+      const limits = activeLimitsRef.current;
+      const spd = speedRef.current;
+      const ang = angularSpeedRef.current;
+      const maxRev = limits.max_reverse_linear ?? limits.max_linear;
+
+      let linear = 0;
+      if (held.has('ArrowUp') || held.has('w')) {
+        linear = spd;
+      } else if (held.has('ArrowDown') || held.has('s')) {
+        linear = -Math.min(spd * 0.85, maxRev);
+      }
+
+      let angular = 0;
+      if (held.has('ArrowLeft') || held.has('a')) {
+        angular = ang;
+      } else if (held.has('ArrowRight') || held.has('d')) {
+        angular = -ang;
+      }
+
+      cmdRef.current = { linear, angular };
+      sendDriveRef.current(linear, angular);
     };
 
     const handleKeyDown = (e) => {
-      if (['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
-      if (e.repeat) return;
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
 
       // In simulation only: Enter key resumes paused exploration (disabled on hardware for safety)
-      if (e.key === 'Enter' && runExplore && exploreIsPaused && mode !== 'hardware') {
+      if (e.key === 'Enter' && runExploreRef.current && exploreIsPausedRef.current && mode !== 'hardware') {
+        if (e.repeat) return;
         e.preventDefault();
-        handleResumeExplore();
+        handleResumeExploreRef.current?.();
         return;
       }
 
       // Speed trim +/- keys
       if (e.key === '+' || e.key === '=') {
         e.preventDefault();
-        setTeleopSpeed((s) => Math.min(activeLimits.max_linear, +(s + activeLimits.linear_step).toFixed(2)));
+        const limits = activeLimitsRef.current;
+        setTeleopSpeed((s) => Math.min(limits.max_linear, +(s + limits.linear_step).toFixed(2)));
         return;
       }
       if (e.key === '-' || e.key === '_') {
         e.preventDefault();
-        setTeleopSpeed((s) => Math.max(activeLimits.min_linear, +(s - activeLimits.linear_step).toFixed(2)));
+        const limits = activeLimitsRef.current;
+        setTeleopSpeed((s) => Math.max(limits.min_linear, +(s - limits.linear_step).toFixed(2)));
         return;
       }
 
-      const spd = speedRef.current;
-      const ang = angularSpeedRef.current;
-      const maxRev = activeLimits.max_reverse_linear ?? activeLimits.max_linear;
-
-      // If exploring, touching any movement key seamlessly pauses exploration to allow manual driving
-      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'w', 'a', 's', 'd', 'W', 'A', 'S', 'D'].includes(e.key)) {
-        if (runExplore && exploreIsActive && !exploreIsPaused) {
-          handlePauseExplore();
-        }
-      }
-
-      if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') {
-        e.preventDefault();
-        cmdRef.current = { linear: spd, angular: 0 };
-        sendDrive(spd, 0);
-      } else if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') {
-        e.preventDefault();
-        const revSpd = -Math.min(spd * 0.85, maxRev);
-        cmdRef.current = { linear: revSpd, angular: 0 };
-        sendDrive(revSpd, 0);
-      } else if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
-        e.preventDefault();
-        cmdRef.current = { linear: 0, angular: ang };
-        sendDrive(0, ang);
-      } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
-        e.preventDefault();
-        cmdRef.current = { linear: 0, angular: -ang };
-        sendDrive(0, -ang);
-      } else if (e.key === ' ' || e.key === 'x' || e.key === 'X') {
+      if (e.key === ' ' || e.key === 'x' || e.key === 'X') {
         e.preventDefault();
         zeroMotors();
+        return;
       }
+
+      const keyNorm = normalizeKey(e.key);
+      if (!driveKeys.has(keyNorm)) return;
+      e.preventDefault();
+
+      // Skip duplicate OS repeat events for keys already tracked as pressed
+      if (pressedKeysRef.current.has(keyNorm)) return;
+      pressedKeysRef.current.add(keyNorm);
+
+      // If exploring, touching any movement key seamlessly pauses exploration to allow manual driving
+      if (runExploreRef.current && exploreIsActiveRef.current && !exploreIsPausedRef.current) {
+        handlePauseExploreRef.current?.();
+      }
+
+      computeDriveFromKeys();
     };
 
     const handleKeyUp = (e) => {
-      if (['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
-      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'w', 'a', 's', 'd', 'W', 'A', 'S', 'D'].includes(e.key)) {
-        zeroMotors();
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+      const keyNorm = normalizeKey(e.key);
+      if (driveKeys.has(keyNorm) && pressedKeysRef.current.has(keyNorm)) {
+        pressedKeysRef.current.delete(keyNorm);
+        computeDriveFromKeys();
       }
     };
 
     const handleVisibilityOrBlur = () => {
-      if (document.hidden || document.visibilityState === 'hidden') {
-        zeroMotors();
-      } else {
-        zeroMotors();
-      }
+      zeroMotors();
     };
 
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
-    window.addEventListener('blur', zeroMotors);
+    window.addEventListener('blur', handleVisibilityOrBlur);
     document.addEventListener('visibilitychange', handleVisibilityOrBlur);
     return () => {
       zeroMotors();
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
-      window.removeEventListener('blur', zeroMotors);
+      window.removeEventListener('blur', handleVisibilityOrBlur);
       document.removeEventListener('visibilitychange', handleVisibilityOrBlur);
     };
-  }, [status, externalMappingActive, isTeleopFaultLocked, mode, runExplore, exploreIsActive, exploreIsPaused, activeLimits, sendDrive, handlePauseExplore, handleResumeExplore]);
+  }, [status, externalMappingActive, isTeleopFaultLocked, mode]);
 
   // Format MM:SS
   const formatTime = (secs) => {
@@ -1933,19 +2082,19 @@ export default function MappingScreen({
                 </div>
               </div>
 
-              {/* Card 2: Manual Keypad OR Autonomous Explorer */}
-              {runExplore ? (
+              {/* Card 2: Autonomous Explorer (kept mounted when paused) + Precision Manual Teleop */}
+              {(runExplore || exploreIsActive || exploreIsPaused) && (
                 <div className="card auto-explore-card">
                   <div className="flex-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
                     <div className="card__title" style={{ fontSize: 13 }}>
                       🤖 Autonomous Frontier Explorer
                     </div>
-                    <span className="world-tag-badge">{mode === 'hardware' ? 'HW Cap <=0.15 m/s' : 'explore_lite'}</span>
+                    <span className="world-tag-badge">{mode === 'hardware' ? 'HW Cap <=0.196 m/s' : 'explore_lite'}</span>
                   </div>
 
-                  {isEstopActive && (
+                  {isTeleopFaultLocked && (
                     <div className="save-error-banner" style={{ marginTop: 6, padding: '6px 8px', fontSize: 11 }}>
-                      🛑 E-STOP LATCHED — Autonomous exploration halted.
+                      🛑 {isEstopActive ? 'E-STOP LATCHED' : 'MOTOR_STALL LATCHED'} — Autonomous exploration halted.
                     </div>
                   )}
 
@@ -1965,18 +2114,20 @@ export default function MappingScreen({
                     </div>
                   </div>
 
-                  {status === 'MAPPING' && (
-                    <div className="explore-actions-row">
-                      {exploreIsPaused ? (
+                  {(status === 'MAPPING' || externalMappingActive || exploreIsActive || exploreIsPaused) && (
+                    <div className="explore-actions-row" style={{ display: 'flex', gap: 6 }}>
+                      {exploreIsPaused || !runExplore ? (
                         <button
+                          type="button"
                           className="btn btn--success btn--sm flex-1"
                           onClick={handleResumeExplore}
-                          disabled={isProcessing || isEstopActive}
+                          disabled={isProcessing || isTeleopFaultLocked}
                         >
                           ▶ Resume Exploration
                         </button>
                       ) : (
                         <button
+                          type="button"
                           className="btn btn--outline btn--sm flex-1"
                           onClick={handlePauseExplore}
                           disabled={isProcessing}
@@ -1984,6 +2135,15 @@ export default function MappingScreen({
                           ⏸ Pause & Take Over
                         </button>
                       )}
+                      <button
+                        type="button"
+                        className="btn btn--danger btn--sm"
+                        onClick={handleStopExplore}
+                        disabled={isProcessing}
+                        title="Stop autonomous exploration cleanly"
+                      >
+                        ⏹ Stop Explore
+                      </button>
                     </div>
                   )}
 
@@ -2010,142 +2170,169 @@ export default function MappingScreen({
                   <div className="text-dim text-xs explore-info-footer">
                     <span>
                       {mode === 'hardware'
-                        ? '• Capped at 0.15 m/s linear / 0.45 rad/s angular with Collision Monitor active.'
+                        ? '• Capped at 0.196 m/s linear / 0.45 rad/s angular with Collision Monitor active.'
                         : '• Automatically discovers unknown frontiers via Nav2 MPPI planner.'}
                     </span>
                   </div>
                 </div>
-              ) : (
-                <div className="card teleop-mapping-card">
-                  <div className="flex-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                    <div className="card__title" style={{ fontSize: 13 }}>
-                      🎮 Precision Teleop {mode === 'hardware' ? '(HW Mapping Cap)' : 'Joystick'}
-                    </div>
-                    <span className="text-dim text-mono text-xs">
-                      {teleopSpeed.toFixed(2)} m/s • {angularSpeed.toFixed(2)} r/s
-                    </span>
-                  </div>
+              )}
 
-                  {Array.isArray(activeLimits.presets) && (
-                    <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
-                      {activeLimits.presets.map((p) => (
-                        <button
-                          key={p.label}
-                          type="button"
-                          className={`btn-view-pill ${Math.abs(teleopSpeed - p.linear) < 0.015 ? 'btn-view-pill--active' : ''}`}
-                          onClick={() => {
-                            setTeleopSpeed(p.linear);
-                            setAngularSpeed(p.angular);
-                          }}
-                          style={{ flex: 1, fontSize: 10, padding: '3px 6px' }}
-                        >
-                          {p.label} ({p.linear.toFixed(2)})
-                        </button>
-                      ))}
+              <div className="card teleop-mapping-card">
+                <div className="flex-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div className="card__title" style={{ fontSize: 13 }}>
+                    🎮 Precision Teleop {mode === 'hardware' ? '(HW Mapping Cap)' : 'Joystick'}
+                  </div>
+                  <span className="text-dim text-mono text-xs">
+                    {teleopSpeed.toFixed(2)} m/s • {angularSpeed.toFixed(2)} r/s
+                  </span>
+                </div>
+
+                {Array.isArray(activeLimits.presets) && (
+                  <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                    {activeLimits.presets.map((p) => (
+                      <button
+                        key={p.label}
+                        type="button"
+                        className={`btn-view-pill ${Math.abs(teleopSpeed - p.linear) < 0.015 ? 'btn-view-pill--active' : ''}`}
+                        onClick={() => {
+                          setTeleopSpeed(p.linear);
+                          setAngularSpeed(p.angular);
+                        }}
+                        style={{ flex: 1, fontSize: 10, padding: '3px 6px' }}
+                      >
+                        {p.label} ({p.linear.toFixed(2)})
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="teleop-speed-slider">
+                  <span className="text-dim text-xs">Linear</span>
+                  <input
+                    type="range"
+                    min={activeLimits.min_linear}
+                    max={activeLimits.max_linear}
+                    step={activeLimits.linear_step}
+                    value={teleopSpeed}
+                    onChange={(e) => setTeleopSpeed(parseFloat(e.target.value))}
+                    className="slider"
+                  />
+                </div>
+                <div className="teleop-speed-slider">
+                  <span className="text-dim text-xs">Turn</span>
+                  <input
+                    type="range"
+                    min={activeLimits.min_angular}
+                    max={activeLimits.max_angular}
+                    step={activeLimits.angular_step}
+                    value={angularSpeed}
+                    onChange={(e) => setAngularSpeed(parseFloat(e.target.value))}
+                    className="slider"
+                  />
+                </div>
+
+                {/* Virtual Joystick Zone like in Live Dashboard */}
+                <div
+                  style={{
+                    position: 'relative',
+                    width: '100%',
+                    minHeight: 140,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    margin: '4px 0',
+                  }}
+                >
+                  <div
+                    ref={joystickRef}
+                    className="joystick-zone"
+                    style={{
+                      width: 130,
+                      height: 130,
+                      opacity: (status === 'MAPPING' || externalMappingActive) && !isTeleopFaultLocked ? 1 : 0.25,
+                      pointerEvents: (status === 'MAPPING' || externalMappingActive) && !isTeleopFaultLocked ? 'auto' : 'none',
+                      transition: 'opacity 0.2s ease',
+                    }}
+                  />
+                  {((status !== 'MAPPING' && !externalMappingActive) || isTeleopFaultLocked) && (
+                    <div className="joystick-lock-overlay" style={{ padding: 6, gap: 4 }}>
+                      <span style={{ fontSize: 10, fontWeight: 700, color: isTeleopFaultLocked ? '#f87171' : '#94a3b8' }}>
+                        {isEstopActive ? 'E-STOP LOCKED' : isMotorStall ? 'MOTOR STALL HALT' : 'LOCKED (NOT MAPPING)'}
+                      </span>
+                      <span style={{ fontSize: 9, color: '#64748b' }}>
+                        {isTeleopFaultLocked ? 'Clear E-STOP / fault before driving' : 'Start mapping in Step 1 to steer robot'}
+                      </span>
                     </div>
                   )}
+                </div>
 
-                  <div className="teleop-speed-slider">
-                    <span className="text-dim text-xs">Linear</span>
-                    <input
-                      type="range"
-                      min={activeLimits.min_linear}
-                      max={activeLimits.max_linear}
-                      step={activeLimits.linear_step}
-                      value={teleopSpeed}
-                      onChange={(e) => setTeleopSpeed(parseFloat(e.target.value))}
-                      className="slider"
-                    />
-                  </div>
-                  <div className="teleop-speed-slider">
-                    <span className="text-dim text-xs">Turn</span>
-                    <input
-                      type="range"
-                      min={activeLimits.min_angular}
-                      max={activeLimits.max_angular}
-                      step={activeLimits.angular_step}
-                      value={angularSpeed}
-                      onChange={(e) => setAngularSpeed(parseFloat(e.target.value))}
-                      className="slider"
-                    />
-                  </div>
+                {/* Quick Directional Hold-to-Move Actions */}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4, marginBottom: 6 }}>
+                  {[
+                    { label: 'FWD', lin: 1, ang: 0, title: 'Hold to Move Forward (W / Up)' },
+                    { label: 'REV', lin: -1, ang: 0, title: 'Hold to Move Reverse (S / Down)' },
+                    { label: 'TURN L', lin: 0, ang: 1, title: 'Hold to Turn Left (A / Left)' },
+                    { label: 'TURN R', lin: 0, ang: -1, title: 'Hold to Turn Right (D / Right)' },
+                  ].map((btn) => (
+                    <button
+                      key={btn.label}
+                      type="button"
+                      className="btn btn--ghost btn--sm"
+                      disabled={(status !== 'MAPPING' && !externalMappingActive) || isTeleopFaultLocked}
+                      onMouseDown={() => startHoldMove(btn.lin, btn.ang)}
+                      onMouseUp={stopHoldMove}
+                      onMouseLeave={stopHoldMove}
+                      onTouchStart={(e) => { e.preventDefault(); startHoldMove(btn.lin, btn.ang); }}
+                      onTouchEnd={stopHoldMove}
+                      onTouchCancel={stopHoldMove}
+                      style={{ fontSize: 10, padding: '5px 2px', touchAction: 'none', userSelect: 'none' }}
+                      title={btn.title}
+                    >
+                      {btn.label}
+                    </button>
+                  ))}
+                </div>
 
-                  {/* Virtual Joystick Zone like in Live Dashboard */}
-                  <div
-                    style={{
-                      position: 'relative',
-                      width: '100%',
-                      minHeight: 140,
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      margin: '4px 0',
+                {/* Stop & E-STOP Controls */}
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--outline"
+                    onClick={() => {
+                      cmdRef.current = { linear: 0, angular: 0 };
+                      sendDrive(0, 0);
                     }}
+                    disabled={status !== 'MAPPING' && !externalMappingActive}
+                    style={{ flex: 1, fontWeight: 700, padding: '6px 8px' }}
+                    title="Send zero cmd_vel immediately (Spacebar)"
                   >
-                    <div
-                      ref={joystickRef}
-                      className="joystick-zone"
-                      style={{
-                        width: 130,
-                        height: 130,
-                        opacity: (status === 'MAPPING' || externalMappingActive) && !isTeleopFaultLocked ? 1 : 0.25,
-                        pointerEvents: (status === 'MAPPING' || externalMappingActive) && !isTeleopFaultLocked ? 'auto' : 'none',
-                        transition: 'opacity 0.2s ease',
-                      }}
-                    />
-                    {((status !== 'MAPPING' && !externalMappingActive) || isTeleopFaultLocked) && (
-                      <div className="joystick-lock-overlay" style={{ padding: 6, gap: 4 }}>
-                        <span style={{ fontSize: 10, fontWeight: 700, color: isTeleopFaultLocked ? '#f87171' : '#94a3b8' }}>
-                          {isEstopActive ? 'E-STOP LOCKED' : isMotorStall ? 'MOTOR STALL HALT' : 'LOCKED (NOT MAPPING)'}
-                        </span>
-                        <span style={{ fontSize: 9, color: '#64748b' }}>
-                          {isTeleopFaultLocked ? 'Clear E-STOP / fault before driving' : 'Start mapping in Step 1 to steer robot'}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Stop & E-STOP Controls */}
-                  <div style={{ display: 'flex', gap: 6 }}>
+                    ⏹ Stop (Space)
+                  </button>
+                  {isEstopActive ? (
                     <button
                       type="button"
-                      className="btn btn--sm btn--outline"
-                      onClick={() => {
-                        cmdRef.current = { linear: 0, angular: 0 };
-                        sendDrive(0, 0);
-                      }}
-                      disabled={status !== 'MAPPING' && !externalMappingActive}
+                      className="btn btn--sm btn--success"
+                      onClick={handleClearEstop}
                       style={{ flex: 1, fontWeight: 700, padding: '6px 8px' }}
-                      title="Send zero cmd_vel immediately (Spacebar)"
                     >
-                      ⏹ Stop (Space)
+                      🔓 Clear E-STOP
                     </button>
-                    {isEstopActive ? (
-                      <button
-                        type="button"
-                        className="btn btn--sm btn--success"
-                        onClick={handleClearEstop}
-                        style={{ flex: 1, fontWeight: 700, padding: '6px 8px' }}
-                      >
-                        🔓 Clear E-STOP
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn btn--sm btn--danger"
-                        onClick={handleTriggerEstop}
-                        style={{ flex: 1, fontWeight: 800, padding: '6px 8px' }}
-                      >
-                        🛑 E-STOP
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="text-dim text-xs text-center">
-                    <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / Arrows • <kbd>+</kbd><kbd>-</kbd> Trim • <kbd>Space</kbd> Zero
-                  </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn--sm btn--danger"
+                      onClick={handleTriggerEstop}
+                      style={{ flex: 1, fontWeight: 800, padding: '6px 8px' }}
+                    >
+                      🛑 E-STOP
+                    </button>
+                  )}
                 </div>
-              )}
+
+                <div className="text-dim text-xs text-center">
+                  <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / Arrows • <kbd>+</kbd><kbd>-</kbd> Trim • <kbd>Space</kbd> Zero
+                </div>
+              </div>
 
               {isWheelSlip && (
                 <div className="save-error-banner" style={{ fontSize: 11 }}>
@@ -3948,7 +4135,7 @@ export default function MappingScreen({
               ⚠️ Confirm Hardware Autonomous Exploration
             </div>
             <p className="text-secondary" style={{ fontSize: 12, lineHeight: 1.5, margin: '8px 0' }}>
-              Autonomous frontier exploration will drive the physical robot autonomously using Nav2 MPPI + Collision Monitor (capped at <strong>0.15 m/s</strong> linear, <strong>0.45 rad/s</strong> angular).
+              Autonomous frontier exploration will drive the physical robot autonomously using Nav2 MPPI + Collision Monitor (capped at <strong>0.196 m/s</strong> linear, <strong>0.45 rad/s</strong> angular).
             </p>
             <ul className="text-dim" style={{ fontSize: 11, lineHeight: 1.5, paddingLeft: 18, margin: '6px 0 12px' }}>
               <li>The 2D LiDAR (z = 0.16 m) cannot detect overhangs, glass, cables, or stairs.</li>

@@ -46,10 +46,12 @@ WS_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # Auto-build if installed files are missing or source files were updated
 if [ ! -f "$WS_DIR/install/agv_description/share/agv_description/launch/hardware_bringup.launch.py" ] || \
+   [ ! -f "$WS_DIR/install/agv_description/share/agv_description/config/ydlidar_x2.yaml" ] || \
    [ "$WS_DIR/src/agv_description/urdf/warehouse_agv.urdf" -nt "$WS_DIR/install/agv_description/share/agv_description/urdf/warehouse_agv.urdf" ] || \
    [ "$WS_DIR/src/agv_description/launch/hardware_bringup.launch.py" -nt "$WS_DIR/install/agv_description/share/agv_description/launch/hardware_bringup.launch.py" ] || \
    [ "$WS_DIR/src/agv_description/config/ekf_hardware.yaml" -nt "$WS_DIR/install/agv_description/share/agv_description/config/ekf_hardware.yaml" ] || \
    [ "$WS_DIR/src/agv_description/config/mapper_params_hardware.yaml" -nt "$WS_DIR/install/agv_description/share/agv_description/config/mapper_params_hardware.yaml" ] || \
+   [ "$WS_DIR/src/agv_description/config/ydlidar_x2.yaml" -nt "$WS_DIR/install/agv_description/share/agv_description/config/ydlidar_x2.yaml" ] || \
    ( [ -f "$WS_DIR/src/agv_description/config/motor_feedforward.json" ] && \
      ( [ ! -f "$WS_DIR/install/agv_description/share/agv_description/config/motor_feedforward.json" ] || \
        [ "$WS_DIR/src/agv_description/config/motor_feedforward.json" -nt "$WS_DIR/install/agv_description/share/agv_description/config/motor_feedforward.json" ] ) ) || \
@@ -58,6 +60,15 @@ if [ ! -f "$WS_DIR/install/agv_description/share/agv_description/launch/hardware
    [ "$WS_DIR/src/agv_description/scripts/amr_lidar_node.py" -nt "$WS_DIR/install/agv_description/lib/agv_description/amr_lidar_node.py" ]; then
     echo "[INFO] Build or source update detected. Building agv_description package..."
     (cd "$WS_DIR" && colcon build --packages-select agv_description --symlink-install)
+fi
+
+if [ -d "$WS_DIR/src/agv_navigation" ]; then
+    if [ ! -f "$WS_DIR/install/agv_navigation/share/agv_navigation/package.xml" ] || \
+       [ "$WS_DIR/src/agv_navigation/setup.py" -nt "$WS_DIR/install/agv_navigation/share/agv_navigation/package.xml" ] || \
+       [ -n "$(find "$WS_DIR/src/agv_navigation/agv_navigation" -maxdepth 2 -name '*.py' -newer "$WS_DIR/install/agv_navigation/share/agv_navigation/package.xml" 2>/dev/null)" ]; then
+        echo "[INFO] Build or source update detected. Building agv_navigation package..."
+        (cd "$WS_DIR" && colcon build --packages-select agv_navigation --symlink-install)
+    fi
 fi
 
 if [ -f "$WS_DIR/install/setup.bash" ]; then

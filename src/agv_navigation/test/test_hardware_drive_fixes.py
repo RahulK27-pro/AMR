@@ -109,11 +109,17 @@ def test_linear_fallback_breakaway_reaches_full_breakaway_pwm_and_no_pivot_overs
             assert math.isclose(node._wheel_pi["left"]["last_ff"], expected_ff, abs_tol=1e-6)
             assert node._wheel_pi["left"]["last_ff"] >= 14.5 - 1e-6
 
-        # Moving pivot steady-state (v_filt = 0.048 m/s -> wz = 0.40 rad/s) uses 0.0 + 110*0.048 = 5.28%
+        # Moving pivot steady-state (v_filt = 0.048 m/s -> wz = 0.40 rad/s) uses kinetic floor (6.0%)
+        # with negligible Gaussian stiction tail (~0.0003%) — well below breakaway_pwm (14.5%), no overshoot.
         node._wheel_pi["right"]["v_filt"] = 0.048
         node._wheel_pi["right"]["integ"] = 0.0
         node._compute_wheel_duty("right", 0.048, 0.02)
-        assert math.isclose(node._wheel_pi["right"]["last_ff"], 5.28, abs_tol=1e-6)
+        pivot_base_ff = max(node.ff_offset + node.ff_slope * 0.048, 6.0)
+        expected_pivot_ff = pivot_base_ff + max(0.0, node.breakaway_pwm - pivot_base_ff) * math.exp(
+            -((0.048 / 0.015) ** 2)
+        )
+        assert math.isclose(node._wheel_pi["right"]["last_ff"], expected_pivot_ff, abs_tol=1e-6)
+        assert node._wheel_pi["right"]["last_ff"] < 6.1
 
         # Below 0.005 m/s deadband -> zero output
         duty_zero = node._compute_wheel_duty("left", 0.004, 0.02)
@@ -121,6 +127,57 @@ def test_linear_fallback_breakaway_reaches_full_breakaway_pwm_and_no_pivot_overs
         assert node._wheel_pi["left"]["last_ff"] == 0.0
     finally:
         node.destroy_node()
+
+
+def test_linear_fallback_smooth_gaussian_blend_no_chatter_at_0008(monkeypatch):
+    """Verify smooth monotonic Gaussian breakaway blending across 0.004->0.008->0.020 m/s and LiDAR range_min=0.15."""
+    hdn = _load_hw_drive_module()
+    node = hdn.AMRHardwareDriveNode()
+    try:
+        node.use_ml_feedforward = False
+        node._load_ff_model()
+        assert node.ml_ff_active is False
+
+        ff_samples = []
+        for v_filt in (0.004, 0.008, 0.020):
+            node._wheel_pi["left"]["v_filt"] = v_filt
+            node._wheel_pi["left"]["integ"] = 0.0
+            node._compute_wheel_duty("left", 0.05, 0.02)
+            ff_samples.append(node._wheel_pi["left"]["last_ff"])
+
+        # Smoothly & strictly decreasing with no hard step discontinuity at 0.008 m/s
+        assert ff_samples[0] > ff_samples[1] > ff_samples[2]
+
+        node._wheel_pi["left"]["v_filt"] = 0.0079
+        node._wheel_pi["left"]["integ"] = 0.0
+        node._compute_wheel_duty("left", 0.05, 0.02)
+        ff_below = node._wheel_pi["left"]["last_ff"]
+
+        node._wheel_pi["left"]["v_filt"] = 0.0081
+        node._wheel_pi["left"]["integ"] = 0.0
+        node._compute_wheel_duty("left", 0.05, 0.02)
+        ff_above = node._wheel_pi["left"]["last_ff"]
+        assert abs(ff_below - ff_above) < 0.25
+
+        # Kinetic floor (6.0%) holds for low non-deadband speeds when moving
+        node._wheel_pi["right"]["v_filt"] = 0.06
+        node._wheel_pi["right"]["integ"] = 0.0
+        node._compute_wheel_duty("right", 0.015, 0.02)
+        assert node._wheel_pi["right"]["last_ff"] >= 6.0 - 1e-6
+    finally:
+        node.destroy_node()
+
+    lidar_dir = os.path.join(WS_ROOT, "src", "agv_description", "scripts")
+    if lidar_dir not in sys.path:
+        sys.path.insert(0, lidar_dir)
+    import amr_lidar_node as aln
+
+    monkeypatch.setattr(aln.AMRLidarNode, "_lidar_worker_thread", lambda self: None)
+    lidar_node = aln.AMRLidarNode()
+    try:
+        assert math.isclose(float(lidar_node.range_min), 0.15, abs_tol=1e-9)
+    finally:
+        lidar_node.destroy_node()
 
 
 def test_ticks_per_rev_calibration_and_odometry_displacement():

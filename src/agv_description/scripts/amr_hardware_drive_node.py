@@ -890,9 +890,13 @@ class AMRHardwareDriveNode(Node):
                 ff_total = max(0.0, min(pwm_ceil, anchor + clipped_delta))
         else:
             ff = self.ff_offset + self.ff_slope * speed_tgt
-            # Temporary static-friction boost while rotor is nearly stalled (< 0.008 m/s):
-            # reach full breakaway_pwm from rest instead of capping kick at 5.5%
-            kick = max(0.0, self.breakaway_pwm - ff) if abs(st['v_filt']) < 0.008 else 0.0
+            if speed_tgt >= 0.005:
+                min_kinetic_ff = 6.0
+                ff = max(ff, min_kinetic_ff)
+            # Smooth Gaussian breakaway blending eliminates low-speed stick-slip chatter
+            # across the stiction-to-kinetic transition around 0.008-0.015 m/s.
+            still_blend = math.exp(-((abs(st['v_filt']) / 0.015) ** 2))
+            kick = max(0.0, self.breakaway_pwm - ff) * still_blend
             ff_total = ff + kick
 
         st['last_ff'] = ff_total

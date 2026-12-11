@@ -298,8 +298,10 @@ def test_hardware_drive_fallbacks_and_telemetry_mock_publish():
         assert node_off.ml_ff_active is False
         node_off._wheel_pi["left"]["v_filt"] = 0.001
         node_off._compute_wheel_duty("left", 0.10, 0.02)
-        expected_lin = min(5.5, max(0.0, node_off.breakaway_pwm - (node_off.ff_offset + node_off.ff_slope * 0.10)))
-        expected_total = node_off.ff_offset + node_off.ff_slope * 0.10 + expected_lin
+        base_ff = max(node_off.ff_offset + node_off.ff_slope * 0.10, 6.0)
+        still_blend = math.exp(-((0.001 / 0.015) ** 2))
+        expected_lin = max(0.0, node_off.breakaway_pwm - base_ff) * still_blend
+        expected_total = base_ff + expected_lin
         assert math.isclose(node_off._wheel_pi["left"]["last_ff"], expected_total, abs_tol=1e-6)
     finally:
         node_off.destroy_node()

@@ -95,7 +95,11 @@ else
       <Interfaces>
         $NET_IFACE_XML
       </Interfaces>
+      <AllowMulticast>false</AllowMulticast>
     </General>
+    <Internal>
+      <SocketReceiveBufferSize max="10MB"/>
+    </Internal>
     <Discovery>
       <Peers>
         <Peer Address="127.0.0.1"/>
@@ -110,23 +114,50 @@ EOF
     # Clean up temporary DDS config on exit
     trap "rm -f $CFG_FILE 2>/dev/null || true" EXIT
 
-    # 3b. Best-effort clock sync & remote Pi SLAM collision check
+    # 3b. Best-effort RTT-compensated sub-second clock sync & remote Pi SLAM collision check
     echo "[INFO] Synchronizing system clock with Raspberry Pi ($PI_IP)..."
-    if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "sudo -n date -s '@$(date +%s.%N)'" 2>/dev/null; then
-        echo "  ✅ Clock synchronized successfully with Raspberry Pi!"
+    T0=$(date +%s.%N)
+    if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "true" 2>/dev/null; then
+        T1=$(date +%s.%N)
+        TARGET_EPOCH=$(python3 -c "t0=float('$T0'); t1=float('$T1'); print(f'{t1 + 0.5*(t1-t0):.6f}')" 2>/dev/null || date +%s.%N)
+        if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "sudo -n date -u -s '@${TARGET_EPOCH}'" 2>/dev/null; then
+            M0=$(date +%s.%N)
+            PI_EPOCH=$(ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "python3 -c 'import time; print(f\"{time.time():.6f}\")' 2>/dev/null || date +%s.%N" 2>/dev/null || true)
+            M1=$(date +%s.%N)
+            if [ -n "$PI_EPOCH" ]; then
+                SKEW_MS=$(python3 -c "m0=float('$M0'); m1=float('$M1'); pe=float('$PI_EPOCH'); mid=0.5*(m0+m1); print(f'{(pe-mid)*1000.0:.1f}')" 2>/dev/null || true)
+                OVER_50=$(python3 -c "print(1 if abs(float('${SKEW_MS:-0}')) > 50.0 else 0)" 2>/dev/null || echo 0)
+                if [ -n "$SKEW_MS" ] && [ "$OVER_50" = "1" ]; then
+                    echo "  ⚠️  [WARN] Residual Pi-to-Laptop clock skew is ${SKEW_MS} ms (> 50 ms) — SLAM TF scan drops possible!"
+                elif [ -n "$SKEW_MS" ]; then
+                    echo "  ✅ Clock synchronized successfully with Raspberry Pi (skew=${SKEW_MS} ms)!"
+                else
+                    echo "  ✅ Clock synchronized successfully with Raspberry Pi!"
+                fi
+            else
+                echo "  ✅ Clock synchronized successfully with Raspberry Pi!"
+            fi
+        else
+            echo "  ⚠️  [WARN] Could not auto-sync clock over SSH (sudo -n date -u -s failed; check passwordless sudo or chrony)."
+        fi
     else
-        echo "  ⚠️  Could not auto-sync clock over SSH without password."
+        echo "  ⚠️  [WARN] Could not reach Raspberry Pi ($PI_IP) over passwordless SSH for clock sync."
     fi
     ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" \
         "pkill -INT -f '[s]lam_toolbox|[a]sync_slam_toolbox_node|[s]tatic_transform_publisher.*map.*odom' 2>/dev/null || true" 2>/dev/null || true
 fi
 
 # 4. CRITICAL: Kill any lingering local localization / static transform publishers (map -> odom)
-# In SLAM, SLAM Toolbox MUST exclusively own map -> odom!
-if pgrep -f "static_transform_publisher.*map.*odom|nav2_amcl|amcl" >/dev/null 2>&1; then
-    echo "[WARN] Found lingering local AMCL / static 'map -> odom' publisher. Terminating to avoid TF collisions with SLAM Toolbox..."
-    pkill -f "static_transform_publisher.*map.*odom|nav2_amcl|amcl" || true
+# and leftover SLAM / Nav2 / exploration nodes so SLAM Toolbox exclusively owns map -> odom!
+LINGERING_PAT="static_transform_publisher.*map.*odom|nav2_amcl|amcl|[e]xplore_node|[c]ontroller_server|[v]elocity_smoother|[c]ollision_monitor|[p]lanner_server|[b]t_navigator|[s]lam_toolbox|[a]sync_slam_toolbox_node"
+if pgrep -f "$LINGERING_PAT" >/dev/null 2>&1; then
+    echo "[WARN] Found lingering local AMCL / SLAM / Nav2 / explore processes. Terminating cleanly..."
+    pkill -INT -f "$LINGERING_PAT" || true
     sleep 0.5
+    if pgrep -f "$LINGERING_PAT" >/dev/null 2>&1; then
+        pkill -TERM -f "$LINGERING_PAT" || true
+        sleep 0.4
+    fi
 fi
 
 # 5. Check topic discovery to the Raspberry Pi
