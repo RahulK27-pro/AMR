@@ -60,6 +60,10 @@ class AmrBridgeService {
     this._lastAlert = null;
     this._lastWaypoint = null;
     this._lastMotorFaultKey = null;
+    this._teleopTarget = { linear: 0, angular: 0 };
+    this._teleopCur    = { linear: 0, angular: 0 };
+    this._teleopTimer  = null;
+    this._teleopLastSentTs = 0;
   }
 
   get host()     { return this._host; }
@@ -177,6 +181,7 @@ class AmrBridgeService {
 
   disconnect() {
     clearTimeout(this._reconnectTimer);
+    this._resetTeleopRamp();
     if (this._ws) { this._ws.onclose = null; this._ws.close(); }
     this._setStatus('disconnected');
   }
@@ -251,7 +256,80 @@ class AmrBridgeService {
 
   // ---- Commands ----
 
-  sendCmdVel(linear, angular)       { return this._post('/api/cmd_vel', { linear, angular }); }
+  _resetTeleopRamp() {
+    if (this._teleopTimer) {
+      clearInterval(this._teleopTimer);
+      this._teleopTimer = null;
+    }
+    this._teleopTarget = { linear: 0, angular: 0 };
+    this._teleopCur = { linear: 0, angular: 0 };
+  }
+
+  _dispatchCmdVelRaw(linear, angular) {
+    const lin = Number(linear) || 0;
+    const ang = Number(angular) || 0;
+    if (this._ws && this._ws.readyState === WebSocket.OPEN) {
+      try {
+        this._ws.send(JSON.stringify({ type: 'cmd_vel', linear: lin, angular: ang }));
+        return Promise.resolve(true);
+      } catch (_) {}
+    }
+    return this._post('/api/cmd_vel', { linear: lin, angular: ang });
+  }
+
+  sendCmdVel(linear, angular, { immediate = false } = {}) {
+    if (immediate || (Number(linear) === 0 && Number(angular) === 0 && !this._teleopTimer)) {
+      this._resetTeleopRamp();
+      return this._dispatchCmdVelRaw(linear, angular);
+    }
+    return this._dispatchCmdVelRaw(linear, angular);
+  }
+
+  setTeleopTarget(linear, angular) {
+    this._teleopTarget = {
+      linear: Number(linear) || 0,
+      angular: Number(angular) || 0,
+    };
+    if (!this._teleopTimer) {
+      this._stepTeleopRamp();
+      if (this._teleopTarget.linear !== 0 || this._teleopTarget.angular !== 0 ||
+          this._teleopCur.linear !== 0 || this._teleopCur.angular !== 0) {
+        this._teleopTimer = setInterval(() => this._stepTeleopRamp(), 50);
+      }
+    }
+  }
+
+  _stepTeleopRamp() {
+    const dt = 0.05;
+    const stepAxis = (cur, tgt, accel, decel) => {
+      const diff = tgt - cur;
+      if (Math.abs(diff) <= 1e-4) return tgt;
+      const decelNow = (cur * tgt < 0) || (Math.abs(tgt) < Math.abs(cur));
+      const maxStep = (decelNow ? decel : accel) * dt;
+      if (Math.abs(diff) <= maxStep) return tgt;
+      return cur + Math.sign(diff) * maxStep;
+    };
+
+    const nextLin = stepAxis(this._teleopCur.linear, this._teleopTarget.linear, 0.55, 0.80);
+    const nextAng = stepAxis(this._teleopCur.angular, this._teleopTarget.angular, 1.80, 2.50);
+    const changed =
+      Math.abs(nextLin - this._teleopCur.linear) > 1e-4 ||
+      Math.abs(nextAng - this._teleopCur.angular) > 1e-4;
+    this._teleopCur = { linear: nextLin, angular: nextAng };
+
+    const now = Date.now();
+    const isZero = Math.abs(nextLin) < 1e-4 && Math.abs(nextAng) < 1e-4;
+    const tgtZero = Math.abs(this._teleopTarget.linear) < 1e-4 && Math.abs(this._teleopTarget.angular) < 1e-4;
+
+    if (changed || (!isZero && now - this._teleopLastSentTs >= 95)) {
+      this._teleopLastSentTs = now;
+      this._dispatchCmdVelRaw(isZero ? 0 : Number(nextLin.toFixed(4)), isZero ? 0 : Number(nextAng.toFixed(4)));
+    }
+
+    if (isZero && tgtZero) {
+      this._resetTeleopRamp();
+    }
+  }
   async sendGoal(x, y, yaw = 0) {
     this.emitEvent('info', `Dispatched Single Goal → (${x.toFixed(2)}, ${y.toFixed(2)}) m`);
     const res = await this._postJson('/api/goal', { x, y, yaw });
@@ -261,6 +339,7 @@ class AmrBridgeService {
     return Boolean(res.ok);
   }
   async sendStop() {
+    this._resetTeleopRamp();
     const ok = await this._post('/api/stop');
     if (ok) {
       this.emitEvent('critical', 'EMERGENCY STOP Triggered');

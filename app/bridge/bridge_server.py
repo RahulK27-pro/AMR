@@ -699,17 +699,34 @@ class MappingManager:
         self._stop_pi_on_stop: bool = False
         self.lock = threading.Lock()
 
+    _EXT_MAP_PGREP_LOCK = threading.Lock()
+    _EXT_MAP_PGREP_TS = 0.0
+    _EXT_MAP_PGREP_VAL = False
+
     @staticmethod
     def is_external_mapping_running() -> bool:
-        try:
-            res = subprocess.run(
-                ['pgrep', '-f', r'[h]ardware_mapping\.launch\.py|[s]tart_hardware_mapping\.sh|[a]sync_slam_toolbox_node'],
-                capture_output=True, text=True
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return True
-        except Exception:
-            pass
+        now = time.monotonic()
+        pgrep_hit = False
+        run_probe = False
+        with MappingManager._EXT_MAP_PGREP_LOCK:
+            if (now - MappingManager._EXT_MAP_PGREP_TS) >= 2.5:
+                run_probe = True
+            else:
+                pgrep_hit = MappingManager._EXT_MAP_PGREP_VAL
+        if run_probe:
+            try:
+                res = subprocess.run(
+                    ['pgrep', '-f', r'[h]ardware_mapping\.launch\.py|[s]tart_hardware_mapping\.sh|[a]sync_slam_toolbox_node'],
+                    capture_output=True, text=True
+                )
+                pgrep_hit = (res.returncode == 0 and bool(res.stdout.strip()))
+            except Exception:
+                pgrep_hit = False
+            with MappingManager._EXT_MAP_PGREP_LOCK:
+                MappingManager._EXT_MAP_PGREP_TS = time.monotonic()
+                MappingManager._EXT_MAP_PGREP_VAL = pgrep_hit
+        if pgrep_hit:
+            return True
         if AMR_MODE == 'hardware':
             n = globals().get('node')
             sm = globals().get('system_mgr')
@@ -2387,17 +2404,34 @@ class SystemLaunchManager:
         except Exception as e:
             return f"(error reading log: {e})"
 
+    _EXT_NAV_PGREP_LOCK = threading.Lock()
+    _EXT_NAV_PGREP_TS = 0.0
+    _EXT_NAV_PGREP_VAL = False
+
     @staticmethod
     def _is_external_nav_running() -> bool:
-        try:
-            res = subprocess.run(
-                ['pgrep', '-f', r'[/]route_runner|[r]os2 launch agv_description (hardware_navigation|navigation_launch)'],
-                capture_output=True, text=True
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return True
-        except Exception:
-            pass
+        now_m = time.monotonic()
+        pgrep_hit = False
+        run_probe = False
+        with SystemLaunchManager._EXT_NAV_PGREP_LOCK:
+            if (now_m - SystemLaunchManager._EXT_NAV_PGREP_TS) >= 2.5:
+                run_probe = True
+            else:
+                pgrep_hit = SystemLaunchManager._EXT_NAV_PGREP_VAL
+        if run_probe:
+            try:
+                res = subprocess.run(
+                    ['pgrep', '-f', r'[/]route_runner|[r]os2 launch agv_description (hardware_navigation|navigation_launch)'],
+                    capture_output=True, text=True
+                )
+                pgrep_hit = (res.returncode == 0 and bool(res.stdout.strip()))
+            except Exception:
+                pgrep_hit = False
+            with SystemLaunchManager._EXT_NAV_PGREP_LOCK:
+                SystemLaunchManager._EXT_NAV_PGREP_TS = time.monotonic()
+                SystemLaunchManager._EXT_NAV_PGREP_VAL = pgrep_hit
+        if pgrep_hit:
+            return True
         if 'node' in globals() and globals()['node'] is not None:
             n = globals()['node']
             now = time.time()
@@ -4326,9 +4360,41 @@ async def post_mode(req: ModeSwitchRequest):
         'message': f"Switching bridge to {target_mode.upper()} mode..."
     }
 
+_RESPONSE_CACHE_LOCK = threading.Lock()
+_MAP_IMG_CACHE: Dict[tuple, Tuple[float, str]] = {}
+_LIVE_MAP_IMG_CACHE: Dict[tuple, Tuple[float, Optional[str]]] = {}
+_SAVED_MAPS_CACHE: Dict[str, Any] = {'ts': 0.0, 'key': None, 'data': None}
+
+
+def _invalidate_saved_maps_cache():
+    with _RESPONSE_CACHE_LOCK:
+        _SAVED_MAPS_CACHE['ts'] = 0.0
+        _SAVED_MAPS_CACHE['data'] = None
+
+
+def _handle_teleop_cmd(linear: float, angular: float) -> Tuple[bool, Optional[str]]:
+    """Apply E-STOP check, auto-explore pause on manual takeover, and publish /cmd_vel."""
+    if node is None:
+        return True, None
+    if node._estop_latched and (linear != 0.0 or angular != 0.0):
+        return False, 'E-STOP active. Clear E-STOP before driving.'
+    explore_actively_running = (
+        mapping_mgr.run_explore
+        or (getattr(node, 'is_exploring', False) and not getattr(node, 'is_explore_paused', False))
+    ) and not mapping_mgr.explore_paused
+    if (linear != 0.0 or angular != 0.0) and explore_actively_running:
+        mapping_mgr.pause_auto_explore(ros_node=node)
+        if hasattr(node, 'cancel_nav2_goal'):
+            node.cancel_nav2_goal()
+    node.publish_cmd_vel(linear, angular)
+    return True, None
+
+
 @app.get('/api/status')
 async def get_status():
-    return node.telemetry_snapshot() if node else {'error': 'ROS node not ready'}
+    if node is None:
+        return {'error': 'ROS node not ready'}
+    return await asyncio.to_thread(node.telemetry_snapshot)
 
 @app.get('/api/map/active')
 async def get_active_map():
@@ -4341,6 +4407,7 @@ async def post_active_map(req: SetActiveMapRequest):
         return JSONResponse({'ok': False, 'error': 'ROS node not ready'}, status_code=503)
     try:
         await asyncio.to_thread(node.set_active_map, req.map_name)
+        _invalidate_saved_maps_cache()
         return {'ok': True, 'active_map': node.active_map_name}
     except Exception as e:
         return JSONResponse({'ok': False, 'error': str(e)}, status_code=400)
@@ -4350,26 +4417,35 @@ async def get_map(map_name: Optional[str] = None, clean: bool = False):
     if node is None:
         return JSONResponse({'error': 'ROS node not ready'}, status_code=503)
     target = (map_name or node.active_map_name or 'hospital_map').strip()
-    data = node.get_map_image_b64(target, clean=clean)
+    pose = node.pose or {}
+    cache_key = (
+        target,
+        bool(clean),
+        0 if clean else round(float(pose.get('x', 0.0)), 2),
+        0 if clean else round(float(pose.get('y', 0.0)), 2),
+        0 if clean else round(float(pose.get('yaw', 0.0)), 2),
+        0 if clean else len(node.path_waypoints),
+    )
+    now_m = time.monotonic()
+    with _RESPONSE_CACHE_LOCK:
+        cached = _MAP_IMG_CACHE.get(cache_key)
+        if cached and (now_m - cached[0]) < 1.0:
+            return {'image': cached[1], 'encoding': 'jpeg/base64', 'map_name': target}
+
+    data = await asyncio.to_thread(node.get_map_image_b64, target, clean=clean)
     if data is None:
         return JSONResponse({'error': f'Map image for {target} not found'}, status_code=404)
+    with _RESPONSE_CACHE_LOCK:
+        if len(_MAP_IMG_CACHE) > 24:
+            _MAP_IMG_CACHE.clear()
+        _MAP_IMG_CACHE[cache_key] = (time.monotonic(), data)
     return {'image': data, 'encoding': 'jpeg/base64', 'map_name': target}
 
 @app.post('/api/cmd_vel')
 async def post_cmd_vel(req: CmdVelRequest):
-    if node:
-        if node._estop_latched and (req.linear != 0.0 or req.angular != 0.0):
-            return JSONResponse({'ok': False, 'error': 'E-STOP active. Clear E-STOP before driving.'}, status_code=409)
-        # Seamless manual takeover: Only pause auto-explore when exploration is actively running and not already paused
-        explore_actively_running = (
-            mapping_mgr.run_explore
-            or (getattr(node, 'is_exploring', False) and not getattr(node, 'is_explore_paused', False))
-        ) and not mapping_mgr.explore_paused
-        if (req.linear != 0.0 or req.angular != 0.0) and explore_actively_running:
-            mapping_mgr.pause_auto_explore(ros_node=node)
-            if hasattr(node, 'cancel_nav2_goal'):
-                node.cancel_nav2_goal()
-        node.publish_cmd_vel(req.linear, req.angular)
+    ok, err = _handle_teleop_cmd(req.linear, req.angular)
+    if not ok:
+        return JSONResponse({'ok': False, 'error': err}, status_code=409)
     return {'ok': True}
 
 @app.post('/api/localization/auto')
@@ -4585,7 +4661,28 @@ async def post_explore_stop():
 async def get_mapping_live_map(clean: bool = False):
     if node is None:
         return JSONResponse({'error': 'ROS node not ready'}, status_code=503)
-    b64 = node.get_live_map_image_b64(clean=clean)
+    pose = node.pose or {}
+    cache_key = (
+        bool(clean),
+        round(float(getattr(node, '_last_map_time', 0.0)), 3),
+        0 if clean else round(float(pose.get('x', 0.0)), 2),
+        0 if clean else round(float(pose.get('y', 0.0)), 2),
+        0 if clean else round(float(pose.get('yaw', 0.0)), 2),
+    )
+    now_m = time.monotonic()
+    b64 = None
+    hit = False
+    with _RESPONSE_CACHE_LOCK:
+        cached = _LIVE_MAP_IMG_CACHE.get(cache_key)
+        if cached and (now_m - cached[0]) < 0.6:
+            b64 = cached[1]
+            hit = True
+    if not hit:
+        b64 = await asyncio.to_thread(node.get_live_map_image_b64, clean=clean)
+        with _RESPONSE_CACHE_LOCK:
+            if len(_LIVE_MAP_IMG_CACHE) > 8:
+                _LIVE_MAP_IMG_CACHE.clear()
+            _LIVE_MAP_IMG_CACHE[cache_key] = (time.monotonic(), b64)
     return {
         'has_data': node._has_live_map and b64 is not None,
         'image': b64,
@@ -4599,7 +4696,7 @@ async def get_mapping_live_map(clean: bool = False):
 async def get_mapping_verify():
     if node is None:
         return JSONResponse({'error': 'ROS node not ready'}, status_code=503)
-    verif = node.get_map_verification_data()
+    verif = await asyncio.to_thread(node.get_map_verification_data)
     status = mapping_mgr.get_status(node._has_live_map, node.get_live_map_info(), ros_node=node)
     return {'verification': verif, 'mapping': status}
 
@@ -4615,16 +4712,15 @@ async def post_mapping_save(req: SaveMapRequest = SaveMapRequest()):
         or _default_map_for_mode(AMR_MODE)
     ).strip()
     mapping_mgr.map_name = target_name
-    res = mapping_mgr.save_map(target_name, ros_node=node)
+    res = await asyncio.to_thread(mapping_mgr.save_map, target_name, ros_node=node)
     if res.get('ok') and node:
         node.active_map_name = target_name
+        _invalidate_saved_maps_cache()
     return res
 
-@app.get('/api/mapping/saved_maps')
-async def get_saved_maps():
+def _compute_saved_maps_sync(curr_active: str) -> dict:
     maps = []
     seen_names = set()
-    curr_active = node.active_map_name if node else _default_map_for_mode(AMR_MODE)
     search_dirs = [
         (_HW_MAPS_DIR, 'hardware'),
         (_SIM_MAPS_DIR, 'simulation'),
@@ -4690,6 +4786,26 @@ async def get_saved_maps():
                 'is_active': (name == curr_active)
             })
     return {'maps': maps, 'active_map': curr_active, 'mode': AMR_MODE}
+
+
+@app.get('/api/mapping/saved_maps')
+async def get_saved_maps():
+    curr_active = node.active_map_name if node else _default_map_for_mode(AMR_MODE)
+    cache_key = (curr_active, AMR_MODE)
+    now_m = time.monotonic()
+    with _RESPONSE_CACHE_LOCK:
+        if (
+            _SAVED_MAPS_CACHE['data'] is not None
+            and _SAVED_MAPS_CACHE['key'] == cache_key
+            and (now_m - _SAVED_MAPS_CACHE['ts']) < 3.0
+        ):
+            return _SAVED_MAPS_CACHE['data']
+    res = await asyncio.to_thread(_compute_saved_maps_sync, curr_active)
+    with _RESPONSE_CACHE_LOCK:
+        _SAVED_MAPS_CACHE['ts'] = time.monotonic()
+        _SAVED_MAPS_CACHE['key'] = cache_key
+        _SAVED_MAPS_CACHE['data'] = res
+    return res
 
 @app.post('/api/mapping/graph/extract')
 async def post_extract_graph(req: ExtractGraphRequest = ExtractGraphRequest()):
@@ -4807,6 +4923,7 @@ async def post_extract_graph(req: ExtractGraphRequest = ExtractGraphRequest()):
             'json_path': str(Path(report['json_path']).relative_to(_WORKSPACE_ROOT)),
             'metrics': report['metrics'],
         }
+        _invalidate_saved_maps_cache()
 
         return {'ok': True, 'report': report}
     except Exception as e:
@@ -5236,6 +5353,7 @@ async def post_save_named_places(req: SavePlacesRequest):
     if node and hasattr(node, '_cached_graph') and node.active_map_name == target_name:
         if isinstance(node._cached_graph, dict):
             node._cached_graph['places'] = places_data
+    _invalidate_saved_maps_cache()
 
     return {
         'ok': True,
@@ -5698,7 +5816,17 @@ async def ws_telemetry(websocket: WebSocket):
     try:
         while not _SHUTDOWN_FLAG.is_set():
             try:
-                await asyncio.wait_for(websocket.receive_text(), timeout=0.5)
+                raw_msg = await asyncio.wait_for(websocket.receive_text(), timeout=0.5)
+                if raw_msg:
+                    try:
+                        msg = json.loads(raw_msg)
+                        if isinstance(msg, dict) and msg.get('type') == 'cmd_vel':
+                            _handle_teleop_cmd(
+                                float(msg.get('linear', 0.0)),
+                                float(msg.get('angular', 0.0)),
+                            )
+                    except Exception:
+                        pass
             except asyncio.TimeoutError:
                 continue
         try:
@@ -5722,7 +5850,7 @@ async def _broadcast_loop():
             break
         if not active_ws or node is None:
             continue
-        payload = json.dumps(node.telemetry_snapshot())
+        payload = await asyncio.to_thread(lambda: json.dumps(node.telemetry_snapshot()))
         dead = []
         for ws in list(active_ws):
             try:

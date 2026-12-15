@@ -487,22 +487,26 @@ export default function MappingScreen({
   }, [pose, worldToCanvasPx]);
 
   // Teleop command helper (clamped and E-STOP/fault gated)
-  const sendDrive = useCallback((linear, angular) => {
+  const sendDrive = useCallback((linear, angular, { immediate = false } = {}) => {
     if (isTeleopFaultLocked && (linear !== 0 || angular !== 0)) {
-      bridge.sendCmdVel(0, 0);
+      bridge.sendCmdVel(0, 0, { immediate: true });
       return;
     }
     const maxRev = activeLimits.max_reverse_linear ?? activeLimits.max_linear;
     const clampedLin = Math.max(-maxRev, Math.min(activeLimits.max_linear, Number(linear) || 0));
     const clampedAng = Math.max(-activeLimits.max_angular, Math.min(activeLimits.max_angular, Number(angular) || 0));
-    bridge.sendCmdVel(clampedLin, clampedAng);
+    if (immediate) {
+      bridge.sendCmdVel(clampedLin, clampedAng, { immediate: true });
+    } else {
+      bridge.setTeleopTarget(clampedLin, clampedAng);
+    }
   }, [isTeleopFaultLocked, activeLimits]);
 
   // Immediately zero drive state if E-STOP or motor stall activates
   useEffect(() => {
     if (isTeleopFaultLocked) {
       cmdRef.current = { linear: 0, angular: 0 };
-      bridge.sendCmdVel(0, 0);
+      bridge.sendCmdVel(0, 0, { immediate: true });
     }
   }, [isTeleopFaultLocked]);
 
@@ -701,10 +705,12 @@ export default function MappingScreen({
       const maxRev = limits.max_reverse_linear ?? limits.max_linear;
       const linScale = linearRaw >= 0 ? speedRef.current : Math.min(speedRef.current, maxRev);
 
-      cmdRef.current = {
+      const nextCmd = {
         linear: linearRaw * f * linScale,
         angular: angularRaw * f * angularSpeedRef.current,
       };
+      cmdRef.current = nextCmd;
+      sendDriveRef.current(nextCmd.linear, nextCmd.angular);
     });
 
     manager.on('end', () => {
@@ -723,7 +729,7 @@ export default function MappingScreen({
 
     return () => {
       cmdRef.current = { linear: 0, angular: 0 };
-      sendDriveRef.current(0, 0);
+      sendDriveRef.current(0, 0, { immediate: true });
       manager.destroy();
       clearInterval(cmdTimerRef.current);
     };
@@ -749,7 +755,7 @@ export default function MappingScreen({
     const zeroMotors = () => {
       pressedKeysRef.current.clear();
       cmdRef.current = { linear: 0, angular: 0 };
-      sendDriveRef.current(0, 0);
+      sendDriveRef.current(0, 0, { immediate: true });
     };
 
     const computeDriveFromKeys = () => {
@@ -920,7 +926,7 @@ export default function MappingScreen({
   const handleStopMapping = async () => {
     setIsProcessing(true);
     try {
-      sendDrive(0, 0);
+      sendDrive(0, 0, { immediate: true });
       const res = await bridge.stopMapping({
         stopPi: mode === 'hardware' ? stopPiOnStop : false,
       });
@@ -939,7 +945,7 @@ export default function MappingScreen({
   const handleRedoMapping = async () => {
     setIsProcessing(true);
     try {
-      sendDrive(0, 0);
+      sendDrive(0, 0, { immediate: true });
       const res = await bridge.redoMapping({
         stopPi: mode === 'hardware' ? stopPiOnStop : false,
       });
@@ -963,7 +969,7 @@ export default function MappingScreen({
 
   const handleSafeReturnToDashboard = () => {
     cmdRef.current = { linear: 0, angular: 0 };
-    sendDrive(0, 0);
+    sendDrive(0, 0, { immediate: true });
     if (status === 'MAPPING') {
       const ok = window.confirm('SLAM mapping is still running. Return to Live Dashboard anyway? (Motors will stop.)');
       if (!ok) return;

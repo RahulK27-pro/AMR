@@ -162,7 +162,7 @@ export default function ControlInterlock({
       const scaledAng = Math.abs(angRatio) > 1e-4 ? Math.sign(angRatio) * Math.min(clampedAng, Math.abs(angRatio) * clampedAng) : 0;
       cmdRef.current = { linear: scaledLin, angular: scaledAng };
       if (controlMode === 'manual' && !isTeleopFaultLocked && teleopTarget === 'robot') {
-        bridge.sendCmdVel(scaledLin, scaledAng);
+        bridge.setTeleopTarget(scaledLin, scaledAng);
       }
     }
   };
@@ -240,10 +240,12 @@ export default function ControlInterlock({
       } else {
         const maxLin = isHardware ? hwLinearRef.current : simMaxLinearRef.current * robotSpeedRef.current;
         const maxAng = isHardware ? hwAngularRef.current : simMaxAngularRef.current * robotSpeedRef.current;
-        cmdRef.current = {
+        const nextCmd = {
           linear: linearRaw * f * maxLin,
           angular: angularRaw * f * maxAng,
         };
+        cmdRef.current = nextCmd;
+        bridge.setTeleopTarget(nextCmd.linear, nextCmd.angular);
       }
     });
 
@@ -252,7 +254,7 @@ export default function ControlInterlock({
       if (isObstacle) {
         bridge.sendObstacleCmdVel(0, 0);
       } else if (isRobotManual) {
-        bridge.sendCmdVel(0, 0);
+        bridge.setTeleopTarget(0, 0);
       }
     });
 
@@ -263,7 +265,7 @@ export default function ControlInterlock({
         if (isObstacle) {
           bridge.sendObstacleCmdVel(linear, angular);
         } else if (isRobotManual) {
-          bridge.sendCmdVel(linear, angular);
+          bridge.setTeleopTarget(linear, angular);
         }
       }
     }, 100);
@@ -320,7 +322,7 @@ export default function ControlInterlock({
       } else if (e.key === ' ' || e.key === 'x' || e.key === 'X') {
         cmdRef.current = { linear: 0, angular: 0 };
         if (isObstacle) bridge.sendObstacleCmdVel(0, 0);
-        else bridge.sendCmdVel(0, 0);
+        else bridge.sendCmdVel(0, 0, { immediate: true });
       }
     };
 
@@ -331,7 +333,7 @@ export default function ControlInterlock({
         if (!isHardware && teleopTarget === 'obstacle') {
           bridge.sendObstacleCmdVel(0, 0);
         } else if (controlMode === 'manual' && !isTeleopFaultLocked) {
-          bridge.sendCmdVel(0, 0);
+          bridge.setTeleopTarget(0, 0);
         }
       }
     };
@@ -341,7 +343,7 @@ export default function ControlInterlock({
       if (!isHardware && teleopTarget === 'obstacle') {
         bridge.sendObstacleCmdVel(0, 0);
       } else if (controlMode === 'manual') {
-        bridge.sendCmdVel(0, 0);
+        bridge.sendCmdVel(0, 0, { immediate: true });
       }
     };
 
@@ -379,7 +381,7 @@ export default function ControlInterlock({
       ? (angScale > 0 ? hwAngularRef.current : angScale < 0 ? -hwAngularRef.current : 0)
       : angScale * robotSpeedRef.current;
     cmdRef.current = { linear, angular };
-    bridge.sendCmdVel(linear, angular);
+    bridge.setTeleopTarget(linear, angular);
   };
 
   const stopHoldMove = () => {
@@ -388,7 +390,7 @@ export default function ControlInterlock({
     if (!isHardware && teleopTarget === 'obstacle') {
       bridge.sendObstacleCmdVel(0, 0);
     } else if (controlMode === 'manual') {
-      bridge.sendCmdVel(0, 0);
+      bridge.setTeleopTarget(0, 0);
     }
   };
 
@@ -397,7 +399,7 @@ export default function ControlInterlock({
     if (!isHardware && teleopTarget === 'obstacle') {
       bridge.sendObstacleCmdVel(0, 0);
     } else {
-      bridge.sendCmdVel(0, 0);
+      bridge.sendCmdVel(0, 0, { immediate: true });
     }
   };
 

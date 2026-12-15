@@ -170,6 +170,20 @@ EOF
     $SUDO systemctl enable amr-bridge.service
     $SUDO systemctl restart amr-bridge.service
     ok "amr-bridge.service enabled and started."
+
+    # Allow passwordless auto-restart of amr-bridge.service for sync_to_pi.sh
+    SUDOERS_FILE="/etc/sudoers.d/amr-bridge"
+    SYSCTL_BIN=$(readlink -f "$(command -v systemctl)" 2>/dev/null || echo "/usr/bin/systemctl")
+    SUDOERS_LINE="$PI_USER ALL=(ALL) NOPASSWD: $SYSCTL_BIN restart amr-bridge.service, /bin/systemctl restart amr-bridge.service"
+    info "Configuring passwordless service restart in $SUDOERS_FILE..."
+    if echo "$SUDOERS_LINE" | $SUDO tee "$SUDOERS_FILE" >/dev/null && \
+       $SUDO chmod 0440 "$SUDOERS_FILE" && \
+       $SUDO visudo -cf "$SUDOERS_FILE" >/dev/null 2>&1; then
+        ok "Configured passwordless restart for amr-bridge.service."
+    else
+        $SUDO rm -f "$SUDOERS_FILE" 2>/dev/null || true
+        warn "Could not validate $SUDOERS_FILE — removed to keep sudoers safe."
+    fi
 else
     info "--no-service specified — skipping systemd unit installation."
 fi
