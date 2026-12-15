@@ -4,13 +4,15 @@
 # ==============================================================================
 #
 # Usage:
-#   ./scripts/hardware/sync_to_pi.sh [push|pull|both] [PI_IP] [--no-build]
-#   ./scripts/hardware/sync_to_pi.sh                       # Push src + scripts + maps to Pi (default; rebuilds Pi pkgs if src/ changed)
-#   ./scripts/hardware/sync_to_pi.sh push [PI_IP]          # Same as default
+#   ./scripts/hardware/sync_to_pi.sh [push|pull|both] [PI_IP_OR_HOST] [--no-build] [--no-ui-build] [--no-restart]
+#   ./scripts/hardware/sync_to_pi.sh                       # Push src + scripts + maps + app to Pi (auto-builds UI/ROS if changed)
+#   ./scripts/hardware/sync_to_pi.sh push [PI_IP_OR_HOST]  # Same as default
 #   ./scripts/hardware/sync_to_pi.sh push --no-build       # Push without running remote colcon build
-#   ./scripts/hardware/sync_to_pi.sh pull [PI_IP]          # Pull maps & logs saved on Pi back to laptop
-#   ./scripts/hardware/sync_to_pi.sh both [PI_IP]          # Push first, then pull
-#   ./scripts/hardware/sync_to_pi.sh [PI_IP]               # IP as first arg → push
+#   ./scripts/hardware/sync_to_pi.sh push --no-ui-build    # Skip automatic npm run build for web_dashboard
+#   ./scripts/hardware/sync_to_pi.sh push --no-restart     # Skip restarting amr-bridge.service on Pi
+#   ./scripts/hardware/sync_to_pi.sh pull [PI_IP_OR_HOST]  # Pull maps & logs saved on Pi back to laptop
+#   ./scripts/hardware/sync_to_pi.sh both [PI_IP_OR_HOST]  # Push first, then pull
+#   ./scripts/hardware/sync_to_pi.sh [PI_IP_OR_HOST]       # IP or MagicDNS host as first arg → push
 #
 # Examples:
 #   ./scripts/hardware/sync_to_pi.sh                       # Push to 10.244.248.208
@@ -32,6 +34,8 @@ WS_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # ---------------------------------------------------------------------------
 DIRECTION="push"
 DO_BUILD=true
+DO_UI_BUILD=true
+DO_RESTART=true
 PI_IP="${PI_IP:-${AMR_PI_IP:-10.244.248.208}}"
 PI_USER="${PI_USER:-${AMR_PI_USER:-amr}}"
 PI_DIR="${PI_DIR:-${AMR_PI_DIR:-}}"
@@ -40,6 +44,13 @@ while [ $# -gt 0 ]; do
     case "$1" in
         push|pull|both) DIRECTION="$1"; shift ;;
         --no-build) DO_BUILD=false; shift ;;
+        --no-ui-build) DO_UI_BUILD=false; shift ;;
+        --no-restart) DO_RESTART=false; shift ;;
+        --host)
+            if [ $# -lt 2 ]; then echo "[FAIL] --host requires a value" >&2; exit 1; fi
+            PI_IP="$2"; shift 2 ;;
+        --host=*)
+            PI_IP="${1#--host=}"; shift ;;
         --user)
             if [ $# -lt 2 ]; then echo "[FAIL] --user requires a value" >&2; exit 1; fi
             PI_USER="$2"; shift 2 ;;
@@ -50,10 +61,11 @@ while [ $# -gt 0 ]; do
             PI_DIR="$2"; shift 2 ;;
         --pi-dir=*)
             PI_DIR="${1#--pi-dir=}"; shift ;;
-        [0-9]*.[0-9]*.[0-9]*.[0-9]*)
-            PI_IP="$1"; shift ;;
-        *)
+        --*)
+            echo "[WARN] Ignoring unknown flag: $1" >&2
             shift ;;
+        *)
+            PI_IP="$1"; shift ;;
     esac
 done
 
@@ -195,28 +207,57 @@ do_push() {
     fi
 
     # 5. Bridge server (app/bridge/)
+    BRIDGE_CHANGED=0
     if [ -d "$WS_DIR/app/bridge" ]; then
         info "[5/6] Syncing app/bridge/..."
         ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
             "$PI" "mkdir -p ${PI_DIR_REMOTE}/app/bridge"
-        rsync -avz --delete \
+        BRIDGE_SYNC_OUT=$(rsync -avz --delete --itemize-changes \
             --exclude='__pycache__' --exclude='*.pyc' \
             --exclude='node_modules' --exclude='.venv*' \
             --exclude='build' --exclude='install' --exclude='log' \
-            "$WS_DIR/app/bridge/" "$PI_AMR/app/bridge/"
+            "$WS_DIR/app/bridge/" "$PI_AMR/app/bridge/")
+        echo "$BRIDGE_SYNC_OUT"
+        if echo "$BRIDGE_SYNC_OUT" | grep -qE '^[<>ch.*]'; then
+            BRIDGE_CHANGED=1
+        fi
         ok "app/bridge/ synced."
     else
         warn "[5/6] app/bridge/ not found — skipped."
     fi
 
     # 6. Built Web Dashboard bundle (app/web_dashboard/dist/)
-    if [ -d "$WS_DIR/app/web_dashboard/dist" ]; then
+    UI_DIR="$WS_DIR/app/web_dashboard"
+    if [ "$DO_UI_BUILD" = true ] && [ -f "$UI_DIR/package.json" ]; then
+        UI_NEEDS_BUILD=0
+        if [ ! -f "$UI_DIR/dist/index.html" ]; then
+            UI_NEEDS_BUILD=1
+        elif [ -n "$(find "$UI_DIR/src" "$UI_DIR/index.html" "$UI_DIR/package.json" "$UI_DIR/vite.config.js" -newer "$UI_DIR/dist/index.html" 2>/dev/null | head -n 1)" ]; then
+            UI_NEEDS_BUILD=1
+        fi
+        if [ "$UI_NEEDS_BUILD" -eq 1 ]; then
+            if command -v npm >/dev/null 2>&1 && [ -d "$UI_DIR/node_modules" ]; then
+                info "[6/6] Rebuilding app/web_dashboard/dist/ (UI source changes detected)..."
+                (cd "$UI_DIR" && npm run build)
+                ok "Web dashboard build complete."
+            else
+                warn "[6/6] Web UI changes detected, but npm or node_modules missing in $UI_DIR — skipping auto-build."
+            fi
+        fi
+    fi
+
+    DIST_CHANGED=0
+    if [ -d "$UI_DIR/dist" ]; then
         info "[6/6] Syncing app/web_dashboard/dist/..."
         ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
             "$PI" "mkdir -p ${PI_DIR_REMOTE}/app/web_dashboard/dist"
-        rsync -avz --delete \
+        DIST_SYNC_OUT=$(rsync -avz --delete --itemize-changes \
             --exclude='node_modules' --exclude='.venv*' \
-            "$WS_DIR/app/web_dashboard/dist/" "$PI_AMR/app/web_dashboard/dist/"
+            "$UI_DIR/dist/" "$PI_AMR/app/web_dashboard/dist/")
+        echo "$DIST_SYNC_OUT"
+        if echo "$DIST_SYNC_OUT" | grep -qE '^[<>ch.*]'; then
+            DIST_CHANGED=1
+        fi
         ok "app/web_dashboard/dist/ synced."
     else
         warn "[6/6] app/web_dashboard/dist/ not found — build UI first if serving from Pi."
@@ -243,6 +284,20 @@ do_push() {
         fi
     else
         info "--no-build specified — skipping remote colcon build."
+    fi
+
+    if [ "$DO_RESTART" = true ] && [ $((SRC_CHANGED + BRIDGE_CHANGED + DIST_CHANGED)) -gt 0 ]; then
+        if ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
+                "$PI" "systemctl is-active --quiet amr-bridge.service" &>/dev/null; then
+            info "Restarting amr-bridge.service on Pi..."
+            if ssh -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no \
+                    "$PI" "sudo -n systemctl restart amr-bridge.service" &>/dev/null; then
+                ok "amr-bridge.service restarted on Pi."
+            else
+                warn "amr-bridge.service is active on Pi, but passwordless sudo failed."
+                warn "  Run on Pi: sudo systemctl restart amr-bridge.service"
+            fi
+        fi
     fi
     echo ""
 }

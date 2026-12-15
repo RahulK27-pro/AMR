@@ -44,7 +44,7 @@ export default function StatusBar({
     (motorFault && typeof motorFault === 'object' && motorFault.fault === 'MOTOR_STALL');
   const isEstopActive = Boolean(telemetry?.estop_active) || telemetry?.nav_state === 'ESTOP' || localEstop;
   const hwLink = telemetry?.hardware_link;
-  const isLocalPi = ['127.0.0.1', 'localhost', '::1'].includes((piIp || '').trim());
+  const isLocalPi = Boolean(hwLink?.local_pi) || ['127.0.0.1', 'localhost', '::1'].includes((piIp || '').trim());
 
   const handleEstop = async () => {
     setLocalEstop(true);

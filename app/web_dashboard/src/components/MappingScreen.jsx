@@ -93,7 +93,7 @@ export default function MappingScreen({
   const isEstopActive = Boolean(telemetry?.estop_active) || navState === 'ESTOP';
   const isTeleopFaultLocked = isEstopActive || isMotorStall;
   const isWheelSlip = navState === 'WHEEL_SLIP';
-  const isLocalPi = ['127.0.0.1', 'localhost', '::1'].includes((piIp || '').trim());
+  const isLocalPi = Boolean(hwLink?.local_pi) || ['127.0.0.1', 'localhost', '::1'].includes((piIp || '').trim());
   const externalMappingActive = Boolean(mappingData?.external_running);
   const navStackActive = telemetry?.system_status?.state === 'RUNNING' || Boolean(telemetry?.system_status?.external_running);
 
@@ -1691,8 +1691,8 @@ export default function MappingScreen({
                     </div>
 
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: 10 }}>
-                      <span className={`badge ${piSsh?.ssh_ready ? 'badge--green' : 'badge--gray'}`}>
-                        SSH: {piSsh?.ssh_ready ? 'OK' : 'NO'}
+                      <span className={`badge ${isLocalPi || piSsh?.ssh_ready ? 'badge--green' : 'badge--gray'}`}>
+                        {isLocalPi ? 'Mode: LOCAL' : `SSH: ${piSsh?.ssh_ready ? 'OK' : 'NO'}`}
                       </span>
                       <span className={`badge ${hwLink?.scan_alive ? 'badge--green' : 'badge--gray'}`}>
                         /scan: {hwLink?.scan_alive ? 'OK' : 'WAIT'}

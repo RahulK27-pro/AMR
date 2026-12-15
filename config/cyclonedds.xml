@@ -3,7 +3,7 @@
   <Domain Id="7">
     <General>
       <Interfaces>
-        <NetworkInterface address="172.19.213.140"/>
+        <NetworkInterface address="100.72.147.101"/>
       </Interfaces>
       <AllowMulticast>false</AllowMulticast>
     </General>
@@ -13,7 +13,7 @@
     <Discovery>
       <Peers>
         <Peer Address="127.0.0.1"/>
-        <Peer Address="172.19.213.208"/>
+        <Peer Address="100.94.180.64"/>
       </Peers>
     </Discovery>
   </Domain>

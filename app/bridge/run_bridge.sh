@@ -17,7 +17,7 @@ AMR_PI_IP="${AMR_PI_IP:-10.244.248.208}"
 AMR_BRIDGE_PORT="${AMR_BRIDGE_PORT:-8000}"
 
 _is_ip_or_local() {
-    [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "$1" = "localhost" ] || [ "$1" = "::1" ]
+    [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "$1" = "localhost" ] || [ "$1" = "::1" ] || [ "$1" = "local" ] || [ "$1" = "pi" ]
 }
 
 POSITIONAL_ARGS=()
@@ -71,11 +71,19 @@ ARG2="${POSITIONAL_ARGS[1]:-}"
 
 if [ -n "$ARG1" ] && _is_ip_or_local "$ARG1"; then
     AMR_MODE="hardware"
-    AMR_PI_IP="$ARG1"
+    if [ "$ARG1" = "local" ] || [ "$ARG1" = "pi" ]; then
+        AMR_PI_IP="127.0.0.1"
+    else
+        AMR_PI_IP="$ARG1"
+    fi
 elif [ "$ARG1" = "hardware" ] || [ "$ARG1" = "hw" ]; then
     AMR_MODE="hardware"
     if [ -n "$ARG2" ] && _is_ip_or_local "$ARG2"; then
-        AMR_PI_IP="$ARG2"
+        if [ "$ARG2" = "local" ] || [ "$ARG2" = "pi" ]; then
+            AMR_PI_IP="127.0.0.1"
+        else
+            AMR_PI_IP="$ARG2"
+        fi
     fi
 elif [ "$ARG1" = "sim" ] || [ "$ARG1" = "simulation" ]; then
     AMR_MODE="sim"
@@ -149,11 +157,14 @@ else
     export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
 fi
 
-# Install Python deps if missing (includes websockets for uvicorn WebSocket support & yaml/scipy/cv2)
+# Install Python bridge deps if missing; warn cleanly if ROS/vision packages need install_pi_services.sh
 echo "[bridge] Checking Python dependencies..."
-if ! python3 -c "import fastapi, uvicorn, pydantic, PIL, numpy, websockets, yaml, scipy, cv2" 2>/dev/null; then
+if ! python3 -c "import fastapi, uvicorn, pydantic, PIL, numpy, websockets" 2>/dev/null; then
     pip install --break-system-packages -q -r "$BRIDGE_DIR/requirements.txt" 2>/dev/null || \
     pip install -q -r "$BRIDGE_DIR/requirements.txt"
+fi
+if ! python3 -c "import yaml, scipy, cv2" 2>/dev/null; then
+    echo "[WARN] Optional/ROS Python packages (yaml, scipy, cv2) missing. On Pi 5 run: $WS_ROOT/scripts/hardware/install_pi_services.sh"
 fi
 
 # Gracefully terminate any existing bridge server instances on AMR_BRIDGE_PORT (avoiding orphan leaks)
@@ -186,6 +197,12 @@ echo ""
 echo "[bridge] Starting FastAPI bridge on http://0.0.0.0:$AMR_BRIDGE_PORT (mode=$AMR_MODE)"
 echo "[bridge] WebSocket telemetry: ws://0.0.0.0:$AMR_BRIDGE_PORT/ws/telemetry"
 echo "[bridge] Map endpoint:        http://0.0.0.0:$AMR_BRIDGE_PORT/api/map"
+if [ "$AMR_MODE" = "hardware" ] && { [ "$AMR_PI_IP" = "127.0.0.1" ] || [ "$AMR_PI_IP" = "localhost" ] || [ "$AMR_PI_IP" = "::1" ]; }; then
+    _TS_IP=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+    _LAN_IP=$(hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i !~ /^100\./ && $i !~ /^127\./) {print $i; exit}}' || true)
+    [ -n "$_TS_IP" ] && echo "[bridge] Tailscale URL:       http://$_TS_IP:$AMR_BRIDGE_PORT"
+    [ -n "$_LAN_IP" ] && echo "[bridge] Wi-Fi / LAN URL:     http://$_LAN_IP:$AMR_BRIDGE_PORT"
+fi
 echo ""
 echo "Open web dashboard at:  http://localhost:$AMR_BRIDGE_PORT  (or dev server http://localhost:5173)"
 echo ""

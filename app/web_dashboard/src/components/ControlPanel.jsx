@@ -254,7 +254,7 @@ export default function ControlPanel({
     : isWheelSlip
     ? 'WHEEL SLIP HALT'
     : 'MAP MISMATCH';
-  const isLocalPi = ['127.0.0.1', 'localhost', '::1'].includes((piIp || '').trim());
+  const isLocalPi = Boolean(telemetry?.hardware_link?.local_pi) || ['127.0.0.1', 'localhost', '::1'].includes((piIp || '').trim());
 
   const handleDispatchSelectedPlace = async () => {
     if (isDispatchBlocked) return;
@@ -532,7 +532,7 @@ export default function ControlPanel({
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                     <span className="text-dim" style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                      Pi Bringup (SSH)
+                      {isLocalPi ? 'Local Pi Bringup' : 'Pi Bringup (SSH)'}
                     </span>
                     <div style={{ display: 'flex', gap: 4 }}>
                       {hwLink?.sensors_ready || piSsh?.remote_running ? (
@@ -543,7 +543,7 @@ export default function ControlPanel({
                           disabled={isPiLoading || isSystemLoading}
                           onClick={handleStopPiHardware}
                           style={{ padding: '3px 8px', fontSize: 10, borderColor: '#ef4444', color: '#f87171' }}
-                          title="Stop ./scripts/hardware/start_hardware.sh and Pi hardware nodes cleanly over SSH"
+                          title={isLocalPi ? 'Stop local ./scripts/hardware/start_hardware.sh and Pi hardware nodes cleanly' : 'Stop ./scripts/hardware/start_hardware.sh and Pi hardware nodes cleanly over SSH'}
                         >
                           {isPiLoading ? 'Stopping…' : 'Stop Pi'}
                         </button>
@@ -552,10 +552,10 @@ export default function ControlPanel({
                           id="btn-start-pi-ssh"
                           type="button"
                           className="btn btn--outline"
-                          disabled={isPiLoading || isSystemLoading || piSsh?.state === 'STARTING' || (piSsh && piSsh.ssh_ready === false)}
+                          disabled={isPiLoading || isSystemLoading || piSsh?.state === 'STARTING' || (!isLocalPi && piSsh && piSsh.ssh_ready === false)}
                           onClick={handleStartPiHardware}
                           style={{ padding: '3px 8px', fontSize: 10, borderColor: '#10b981', color: '#34d399' }}
-                          title="Start ./scripts/hardware/start_hardware.sh on Pi in background via SSH"
+                          title={isLocalPi ? 'Start local ./scripts/hardware/start_hardware.sh on Pi in background' : 'Start ./scripts/hardware/start_hardware.sh on Pi in background via SSH'}
                         >
                           {isPiLoading || piSsh?.state === 'STARTING' ? 'Starting…' : 'Start Pi'}
                         </button>
@@ -813,7 +813,9 @@ export default function ControlPanel({
               <div style={{ color: 'var(--text-secondary)', fontSize: 11 }}>
                 {mode === 'hardware'
                   ? autoStartPi
-                    ? '1-Click Launch: SSH-starts ./scripts/hardware/start_hardware.sh on Pi (if needed), then starts AMCL & MPPI.'
+                    ? isLocalPi
+                      ? '1-Click Launch: Starts local ./scripts/hardware/start_hardware.sh (if needed), then starts AMCL & MPPI.'
+                      : '1-Click Launch: SSH-starts ./scripts/hardware/start_hardware.sh on Pi (if needed), then starts AMCL & MPPI.'
                     : 'Launches AMCL, Auto-Localizer & MPPI (assumes ./scripts/hardware/start_hardware.sh is running on Pi).'
                   : 'Launches Gazebo simulation, Route Runner & BT Manager.'}
               </div>

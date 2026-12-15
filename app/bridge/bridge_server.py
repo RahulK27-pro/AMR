@@ -2309,13 +2309,44 @@ def _ensure_pi_sensors_ready(
     if not pi_res.get('ok'):
         return False, pi_res.get('error') or f"Failed to start hardware on Pi {AMR_PI_IP}"
 
-    ok, err = _wait_loop(56, check_pi_health=True)
+    wait_sec = float(os.environ.get('AMR_SENSOR_WAIT_SEC', '40') or '40')
+    wait_iters = max(20, int(round(wait_sec / 0.5)))
+    ok, err = _wait_loop(wait_iters, check_pi_health=True)
     if ok:
         return True, None
-    return False, err or (
-        f"Pi sensors (/scan, /odometry/filtered) not detected from {AMR_PI_IP}. "
-        f"IMU/LiDAR did not publish within timeout — check USB/I2C wiring and Pi logs."
+    if err:
+        return False, err
+
+    now = time.time()
+    scan_ok = bool(n is not None and (now - getattr(n, '_last_scan_rx_time', 0.0)) < 3.0)
+    odom_ok = bool(n is not None and (now - getattr(n, '_last_odom_rx_time', 0.0)) < 3.0)
+    missing_topics = []
+    if not scan_ok:
+        missing_topics.append('/scan')
+    if not odom_ok:
+        missing_topics.append('/odometry/filtered')
+    missing_str = ', '.join(missing_topics) if missing_topics else '/scan, /odometry/filtered'
+
+    log_tail = ''
+    try:
+        logs_res = pi_remote_mgr.get_logs(AMR_PI_IP, lines=15)
+        raw_logs = (logs_res.get('logs') or '').strip()
+        if raw_logs:
+            lines = [ln.strip() for ln in raw_logs.splitlines() if ln.strip()]
+            log_tail = ' | '.join(lines[-4:])
+    except Exception:
+        pass
+
+    base_msg = (
+        f"Missing Pi sensor topic(s): {missing_str} "
+        f"(scan={'OK' if scan_ok else 'NO'}, odom={'OK' if odom_ok else 'NO'}, target={AMR_PI_IP}) "
+        f"after {wait_sec:.0f}s."
     )
+    if log_tail:
+        base_msg += f" Pi log: {log_tail}"
+    else:
+        base_msg += " Check USB/I2C wiring and Pi logs."
+    return False, base_msg
 
 
 class SystemLaunchManager:
@@ -4003,6 +4034,7 @@ class AmrBridgeNode(Node):
             'nav_limits':      HW_NAV_LIMITS if AMR_MODE == 'hardware' else None,
             'hardware_link': {
                 'pi_ip':               AMR_PI_IP,
+                'local_pi':            _is_local_pi(AMR_PI_IP),
                 'scan_alive':          scan_alive,
                 'odom_alive':          odom_alive,
                 'sensors_ready':       scan_alive and odom_alive,
@@ -4242,6 +4274,7 @@ async def get_mode():
         'ok': True,
         'mode': AMR_MODE,
         'pi_ip': AMR_PI_IP,
+        'local_pi': _is_local_pi(AMR_PI_IP),
         'use_sim_time': (AMR_MODE == 'sim'),
         'teleop_limits': HW_TELEOP_LIMITS if AMR_MODE == 'hardware' else SIM_TELEOP_LIMITS,
         'mapping_limits': HW_MAPPING_TELEOP_LIMITS if AMR_MODE == 'hardware' else SIM_TELEOP_LIMITS,
@@ -5730,6 +5763,14 @@ def _cleanup_all_managed_processes():
             mm._cleanup_processes()
     except Exception as e:
         logger.warning(f"[bridge] MappingManager shutdown cleanup error: {e}")
+    try:
+        prm = globals().get('pi_remote_mgr')
+        if prm is not None and _is_local_pi(AMR_PI_IP) and (
+            prm._local_proc is not None or prm.remote_running
+        ):
+            prm.stop_hardware(AMR_PI_IP)
+    except Exception as e:
+        logger.warning(f"[bridge] Local Pi hardware shutdown cleanup error: {e}")
     for proc in list(_SPAWNED_GUI_PROCS):
         if proc and proc.poll() is None:
             try:
