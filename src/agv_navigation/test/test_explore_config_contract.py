@@ -131,17 +131,19 @@ def test_nav2_hardware_explore_params_contract():
     local_cm = cfg["local_costmap"]["local_costmap"]["ros__parameters"]
     assert local_cm["robot_radius"] == pytest.approx(0.145)
     assert local_cm["inflation_layer"]["inflation_radius"] == pytest.approx(0.24)
+    assert local_cm["plugins"] == ["obstacle_layer", "inflation_layer"]
+    assert local_cm["obstacle_layer"]["scan"]["topic"] == "/scan"
+    assert local_cm["obstacle_layer"]["scan"]["obstacle_min_range"] == pytest.approx(0.15)
+    assert local_cm["obstacle_layer"]["scan"]["raytrace_min_range"] == pytest.approx(0.15)
 
     global_cm = cfg["global_costmap"]["global_costmap"]["ros__parameters"]
     assert global_cm["robot_radius"] == pytest.approx(0.145)
     assert global_cm["inflation_layer"]["inflation_radius"] == pytest.approx(0.26)
-    assert global_cm["plugins"] == ["static_layer", "obstacle_layer", "inflation_layer"]
-    assert global_cm["obstacle_layer"]["scan"]["topic"] == "/scan"
-    assert global_cm["obstacle_layer"]["scan"]["obstacle_min_range"] == pytest.approx(0.15)
-    assert global_cm["obstacle_layer"]["scan"]["raytrace_min_range"] == pytest.approx(0.15)
+    assert global_cm["plugins"] == ["static_layer", "inflation_layer"]
+    assert "obstacle_layer" not in global_cm
 
     explore = cfg["explore_node"]["ros__parameters"]
-    assert explore["min_frontier_size"] == pytest.approx(0.45)
+    assert explore["min_frontier_size"] == pytest.approx(0.30)
     assert explore["min_target_distance"] == pytest.approx(0.45)
     assert explore["progress_timeout"] == pytest.approx(25.0)
     assert explore["planner_frequency"] == pytest.approx(0.3)
@@ -157,8 +159,8 @@ def test_lidar_range_min_and_ml_feedforward_consistency():
     assert mapper_cfg["slam_toolbox"]["ros__parameters"]["min_laser_range"] == pytest.approx(0.15)
     assert nav2_cfg["local_costmap"]["local_costmap"]["ros__parameters"]["obstacle_layer"]["scan"]["obstacle_min_range"] == pytest.approx(0.15)
     assert nav2_cfg["local_costmap"]["local_costmap"]["ros__parameters"]["obstacle_layer"]["scan"]["raytrace_min_range"] == pytest.approx(0.15)
-    assert nav2_cfg["global_costmap"]["global_costmap"]["ros__parameters"]["obstacle_layer"]["scan"]["obstacle_min_range"] == pytest.approx(0.15)
-    assert nav2_cfg["global_costmap"]["global_costmap"]["ros__parameters"]["obstacle_layer"]["scan"]["raytrace_min_range"] == pytest.approx(0.15)
+    assert nav2_cfg["global_costmap"]["global_costmap"]["ros__parameters"]["plugins"] == ["static_layer", "inflation_layer"]
+    assert "obstacle_layer" not in nav2_cfg["global_costmap"]["global_costmap"]["ros__parameters"]
 
     with open(HW_BRINGUP_LAUNCH, "r", encoding="utf-8") as fh:
         bringup_src = fh.read()

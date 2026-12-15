@@ -253,7 +253,13 @@ void Explore::makePlan()
   }
 
   // find frontiers
-  auto pose = costmap_client_.getRobotPose();
+  geometry_msgs::msg::Pose pose;
+  if (!costmap_client_.getRobotPose(pose)) {
+    RCLCPP_WARN_THROTTLE(
+        logger_, *this->get_clock(), 2000,
+        "Robot pose TF unavailable; skipping exploration planning cycle.");
+    return;
+  }
 
   // 1. HARD STALL CONSTRAINT:
   // If an active goal is being pursued, verify that the robot is physically progressing towards it.
@@ -281,18 +287,13 @@ void Explore::makePlan()
     }
   }
 
-  // Update robot heading in the frontier search scorer using current TF
-  try {
-    auto tf_stamped = tf_buffer_.lookupTransform(
-        costmap_client_.getGlobalFrameID(), robot_base_frame_, tf2::TimePointZero);
-    // Extract yaw from quaternion
-    auto& q = tf_stamped.transform.rotation;
+  // Update robot heading in the frontier search scorer from validated pose
+  {
+    const auto& q = pose.orientation;
     double siny_cosp = 2.0 * (q.w * q.z + q.x * q.y);
     double cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
     double yaw = std::atan2(siny_cosp, cosy_cosp);
     search_.setRobotHeading(std::cos(yaw), std::sin(yaw));
-  } catch (const tf2::TransformException& ex) {
-    RCLCPP_DEBUG(logger_, "Could not get robot heading for momentum scoring: %s", ex.what());
   }
 
   // get frontiers sorted according to cost
@@ -303,6 +304,12 @@ void Explore::makePlan()
   }
 
   if (frontiers.empty()) {
+    if (goal_active_) {
+      RCLCPP_INFO_THROTTLE(
+          logger_, *this->get_clock(), 5000,
+          "No new frontiers visible while active goal is in progress; letting navigation continue.");
+      return;
+    }
     constexpr int kMaxEmptyFrontiersStreak = 5;
     ++empty_frontiers_streak_;
     if (empty_frontiers_streak_ < kMaxEmptyFrontiersStreak) {
@@ -372,6 +379,14 @@ void Explore::makePlan()
   }
 
   if (frontier == frontiers.end()) {
+    if (goal_active_) {
+      RCLCPP_INFO_THROTTLE(
+          logger_, *this->get_clock(), 5000,
+          "No reachable alternative frontiers while active goal is in progress "
+          "(total=%zu, too_close=%zu, blacklisted=%zu); letting navigation continue.",
+          frontiers.size(), skipped_too_close, skipped_blacklisted);
+      return;
+    }
     RCLCPP_WARN(logger_,
                 "All reachable frontiers traversed/tried out "
                 "(total=%zu, too_close=%zu, blacklisted=%zu), stopping.",

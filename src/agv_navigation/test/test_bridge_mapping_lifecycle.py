@@ -272,13 +272,66 @@ def test_post_cmd_vel_and_explore_status_and_stop_endpoint(monkeypatch, tmp_path
         bridge_node.destroy_node()
 
 
+def test_post_cmd_vel_does_not_pause_after_explore_complete_and_routes_to_mux(monkeypatch, tmp_path):
+    bs = _import_bridge()
+    bridge_node = bs.AmrBridgeNode(use_sim_time=False)
+    try:
+        mm = bs.MappingManager(tmp_path)
+        mm.state = "MAPPING"
+        mm.run_explore = True
+        mm.explore_paused = False
+        fake_explore = MagicMock()
+        fake_explore.poll.return_value = None
+        mm.explore_proc = fake_explore
+
+        monkeypatch.setattr(bs, "AMR_MODE", "hardware")
+        monkeypatch.setattr(bs, "mapping_mgr", mm)
+        monkeypatch.setattr(bs, "node", bridge_node)
+
+        # Simulate explore_lite finishing (EXPLORATION_COMPLETE) while explore stack stays alive
+        bridge_node._explore_status_cb(SimpleNamespace(status="exploration_complete"))
+        assert mm.run_explore is False
+        assert mm.explore_paused is False
+        assert bridge_node.is_exploring is False
+        assert bridge_node.is_explore_paused is False
+        assert mm.is_explore_stack_running() is True
+
+        pause_calls = []
+        cancel_calls = []
+        mux_msgs = []
+        cmd_msgs = []
+        orig_pause = mm.pause_auto_explore
+        monkeypatch.setattr(mm, "pause_auto_explore", lambda **kw: (pause_calls.append(1), orig_pause(**kw))[1])
+        monkeypatch.setattr(bridge_node, "cancel_nav2_goal", lambda: cancel_calls.append(1) or True)
+        monkeypatch.setattr(bridge_node.teleop_mux_pub, "publish", lambda msg: mux_msgs.append(msg))
+        monkeypatch.setattr(bridge_node.cmd_pub, "publish", lambda msg: cmd_msgs.append(msg))
+
+        asyncio.run(bs.post_cmd_vel(bs.CmdVelRequest(linear=0.12, angular=0.05)))
+        assert pause_calls == []
+        assert cancel_calls == []
+        assert mm.explore_paused is False
+        assert bridge_node.is_explore_paused is False
+        assert len(mux_msgs) == 1
+        assert len(cmd_msgs) == 0
+        assert mux_msgs[0].linear.x == pytest.approx(0.12)
+        assert mux_msgs[0].angular.z == pytest.approx(0.05)
+    finally:
+        bridge_node._tf_listener = None
+        bridge_node._tf_buffer = None
+        bridge_node.destroy_node()
+
+
 def test_pi_remote_manager_clock_skew_warning_logic(monkeypatch):
     bs = _import_bridge()
     mgr = bs.PiRemoteManager(pi_user="amr", pi_dir="~/AMR/AMR-main")
 
-    # Skew > 50 ms after sync -> warning set, clock_synced False
+    # 1. Skew > 50 ms across 3 retries -> tracks best skew, warning set, clock_synced False
     monkeypatch.setattr(mgr, "_is_local_pi", lambda ip: False)
-    offsets = iter([(120.0, 4.0), (85.0, 4.0)])
+    offsets = iter([
+        (120.0, 4.0), (95.0, 4.0),
+        (95.0, 4.0), (85.0, 4.0),
+        (85.0, 4.0), (90.0, 4.0),
+    ])
     monkeypatch.setattr(mgr, "_measure_clock_offset_ms", lambda ip: next(offsets))
     ssh_cmds = []
 
@@ -288,20 +341,104 @@ def test_pi_remote_manager_clock_skew_warning_logic(monkeypatch):
 
     monkeypatch.setattr(mgr, "_run_ssh", _fake_ssh)
 
-    ok_high = mgr.sync_clock("10.0.0.2", max_skew_ms=50.0)
+    ok_high = mgr.sync_clock("10.0.0.2", max_skew_ms=50.0, max_attempts=3)
     assert ok_high is False
-    assert any("date -u -s" in c and "@" in c for c in ssh_cmds)
+    date_cmds = [c for c in ssh_cmds if "date -u -s" in c and "@" in c]
+    assert len(date_cmds) == 3
     assert mgr.last_clock_skew_ms == pytest.approx(85.0)
     assert mgr.clock_sync_warning is not None
     assert "85.0 ms" in mgr.clock_sync_warning
 
-    # Skew <= 50 ms -> clock_synced True, warning cleared
-    offsets_ok = iter([(12.0, 4.0), (8.5, 4.0)])
-    monkeypatch.setattr(mgr, "_measure_clock_offset_ms", lambda ip: next(offsets_ok))
-    ok_low = mgr.sync_clock("10.0.0.2", max_skew_ms=50.0)
-    assert ok_low is True
+    # 2. Retries and exits early on attempt 2 when skew drops <= 50 ms
+    ssh_cmds.clear()
+    offsets_retry_ok = iter([
+        (140.0, 4.0), (75.0, 4.0),
+        (75.0, 4.0), (22.0, 4.0),
+    ])
+    monkeypatch.setattr(mgr, "_measure_clock_offset_ms", lambda ip: next(offsets_retry_ok))
+    ok_retry = mgr.sync_clock("10.0.0.2", max_skew_ms=50.0, max_attempts=3)
+    assert ok_retry is True
+    assert len([c for c in ssh_cmds if "date -u -s" in c]) == 2
+    assert mgr.last_clock_skew_ms == pytest.approx(22.0)
+    assert mgr.clock_sync_warning is None
+
+    # 3. Fallback to chronyc -a makestep when sudo -n date fails
+    ssh_cmds.clear()
+    offsets_chrony = iter([(90.0, 4.0), (8.5, 4.0)])
+    monkeypatch.setattr(mgr, "_measure_clock_offset_ms", lambda ip: next(offsets_chrony))
+
+    def _fake_ssh_chrony(ip, cmd, timeout=5.0):
+        ssh_cmds.append(cmd)
+        if "date -u -s" in cmd:
+            return SimpleNamespace(returncode=1, stdout="", stderr="sudo: a password is required")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(mgr, "_run_ssh", _fake_ssh_chrony)
+    ok_chrony = mgr.sync_clock("10.0.0.2", max_skew_ms=50.0, max_attempts=3)
+    assert ok_chrony is True
+    assert any("chronyc -a makestep" in c for c in ssh_cmds)
     assert mgr.last_clock_skew_ms == pytest.approx(8.5)
     assert mgr.clock_sync_warning is None
+
+
+def test_hardware_mapping_clock_skew_503_guard_and_warning_proceed(monkeypatch, tmp_path):
+    bs = _import_bridge()
+    mm = bs.MappingManager(tmp_path)
+
+    fake_pi_mgr = SimpleNamespace(
+        clear_remote_slam_tf=lambda ip: True,
+        sync_clock=lambda ip: False,
+        last_clock_skew_ms=750.0,
+        clock_skew_ms=750.0,
+        clock_sync_warning="Pi-to-Laptop clock skew +750.0 ms exceeds 50 ms",
+    )
+    monkeypatch.setattr(bs, "_ensure_pi_sensors_ready", lambda **kw: (True, None))
+    monkeypatch.setattr(bs, "pi_remote_mgr", fake_pi_mgr)
+    monkeypatch.setattr(bs, "_configure_dds_environment", lambda *a, **kw: None)
+    monkeypatch.setattr(bs.time, "sleep", lambda s: None)
+
+    popen_calls = []
+
+    class _FakeProc:
+        pid = 99999
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(bs.subprocess, "Popen", lambda *a, **kw: (popen_calls.append(1), _FakeProc())[1])
+    monkeypatch.setattr(bs.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr=""))
+
+    # 1. |skew| > 500 ms without AMR_ALLOW_CLOCK_SKEW=1 -> 503 failure, Popen never called
+    monkeypatch.delenv("AMR_ALLOW_CLOCK_SKEW", raising=False)
+    res_fail = mm._start_hardware_mapping_locked(run_explore=True, use_rviz=False, auto_start_pi=False)
+    assert res_fail["ok"] is False
+    assert res_fail["status_code"] == 503
+    assert mm.state == "ERROR"
+    assert mm.error_msg is not None and "750.0 ms" in mm.error_msg
+    assert mm.stage_text == mm.error_msg
+    assert popen_calls == []
+
+    # 2. |skew| > 500 ms WITH AMR_ALLOW_CLOCK_SKEW=1 -> allowed with warning
+    monkeypatch.setenv("AMR_ALLOW_CLOCK_SKEW", "1")
+    mm.state = "MAPPING"
+    mm.error_msg = None
+    res_override = mm._start_hardware_mapping_locked(run_explore=True, use_rviz=False, auto_start_pi=False)
+    assert res_override["ok"] is True
+    assert len(popen_calls) == 1
+    assert "[WARN]" in (mm.stage_text or "")
+
+    # 3. 50 < |skew| <= 500 ms -> allowed to proceed with visible [WARN] in stage_text
+    monkeypatch.delenv("AMR_ALLOW_CLOCK_SKEW", raising=False)
+    popen_calls.clear()
+    fake_pi_mgr.last_clock_skew_ms = 120.0
+    fake_pi_mgr.clock_skew_ms = 120.0
+    fake_pi_mgr.clock_sync_warning = "Pi-to-Laptop clock skew +120.0 ms exceeds 50 ms"
+    mm.state = "MAPPING"
+    mm.error_msg = None
+    res_warn = mm._start_hardware_mapping_locked(run_explore=False, use_rviz=False, auto_start_pi=False)
+    assert res_warn["ok"] is True
+    assert len(popen_calls) == 1
+    assert "[WARN]" in (mm.stage_text or "")
+    assert "120.0 ms" in (mm.stage_text or "")
 
 
 def test_write_cyclonedds_xml_includes_multicast_false_and_rcvbuf(tmp_path):

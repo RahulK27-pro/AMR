@@ -958,12 +958,26 @@ class MappingManager:
         pi_remote_mgr.clear_remote_slam_tf(AMR_PI_IP)
         clock_ok = pi_remote_mgr.sync_clock(AMR_PI_IP)
         skew_ms = getattr(pi_remote_mgr, 'last_clock_skew_ms', getattr(pi_remote_mgr, 'clock_skew_ms', None))
+        allow_skew = os.environ.get('AMR_ALLOW_CLOCK_SKEW', '0') == '1'
+        if not clock_ok and (skew_ms is None or abs(skew_ms) > 500.0) and not allow_skew:
+            err_detail = getattr(pi_remote_mgr, 'clock_sync_warning', None) or (
+                f"Fatal Pi-to-Laptop clock skew ({skew_ms} ms) > 500 ms against Pi ({AMR_PI_IP}); "
+                f"refusing to start SLAM/Nav2 (set AMR_ALLOW_CLOCK_SKEW=1 to override)."
+            )
+            self.state = 'ERROR'
+            self.error_msg = err_detail
+            self.stage_text = err_detail
+            logger.error(f"[MappingManager] {err_detail}")
+            return {'ok': False, 'status_code': 503, 'error': err_detail}
+
+        clock_warn_text: Optional[str] = None
         if not clock_ok or (skew_ms is not None and abs(skew_ms) > 50.0):
             warn_detail = getattr(pi_remote_mgr, 'clock_sync_warning', None) or (
                 f"Clock sync failed or residual skew {skew_ms} ms > 50 ms against Pi ({AMR_PI_IP})"
             )
-            logger.error(f"[ERROR] [MappingManager] [WARN] Pi clock sync warning: {warn_detail}")
-            self.stage_text = f"[WARN] {warn_detail}"
+            logger.warning(f"[MappingManager] [WARN] Pi clock sync warning: {warn_detail}")
+            clock_warn_text = f"[WARN] {warn_detail}"
+            self.stage_text = clock_warn_text
         for pat in ['amcl', 'map_server', 'lifecycle_manager_localization', 'static_transform_publisher.*map.*odom']:
             try:
                 subprocess.run(['pkill', '-f', pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1026,11 +1040,12 @@ class MappingManager:
                 self.stage_text = self.error_msg
                 return {'ok': False, 'status_code': 500, 'error': self.error_msg}
 
-            self.stage_text = (
+            base_stage = (
                 "Hardware SLAM + speed-capped Auto-Explore active"
                 if run_explore
                 else "Hardware SLAM Toolbox active (drive slowly via Teleop)"
             )
+            self.stage_text = f"{clock_warn_text} | {base_stage}" if clock_warn_text else base_stage
             return {'ok': True}
         except Exception as e:
             self.state = 'ERROR'
@@ -1762,7 +1777,7 @@ class PiRemoteManager:
         except Exception:
             return None
 
-    def sync_clock(self, pi_ip: Optional[str] = None, max_skew_ms: float = 50.0) -> bool:
+    def sync_clock(self, pi_ip: Optional[str] = None, max_skew_ms: float = 50.0, max_attempts: int = 3) -> bool:
         target_ip = (pi_ip or AMR_PI_IP).strip()
         if self._is_local_pi(target_ip):
             with self.lock:
@@ -1773,22 +1788,56 @@ class PiRemoteManager:
                 self.clock_sync_at = time.time()
             return True
         try:
-            pre = self._measure_clock_offset_ms(target_ip)
-            half_rtt_s = (pre[1] / 2000.0) if pre is not None else 0.0
-            epoch_str = f"{time.time() + half_rtt_s:.6f}"
-            res = self._run_ssh(target_ip, f"sudo -n date -u -s '@{epoch_str}'", timeout=3.5)
-            set_ok = (res.returncode == 0)
+            attempts = max(1, int(max_attempts))
+            best_skew: Optional[float] = None
+            best_set_ok = False
+            ok = False
 
-            post = self._measure_clock_offset_ms(target_ip)
-            measured_skew = post[0] if post is not None else (0.0 if set_ok else (pre[0] if pre is not None else None))
-            within_tol = (measured_skew is not None and abs(measured_skew) <= max_skew_ms)
-            ok = within_tol if measured_skew is not None else set_ok
+            for attempt in range(attempts):
+                pre = self._measure_clock_offset_ms(target_ip)
+                half_rtt_s = (pre[1] / 2000.0) if pre is not None else 0.0
+                epoch_str = f"{time.time() + half_rtt_s:.6f}"
+                res = self._run_ssh(target_ip, f"sudo -n date -u -s '@{epoch_str}'", timeout=3.5)
+                set_ok = (res.returncode == 0)
+                if not set_ok:
+                    chrony_res = self._run_ssh(
+                        target_ip,
+                        "command -v chronyc >/dev/null 2>&1 && (chronyc -a makestep || sudo -n chronyc -a makestep)",
+                        timeout=4.0,
+                    )
+                    if chrony_res.returncode == 0:
+                        set_ok = True
+
+                post = self._measure_clock_offset_ms(target_ip)
+                measured_skew = post[0] if post is not None else (0.0 if set_ok else (pre[0] if pre is not None else None))
+                if measured_skew is not None and (best_skew is None or abs(measured_skew) < abs(best_skew)):
+                    best_skew = measured_skew
+                    best_set_ok = set_ok
+                elif best_skew is None and set_ok:
+                    best_set_ok = True
+
+                if measured_skew is not None and abs(measured_skew) <= max_skew_ms:
+                    best_skew = measured_skew
+                    best_set_ok = set_ok
+                    ok = True
+                    break
+
+                if attempt < attempts - 1:
+                    is_unmocked = (
+                        getattr(self._run_ssh, '__func__', None) is PiRemoteManager._run_ssh
+                        and getattr(self._measure_clock_offset_ms, '__func__', None) is PiRemoteManager._measure_clock_offset_ms
+                    )
+                    if is_unmocked:
+                        time.sleep(0.15)
+
+            if not ok:
+                ok = (abs(best_skew) <= max_skew_ms) if best_skew is not None else best_set_ok
 
             warn_msg: Optional[str] = None
-            if measured_skew is not None and abs(measured_skew) > max_skew_ms:
+            if not ok and best_skew is not None and abs(best_skew) > max_skew_ms:
                 warn_msg = (
-                    f"Pi-to-Laptop clock skew {measured_skew:+.1f} ms exceeds {max_skew_ms:.0f} ms "
-                    f"(set_ok={set_ok}); AMCL/TF scan drops possible. "
+                    f"Pi-to-Laptop clock skew {best_skew:+.1f} ms exceeds {max_skew_ms:.0f} ms "
+                    f"(set_ok={best_set_ok}); AMCL/TF scan drops possible. "
                     f"On Pi run: sudo date -u -s '@{time.time():.3f}' (WSL2 host: sudo hwclock -s)."
                 )
                 logger.warning(f"[PiRemoteManager] {warn_msg}")
@@ -1801,8 +1850,8 @@ class PiRemoteManager:
 
             with self.lock:
                 self.clock_synced = ok
-                self.clock_skew_ms = measured_skew
-                self.last_clock_skew_ms = measured_skew
+                self.clock_skew_ms = best_skew
+                self.last_clock_skew_ms = best_skew
                 self.clock_sync_warning = warn_msg
                 if ok:
                     self.clock_sync_at = time.time()
@@ -4278,10 +4327,12 @@ async def post_cmd_vel(req: CmdVelRequest):
     if node:
         if node._estop_latched and (req.linear != 0.0 or req.angular != 0.0):
             return JSONResponse({'ok': False, 'error': 'E-STOP active. Clear E-STOP before driving.'}, status_code=409)
-        # Seamless manual takeover: If user drives manually with non-zero command, pause auto-explore and cancel Nav2 goal
-        if (req.linear != 0.0 or req.angular != 0.0) and (
-            mapping_mgr.run_explore or mapping_mgr.is_explore_stack_running()
-        ):
+        # Seamless manual takeover: Only pause auto-explore when exploration is actively running and not already paused
+        explore_actively_running = (
+            mapping_mgr.run_explore
+            or (getattr(node, 'is_exploring', False) and not getattr(node, 'is_explore_paused', False))
+        ) and not mapping_mgr.explore_paused
+        if (req.linear != 0.0 or req.angular != 0.0) and explore_actively_running:
             mapping_mgr.pause_auto_explore(ros_node=node)
             if hasattr(node, 'cancel_nav2_goal'):
                 node.cancel_nav2_goal()

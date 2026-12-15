@@ -66,6 +66,13 @@ public:
   Costmap2DClient(rclcpp::Node& node, const tf2_ros::Buffer* tf_listener);
   /**
    * @brief Get the pose of the robot in the global frame of the costmap
+   * @param pose_out Populated with the robot pose when a valid transform exists
+   * @return true if a valid transform was obtained, false otherwise
+   */
+  bool getRobotPose(geometry_msgs::msg::Pose& pose_out) const;
+
+  /**
+   * @brief Get the pose of the robot in the global frame of the costmap
    * @return pose of the robot in the global frame of the costmap
    */
   geometry_msgs::msg::Pose getRobotPose() const;

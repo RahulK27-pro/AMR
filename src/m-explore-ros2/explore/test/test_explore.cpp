@@ -36,6 +36,7 @@
 
 #include <gtest/gtest.h>
 #include <geometry_msgs/msg/point.hpp>
+#include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/quaternion.hpp>
 #include <algorithm>
 #include <cmath>
@@ -128,6 +129,60 @@ inline static double local_priority_ramp(double distance_m, double local_radius)
   return kLocalPriorityWeight * (1.0 - (distance_m / local_radius));
 }
 
+enum class EmptyFrontierAction
+{
+  kContinueActiveGoal,
+  kWaitForMapUpdate,
+  kStopComplete,
+};
+
+inline static EmptyFrontierAction evaluate_empty_frontiers(
+    bool goal_active,
+    int& empty_frontiers_streak)
+{
+  if (goal_active) {
+    return EmptyFrontierAction::kContinueActiveGoal;
+  }
+  constexpr int kMaxEmptyFrontiersStreak = 5;
+  ++empty_frontiers_streak;
+  if (empty_frontiers_streak < kMaxEmptyFrontiersStreak) {
+    return EmptyFrontierAction::kWaitForMapUpdate;
+  }
+  return EmptyFrontierAction::kStopComplete;
+}
+
+enum class TfLookupOutcome
+{
+  kExactOk,
+  kLookupError,
+  kConnectivityError,
+  kExtrapolationError,
+};
+
+inline static bool try_resolve_robot_pose(
+    TfLookupOutcome exact_outcome,
+    const geometry_msgs::msg::Pose& exact_pose,
+    bool latest_tf_available,
+    double latest_tf_skew_sec,
+    double transform_tolerance_sec,
+    const geometry_msgs::msg::Pose& latest_pose,
+    geometry_msgs::msg::Pose& pose_out)
+{
+  if (exact_outcome == TfLookupOutcome::kExactOk) {
+    pose_out = exact_pose;
+    return true;
+  }
+  if (exact_outcome != TfLookupOutcome::kExtrapolationError || !latest_tf_available) {
+    return false;
+  }
+  const double max_age_sec = std::max(1.5, transform_tolerance_sec * 2.0);
+  if (std::abs(latest_tf_skew_sec) <= max_age_sec) {
+    pose_out = latest_pose;
+    return true;
+  }
+  return false;
+}
+
 TEST(Explore, testSameGoal)
 {
     geometry_msgs::msg::Point goal1;
@@ -216,6 +271,79 @@ TEST(Explore, testSmoothLocalPriorityRamp)
     double just_outside = local_priority_ramp(3.01, kLocalRadius);
     EXPECT_LT(std::abs(just_inside - just_outside), 0.1);
     EXPECT_GT(local_priority_ramp(0.5, kLocalRadius), local_priority_ramp(2.0, kLocalRadius));
+}
+
+TEST(Explore, testEmptyFrontierGuardPreservesActiveGoal)
+{
+    int streak = 0;
+
+    // While a navigation goal is active, repeated empty frontier scans must not
+    // increment empty_frontiers_streak_ or trigger exploration stop.
+    for (int cycle = 0; cycle < 10; ++cycle) {
+      EXPECT_EQ(evaluate_empty_frontiers(/*goal_active=*/true, streak),
+                EmptyFrontierAction::kContinueActiveGoal);
+      EXPECT_EQ(streak, 0);
+    }
+
+    // Once idle (goal_active == false), cycles 1..4 wait for map updates,
+    // and cycle 5 stops exploration cleanly.
+    for (int cycle = 1; cycle <= 4; ++cycle) {
+      EXPECT_EQ(evaluate_empty_frontiers(/*goal_active=*/false, streak),
+                EmptyFrontierAction::kWaitForMapUpdate);
+      EXPECT_EQ(streak, cycle);
+    }
+    EXPECT_EQ(evaluate_empty_frontiers(/*goal_active=*/false, streak),
+              EmptyFrontierAction::kStopComplete);
+    EXPECT_EQ(streak, 5);
+}
+
+TEST(Explore, testGetRobotPoseRejectsUnavailableAndStaleTf)
+{
+    geometry_msgs::msg::Pose exact_pose;
+    exact_pose.position.x = 2.5;
+    exact_pose.position.y = -1.25;
+    exact_pose.orientation.w = 1.0;
+
+    geometry_msgs::msg::Pose latest_pose;
+    latest_pose.position.x = 1.75;
+    latest_pose.position.y = 0.85;
+    latest_pose.orientation.w = 1.0;
+
+    geometry_msgs::msg::Pose sentinel_pose;
+    sentinel_pose.position.x = 99.0;
+    sentinel_pose.position.y = 99.0;
+    sentinel_pose.orientation.w = 1.0;
+
+    // TF Lookup / Connectivity errors must return false and never overwrite with (0,0,0).
+    geometry_msgs::msg::Pose pose_out = sentinel_pose;
+    EXPECT_FALSE(try_resolve_robot_pose(
+        TfLookupOutcome::kLookupError, exact_pose, false, 0.0, 0.3, latest_pose, pose_out));
+    EXPECT_DOUBLE_EQ(pose_out.position.x, 99.0);
+    EXPECT_DOUBLE_EQ(pose_out.position.y, 99.0);
+
+    EXPECT_FALSE(try_resolve_robot_pose(
+        TfLookupOutcome::kConnectivityError, exact_pose, true, 0.1, 0.3, latest_pose, pose_out));
+    EXPECT_DOUBLE_EQ(pose_out.position.x, 99.0);
+
+    // Exact TF success populates pose_out.
+    EXPECT_TRUE(try_resolve_robot_pose(
+        TfLookupOutcome::kExactOk, exact_pose, false, 0.0, 0.3, latest_pose, pose_out));
+    EXPECT_DOUBLE_EQ(pose_out.position.x, 2.5);
+    EXPECT_DOUBLE_EQ(pose_out.position.y, -1.25);
+
+    // Extrapolation with fresh latest TF (within max(1.5, 2 * 0.3) = 1.5s) succeeds.
+    pose_out = sentinel_pose;
+    EXPECT_TRUE(try_resolve_robot_pose(
+        TfLookupOutcome::kExtrapolationError, exact_pose, true, 0.45, 0.3, latest_pose, pose_out));
+    EXPECT_DOUBLE_EQ(pose_out.position.x, 1.75);
+    EXPECT_DOUBLE_EQ(pose_out.position.y, 0.85);
+
+    // Extrapolation with stale latest TF (> 1.5s) returns false without (0,0,0) fallback.
+    pose_out = sentinel_pose;
+    EXPECT_FALSE(try_resolve_robot_pose(
+        TfLookupOutcome::kExtrapolationError, exact_pose, true, 1.6, 0.3, latest_pose, pose_out));
+    EXPECT_DOUBLE_EQ(pose_out.position.x, 99.0);
+    EXPECT_DOUBLE_EQ(pose_out.position.y, 99.0);
 }
 
 int main(int argc, char** argv)

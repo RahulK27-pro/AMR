@@ -38,6 +38,8 @@
 #include <explore/costmap_client.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cmath>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -219,42 +221,81 @@ void Costmap2DClient::updatePartialMap(
   }
 }
 
-geometry_msgs::msg::Pose Costmap2DClient::getRobotPose() const
+bool Costmap2DClient::getRobotPose(geometry_msgs::msg::Pose& pose_out) const
 {
+  auto& clk = *node_.get_clock();
+  if (!tf_) {
+    RCLCPP_ERROR_THROTTLE(node_.get_logger(), clk, 1000,
+                          "TF buffer is null; cannot look up robot pose.");
+    return false;
+  }
+
   geometry_msgs::msg::PoseStamped robot_pose;
-  geometry_msgs::msg::Pose empty_pose;
   robot_pose.header.frame_id = robot_base_frame_;
   robot_pose.header.stamp = node_.now();
-
-  auto& clk = *node_.get_clock();
+  robot_pose.pose.orientation.w = 1.0;
 
   // get the global pose of the robot
   try {
     robot_pose = tf_->transform(robot_pose, global_frame_,
                                 tf2::durationFromSec(transform_tolerance_));
-  } catch (tf2::LookupException& ex) {
+    pose_out = robot_pose.pose;
+    return true;
+  } catch (const tf2::LookupException& ex) {
     RCLCPP_ERROR_THROTTLE(node_.get_logger(), clk, 1000,
                           "No Transform available Error looking up robot pose: "
                           "%s\n",
                           ex.what());
-    return empty_pose;
-  } catch (tf2::ConnectivityException& ex) {
+    return false;
+  } catch (const tf2::ConnectivityException& ex) {
     RCLCPP_ERROR_THROTTLE(node_.get_logger(), clk, 1000,
                           "Connectivity Error looking up robot pose: %s\n",
                           ex.what());
-    return empty_pose;
-  } catch (tf2::ExtrapolationException& ex) {
-    RCLCPP_ERROR_THROTTLE(node_.get_logger(), clk, 1000,
-                          "Extrapolation Error looking up robot pose: %s\n",
-                          ex.what());
-    return empty_pose;
-  } catch (tf2::TransformException& ex) {
+    return false;
+  } catch (const tf2::ExtrapolationException& ex) {
+    try {
+      auto tf_stamped = tf_->lookupTransform(
+          global_frame_, robot_base_frame_, tf2::TimePointZero);
+      rclcpp::Time tf_stamp(tf_stamped.header.stamp, clk.get_clock_type());
+      const double max_age_sec = std::max(1.5, transform_tolerance_ * 2.0);
+      const double skew_sec = std::abs((node_.now() - tf_stamp).seconds());
+      if (skew_sec <= max_age_sec) {
+        geometry_msgs::msg::PoseStamped out_pose;
+        tf2::doTransform(robot_pose, out_pose, tf_stamped);
+        pose_out = out_pose.pose;
+        RCLCPP_WARN_THROTTLE(
+            node_.get_logger(), clk, 2000,
+            "TF extrapolation looking up robot pose (%s); using latest TF "
+            "transform (skew=%.3fs <= %.3fs).",
+            ex.what(), skew_sec, max_age_sec);
+        return true;
+      }
+      RCLCPP_ERROR_THROTTLE(
+          node_.get_logger(), clk, 1000,
+          "Extrapolation Error looking up robot pose and latest TF is stale "
+          "(skew=%.3fs > %.3fs): %s\n",
+          skew_sec, max_age_sec, ex.what());
+      return false;
+    } catch (const tf2::TransformException& fallback_ex) {
+      RCLCPP_ERROR_THROTTLE(
+          node_.get_logger(), clk, 1000,
+          "Extrapolation Error looking up robot pose (latest TF lookup failed: "
+          "%s): %s\n",
+          fallback_ex.what(), ex.what());
+      return false;
+    }
+  } catch (const tf2::TransformException& ex) {
     RCLCPP_ERROR_THROTTLE(node_.get_logger(), clk, 1000, "Other error: %s\n",
                           ex.what());
-    return empty_pose;
+    return false;
   }
+}
 
-  return robot_pose.pose;
+geometry_msgs::msg::Pose Costmap2DClient::getRobotPose() const
+{
+  geometry_msgs::msg::Pose pose;
+  getRobotPose(pose);
+  return pose;
 }
 
 std::array<unsigned char, 256> init_translation_table()
