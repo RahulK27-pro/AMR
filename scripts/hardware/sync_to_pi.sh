@@ -108,7 +108,7 @@ fi
 if [ "$PI_DIR" = "~" ]; then
     PI_DIR_REMOTE='$HOME'
 elif [[ "$PI_DIR" == "~/"* ]]; then
-    PI_DIR_REMOTE="\$HOME/${PI_DIR#~/}"
+    PI_DIR_REMOTE="\$HOME/${PI_DIR#"~/"}"
 else
     PI_DIR_REMOTE="$PI_DIR"
 fi
@@ -236,12 +236,17 @@ do_push() {
             UI_NEEDS_BUILD=1
         fi
         if [ "$UI_NEEDS_BUILD" -eq 1 ]; then
-            if command -v npm >/dev/null 2>&1 && [ -d "$UI_DIR/node_modules" ]; then
+            NPM_BIN=$(command -v npm 2>/dev/null || true)
+            if [ -x "$UI_DIR/node_modules/.bin/vite" ] && command -v node >/dev/null 2>&1; then
+                info "[6/6] Rebuilding app/web_dashboard/dist/ via vite (UI source changes detected)..."
+                (cd "$UI_DIR" && ./node_modules/.bin/vite build)
+                ok "Web dashboard build complete."
+            elif [ -n "$NPM_BIN" ] && [[ "$NPM_BIN" != /mnt/* ]] && [ -d "$UI_DIR/node_modules" ]; then
                 info "[6/6] Rebuilding app/web_dashboard/dist/ (UI source changes detected)..."
-                (cd "$UI_DIR" && npm run build)
+                (cd "$UI_DIR" && "$NPM_BIN" run build)
                 ok "Web dashboard build complete."
             else
-                warn "[6/6] Web UI changes detected, but npm or node_modules missing in $UI_DIR — skipping auto-build."
+                warn "[6/6] Web UI changes detected, but Linux vite/npm missing in $UI_DIR — skipping auto-build."
             fi
         fi
     fi
