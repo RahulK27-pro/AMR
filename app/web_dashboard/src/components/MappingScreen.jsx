@@ -75,7 +75,7 @@ export default function MappingScreen({
   activeMap,
   theme = 'dark',
   mode = 'sim',
-  piIp = '10.244.248.208',
+  piIp = '100.94.180.64',
 }) {
   // Mapping state from telemetry or local fallback
   const mappingData = telemetry?.mapping ?? {};
@@ -409,20 +409,25 @@ export default function MappingScreen({
     }
   }, [status, currentStep, fetchVerificationData]);
 
-  // Poll live map image during mapping or inspection (always clean floorplan; SVG handles overlays)
+  // Poll live map image during mapping or inspection with strict in-flight guard (max 1 active request)
   useEffect(() => {
     let mapTimer = null;
     let isMounted = true;
+    let inFlight = false;
+    let seq = 0;
 
     const fetchLiveMap = async () => {
+      if (inFlight || !isMounted) return;
+      inFlight = true;
+      const mySeq = ++seq;
       try {
         const res = await bridge.getLiveMap(true);
-        if (!isMounted) return;
+        if (!isMounted || mySeq !== seq) return;
         if (res?.has_data && res.image && res.info) {
           const imgSrc = `data:image/png;base64,${res.image}`;
           const img = new Image();
           img.onload = () => {
-            if (!isMounted) return;
+            if (!isMounted || mySeq !== seq) return;
             const w = img.naturalWidth || res.info.width || 0;
             const h = img.naturalHeight || res.info.height || 0;
             setLiveMap({
@@ -435,16 +440,31 @@ export default function MappingScreen({
           };
           img.src = imgSrc;
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        inFlight = false;
+      }
     };
 
-    fetchLiveMap();
-    if (status === 'MAPPING' || externalMappingActive) {
-      mapTimer = setInterval(fetchLiveMap, 1500); // 1.5s refresh for occupancy grid
-    }
+    const scheduleNext = () => {
+      if (!isMounted) return;
+      if (status === 'MAPPING' || externalMappingActive) {
+        mapTimer = setTimeout(async () => {
+          await fetchLiveMap();
+          scheduleNext();
+        }, 1500);
+      }
+    };
+
+    fetchLiveMap().then(() => {
+      if (status === 'MAPPING' || externalMappingActive) {
+        scheduleNext();
+      }
+    });
+
     return () => {
       isMounted = false;
-      if (mapTimer) clearInterval(mapTimer);
+      if (mapTimer) clearTimeout(mapTimer);
     };
   }, [status, externalMappingActive]);
 
@@ -509,6 +529,15 @@ export default function MappingScreen({
       bridge.sendCmdVel(0, 0, { immediate: true });
     }
   }, [isTeleopFaultLocked]);
+
+  // Immediately clear held drive commands on WebSocket link loss
+  useEffect(() => {
+    return bridge.onStatusChange((nextStatus) => {
+      if (nextStatus !== 'connected') {
+        cmdRef.current = { linear: 0, angular: 0 };
+      }
+    });
+  }, []);
 
   const handleTriggerEstop = useCallback(async () => {
     cmdRef.current = { linear: 0, angular: 0 };
@@ -580,22 +609,7 @@ export default function MappingScreen({
     setIsProcessing(true);
     setSaveErrorMsg(null);
     try {
-      let res;
-      if (typeof bridge.stopAutoExplore === 'function') {
-        res = await bridge.stopAutoExplore();
-      } else {
-        const resp = await fetch(`${bridge.baseUrl}/api/mapping/explore/stop`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({}),
-        });
-        const data = await resp.json().catch(() => ({}));
-        res = {
-          ...data,
-          ok: resp.ok && Boolean(data?.ok ?? true),
-          error: data?.error || (!resp.ok ? `Request failed (HTTP ${resp.status})` : undefined),
-        };
-      }
+      const res = await bridge.stopAutoExplore();
       if (res?.ok) {
         setRunExplore(false);
         bridge.emitEvent?.('warn', 'Stopped autonomous exploration');
@@ -2306,7 +2320,7 @@ export default function MappingScreen({
                     className="btn btn--sm btn--outline"
                     onClick={() => {
                       cmdRef.current = { linear: 0, angular: 0 };
-                      sendDrive(0, 0);
+                      sendDrive(0, 0, { immediate: true });
                     }}
                     disabled={status !== 'MAPPING' && !externalMappingActive}
                     style={{ flex: 1, fontWeight: 700, padding: '6px 8px' }}

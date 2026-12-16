@@ -24,6 +24,8 @@ const CRITICAL_NAV_STATES = new Set([
   'WHEEL_SLIP',
   'MOTOR_STALL',
   'OBSTACLE_BLOCKED',
+  'SCAN_STALE',
+  'TF_STALE',
 ]);
 
 const WARN_NAV_STATES = new Set([
@@ -42,17 +44,61 @@ function normalizePort(port) {
   return s;
 }
 
+function _safeStorageGet(storageObj, key) {
+  try {
+    if (storageObj && typeof storageObj.getItem === 'function') {
+      return storageObj.getItem(key);
+    }
+  } catch (_) { }
+  return null;
+}
+
+function _safeStorageSet(storageObj, key, val) {
+  try {
+    if (storageObj && typeof storageObj.setItem === 'function') {
+      storageObj.setItem(key, val);
+    }
+  } catch (_) { }
+}
+
+function _safeStorageRemove(storageObj, key) {
+  try {
+    if (storageObj && typeof storageObj.removeItem === 'function') {
+      storageObj.removeItem(key);
+    }
+  } catch (_) { }
+}
+
+function _getOrCreateClientId() {
+  const ss = typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+  const existing = _safeStorageGet(ss, 'amr_client_id');
+  if (existing && /^[A-Za-z0-9_.:-]{4,80}$/.test(existing)) {
+    return existing;
+  }
+  let created = '';
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      created = `web_${crypto.randomUUID()}`;
+    }
+  } catch (_) { }
+  if (!created) {
+    created = `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+  _safeStorageSet(ss, 'amr_client_id', created);
+  return created;
+}
+
 class AmrBridgeService {
   constructor() {
     this._httpProtocol = DEFAULT_HTTP_PROTOCOL;
-    this._wsProtocol   = DEFAULT_WS_PROTOCOL;
-    this._host         = DEFAULT_HOST;
-    this._port         = DEFAULT_PORT;
-    this._ws           = null;
+    this._wsProtocol = DEFAULT_WS_PROTOCOL;
+    this._host = DEFAULT_HOST;
+    this._port = DEFAULT_PORT;
+    this._ws = null;
     this._telemetryCbs = [];
-    this._statusCbs    = [];
-    this._eventCbs     = [];
-    this._status       = 'disconnected'; // 'connected' | 'connecting' | 'disconnected' | 'error'
+    this._statusCbs = [];
+    this._eventCbs = [];
+    this._status = 'disconnected'; // 'connected' | 'connecting' | 'disconnected' | 'error'
     this._reconnectTimer = null;
     this._latestTelemetry = null;
     this._lastNavState = null;
@@ -61,24 +107,114 @@ class AmrBridgeService {
     this._lastWaypoint = null;
     this._lastMotorFaultKey = null;
     this._teleopTarget = { linear: 0, angular: 0 };
-    this._teleopCur    = { linear: 0, angular: 0 };
-    this._teleopTimer  = null;
+    this._teleopCur = { linear: 0, angular: 0 };
+    this._teleopTimer = null;
     this._teleopLastSentTs = 0;
+
+    this._clientId = _getOrCreateClientId();
+
+    if (isBrowser && typeof window.addEventListener === 'function') {
+      const zeroOnUnload = () => {
+        const hadMotion =
+          Math.abs(this._teleopCur.linear) > 1e-4 ||
+          Math.abs(this._teleopCur.angular) > 1e-4 ||
+          Math.abs(this._teleopTarget.linear) > 1e-4 ||
+          Math.abs(this._teleopTarget.angular) > 1e-4;
+        this._resetTeleopRamp();
+        if (this._ws && this._ws.readyState === WebSocket.OPEN) {
+          try {
+            this._ws.send(JSON.stringify({ type: 'cmd_vel', linear: 0, angular: 0 }));
+          } catch (_) { }
+          try {
+            this._ws.onclose = null;
+            this._ws.close();
+          } catch (_) { }
+        }
+        if (hadMotion) {
+          this._sendBeaconZeroCmdVel();
+        }
+      };
+      window.addEventListener('pagehide', zeroOnUnload);
+      window.addEventListener('beforeunload', zeroOnUnload);
+    }
   }
 
-  get host()     { return this._host; }
-  get port()     { return this._port; }
+  get host() { return this._host; }
+  get port() { return this._port; }
   get hostPort() { return this._port ? `${this._host}:${this._port}` : this._host; }
-  get baseUrl()  { return `${this._httpProtocol}//${this.hostPort}`; }
-  get wsUrl()    { return `${this._wsProtocol}//${this.hostPort}/ws/telemetry`; }
-  getRawMapUrl(mapName = '', theme = '') { 
+  get baseUrl() { return `${this._httpProtocol}//${this.hostPort}`; }
+  get clientId() { return this._clientId; }
+  get wsBaseUrl() { return `${this._wsProtocol}//${this.hostPort}/ws/telemetry`; }
+  get wsUrl() {
+    const base = this.wsBaseUrl;
+    if (!this._clientId) return base;
+    return `${base}?client_id=${encodeURIComponent(this._clientId)}`;
+  }
+  getRawMapUrl(mapName = '', theme = '') {
     const params = new URLSearchParams();
     if (mapName) params.set('map_name', mapName);
     if (theme) params.set('theme', theme);
     params.set('_t', Date.now());
-    return `${this.baseUrl}/api/map/raw?${params.toString()}`; 
+    return `${this.baseUrl}/api/map/raw?${params.toString()}`;
   }
   get rawMapUrl() { return this.getRawMapUrl(); }
+
+  async fetchRawMapObjectUrl(mapName = '', theme = '') {
+    const params = new URLSearchParams();
+    if (mapName) params.set('map_name', mapName);
+    if (theme) params.set('theme', theme);
+    params.set('_t', Date.now());
+    const res = await this._fetch(`/api/map/raw?${params.toString()}`);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  }
+
+  _clientHeaders(extra = {}) {
+    const headers = { ...extra };
+    if (this._clientId) {
+      headers['X-AMR-Client-Id'] = this._clientId;
+    }
+    return headers;
+  }
+
+  async _fetch(path, options = {}) {
+    const opts = {
+      ...options,
+      headers: this._clientHeaders(options.headers || {}),
+    };
+    return fetch(`${this.baseUrl}${path}`, opts);
+  }
+
+  async getLeaseStatus() {
+    return this._get('/api/lease');
+  }
+
+  async acquireLease(force = false) {
+    const res = await this._postJson('/api/lease/acquire', { force: Boolean(force) });
+    if (res?.ok && res?.lease) {
+      if (this._latestTelemetry) {
+        this._latestTelemetry = { ...this._latestTelemetry, lease: res.lease };
+        this._telemetryCbs.forEach((cb) => cb(this._latestTelemetry));
+      }
+      this.emitEvent('info', force ? 'Control lease reclaimed for this browser.' : 'Control lease acquired.');
+    } else if (res?.error) {
+      this.emitEvent('warn', res.error);
+    }
+    return res;
+  }
+
+  async releaseLease() {
+    const res = await this._postJson('/api/lease/release', {});
+    if (res?.ok && res?.lease && this._latestTelemetry) {
+      this._latestTelemetry = { ...this._latestTelemetry, lease: res.lease };
+      this._telemetryCbs.forEach((cb) => cb(this._latestTelemetry));
+      this.emitEvent('info', 'Control lease released.');
+    }
+    return res;
+  }
 
   // ---- Connection management ----
 
@@ -89,6 +225,7 @@ class AmrBridgeService {
   }
 
   _doConnect() {
+    this._resetTeleopRamp();
     this._setStatus('connecting');
     if (this._ws) {
       this._ws.onclose = null;
@@ -106,16 +243,36 @@ class AmrBridgeService {
     ws.onmessage = (e) => {
       try {
         const data = JSON.parse(e.data);
+        if (data?.type === 'lease_conflict') {
+          this.emitEvent('warn', data.error || 'Control lease held by another operator.');
+          if (data.lease && this._latestTelemetry) {
+            this._latestTelemetry = { ...this._latestTelemetry, lease: data.lease };
+            this._telemetryCbs.forEach((cb) => cb(this._latestTelemetry));
+          }
+          return;
+        }
         this._handleTelemetry(data);
-      } catch (_) {}
+      } catch (_) { }
     };
 
-    ws.onerror = () => this._setStatus('error');
+    ws.onerror = () => {
+      this._resetTeleopRamp();
+      this._setStatus('error');
+    };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      this._resetTeleopRamp();
       this._setStatus('disconnected');
+      if (ev && ev.code === 4403) {
+        return;
+      }
+      if (this._ws !== ws) return;
       // Auto-reconnect after 2 s
-      this._reconnectTimer = setTimeout(() => this._doConnect(), 2000);
+      this._reconnectTimer = setTimeout(() => {
+        if (this._ws === ws) {
+          this._doConnect();
+        }
+      }, 2000);
     };
   }
 
@@ -129,9 +286,9 @@ class AmrBridgeService {
       this._lastNavState = data.nav_state;
       if (prev !== null) {
         const level = CRITICAL_NAV_STATES.has(data.nav_state) ? 'critical'
-                    : WARN_NAV_STATES.has(data.nav_state) ? 'warn'
-                    : data.nav_state === 'ARRIVED' ? 'success'
-                    : 'info';
+          : WARN_NAV_STATES.has(data.nav_state) ? 'warn'
+            : data.nav_state === 'ARRIVED' ? 'success'
+              : 'info';
         this.emitEvent(level, `Navigation State: ${data.nav_state} (from ${prev})`);
       }
     }
@@ -182,7 +339,15 @@ class AmrBridgeService {
   disconnect() {
     clearTimeout(this._reconnectTimer);
     this._resetTeleopRamp();
-    if (this._ws) { this._ws.onclose = null; this._ws.close(); }
+    if (this._ws) {
+      if (this._ws.readyState === WebSocket.OPEN) {
+        try {
+          this._ws.send(JSON.stringify({ type: 'cmd_vel', linear: 0, angular: 0 }));
+        } catch (_) { }
+      }
+      this._ws.onclose = null;
+      this._ws.close();
+    }
     this._setStatus('disconnected');
   }
 
@@ -193,9 +358,9 @@ class AmrBridgeService {
 
   // ---- Event subscriptions ----
 
-  onTelemetry(cb)      { this._telemetryCbs.push(cb); return () => { this._telemetryCbs = this._telemetryCbs.filter(x => x !== cb); }; }
-  onStatusChange(cb)   { this._statusCbs.push(cb);    return () => { this._statusCbs    = this._statusCbs.filter(x => x !== cb); }; }
-  onEvent(cb)          { this._eventCbs.push(cb);     return () => { this._eventCbs     = this._eventCbs.filter(x => x !== cb); }; }
+  onTelemetry(cb) { this._telemetryCbs.push(cb); return () => { this._telemetryCbs = this._telemetryCbs.filter(x => x !== cb); }; }
+  onStatusChange(cb) { this._statusCbs.push(cb); return () => { this._statusCbs = this._statusCbs.filter(x => x !== cb); }; }
+  onEvent(cb) { this._eventCbs.push(cb); return () => { this._eventCbs = this._eventCbs.filter(x => x !== cb); }; }
   getLatestTelemetry() { return this._latestTelemetry; }
 
   emitEvent(level, message) {
@@ -213,27 +378,38 @@ class AmrBridgeService {
 
   async _post(path, body = {}) {
     try {
-      const res = await fetch(`${this.baseUrl}${path}`, {
-        method:  'POST',
+      const res = await this._fetch(path, {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify(body),
+        body: JSON.stringify(body),
       });
+      if (res.status === 409) {
+        const data = await res.json().catch(() => ({}));
+        if (data?.lease_conflict && data?.error) {
+          this.emitEvent('warn', data.error);
+        }
+      }
       return res.ok;
     } catch (_) { return false; }
   }
 
   async _postJson(path, body = {}) {
     try {
-      const res = await fetch(`${this.baseUrl}${path}`, {
-        method:  'POST',
+      const res = await this._fetch(path, {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify(body),
+        body: JSON.stringify(body),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (res.status === 409 && data?.lease_conflict && data?.lease && this._latestTelemetry) {
+          this._latestTelemetry = { ...this._latestTelemetry, lease: data.lease };
+          this._telemetryCbs.forEach((cb) => cb(this._latestTelemetry));
+        }
         return {
           ...data,
           ok: false,
+          status: res.status,
           error: data?.error || `Request failed (HTTP ${res.status})`,
         };
       }
@@ -248,7 +424,7 @@ class AmrBridgeService {
 
   async _get(path) {
     try {
-      const res = await fetch(`${this.baseUrl}${path}`);
+      const res = await this._fetch(path);
       if (!res.ok) return null;
       return res.json();
     } catch (_) { return null; }
@@ -265,41 +441,82 @@ class AmrBridgeService {
     this._teleopCur = { linear: 0, angular: 0 };
   }
 
+  _sendBeaconZeroCmdVel() {
+    const payload = JSON.stringify({ linear: 0, angular: 0 });
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        const blob = new Blob([payload], { type: 'application/json' });
+        navigator.sendBeacon(`${this.baseUrl}/api/cmd_vel`, blob);
+        return;
+      }
+    } catch (_) { }
+    try {
+      fetch(`${this.baseUrl}/api/cmd_vel`, {
+        method: 'POST',
+        headers: this._clientHeaders({ 'Content-Type': 'application/json' }),
+        body: payload,
+        keepalive: true,
+      }).catch(() => { });
+    } catch (_) { }
+  }
+
   _dispatchCmdVelRaw(linear, angular) {
     const lin = Number(linear) || 0;
     const ang = Number(angular) || 0;
+    const isZero = Math.abs(lin) < 1e-6 && Math.abs(ang) < 1e-6;
     if (this._ws && this._ws.readyState === WebSocket.OPEN) {
       try {
         this._ws.send(JSON.stringify({ type: 'cmd_vel', linear: lin, angular: ang }));
         return Promise.resolve(true);
-      } catch (_) {}
+      } catch (_) { }
     }
-    return this._post('/api/cmd_vel', { linear: lin, angular: ang });
+    // Never fall back to delayed HTTP POST for non-zero motion after WS loss.
+    if (!isZero) {
+      this._resetTeleopRamp();
+      return Promise.resolve(false);
+    }
+    return this._post('/api/cmd_vel', { linear: 0, angular: 0 });
   }
 
   sendCmdVel(linear, angular, { immediate = false } = {}) {
-    if (immediate || (Number(linear) === 0 && Number(angular) === 0 && !this._teleopTimer)) {
+    const lin = Number(linear) || 0;
+    const ang = Number(angular) || 0;
+    if (immediate || (Math.abs(lin) < 1e-6 && Math.abs(ang) < 1e-6)) {
       this._resetTeleopRamp();
-      return this._dispatchCmdVelRaw(linear, angular);
+      return this._dispatchCmdVelRaw(lin, ang);
     }
-    return this._dispatchCmdVelRaw(linear, angular);
+    return this._dispatchCmdVelRaw(lin, ang);
   }
 
   setTeleopTarget(linear, angular) {
-    this._teleopTarget = {
-      linear: Number(linear) || 0,
-      angular: Number(angular) || 0,
-    };
+    const lin = Number(linear) || 0;
+    const ang = Number(angular) || 0;
+    const isZeroTarget = Math.abs(lin) < 1e-4 && Math.abs(ang) < 1e-4;
+    if (isZeroTarget) {
+      // Immediate stop on release/zero target — avoid 0.5-0.8s browser ramp-down lag.
+      this._resetTeleopRamp();
+      this._dispatchCmdVelRaw(0, 0);
+      return;
+    }
+    if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
+      this._resetTeleopRamp();
+      return;
+    }
+    this._teleopTarget = { linear: lin, angular: ang };
     if (!this._teleopTimer) {
       this._stepTeleopRamp();
       if (this._teleopTarget.linear !== 0 || this._teleopTarget.angular !== 0 ||
-          this._teleopCur.linear !== 0 || this._teleopCur.angular !== 0) {
+        this._teleopCur.linear !== 0 || this._teleopCur.angular !== 0) {
         this._teleopTimer = setInterval(() => this._stepTeleopRamp(), 50);
       }
     }
   }
 
   _stepTeleopRamp() {
+    if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
+      this._resetTeleopRamp();
+      return;
+    }
     const dt = 0.05;
     const stepAxis = (cur, tgt, accel, decel) => {
       const diff = tgt - cur;
@@ -310,8 +527,8 @@ class AmrBridgeService {
       return cur + Math.sign(diff) * maxStep;
     };
 
-    const nextLin = stepAxis(this._teleopCur.linear, this._teleopTarget.linear, 0.55, 0.80);
-    const nextAng = stepAxis(this._teleopCur.angular, this._teleopTarget.angular, 1.80, 2.50);
+    const nextLin = stepAxis(this._teleopCur.linear, this._teleopTarget.linear, 0.90, 2.50);
+    const nextAng = stepAxis(this._teleopCur.angular, this._teleopTarget.angular, 2.50, 6.00);
     const changed =
       Math.abs(nextLin - this._teleopCur.linear) > 1e-4 ||
       Math.abs(nextAng - this._teleopCur.angular) > 1e-4;
@@ -394,17 +611,17 @@ class AmrBridgeService {
     return this._get('/api/obstacle/status');
   }
 
-  async getMapImage(mapName = '', clean = true) { 
-    return this._get(`/api/map?clean=${clean ? 'true' : 'false'}${mapName ? `&map_name=${encodeURIComponent(mapName)}` : ''}`); 
+  async getMapImage(mapName = '', clean = true) {
+    return this._get(`/api/map?clean=${clean ? 'true' : 'false'}${mapName ? `&map_name=${encodeURIComponent(mapName)}` : ''}`);
   }
   async getMapMetadata(mapName = '') { return this._get(`/api/map/metadata${mapName ? `?map_name=${encodeURIComponent(mapName)}` : ''}`); }
-  async getGraphData(mapName = '')   { return this._get(`/api/graph${mapName ? `?map_name=${encodeURIComponent(mapName)}` : ''}`); }
-  async getStatus()                  { return this._get('/api/status'); }
-  async getMode()                    { return this._get('/api/mode'); }
+  async getGraphData(mapName = '') { return this._get(`/api/graph${mapName ? `?map_name=${encodeURIComponent(mapName)}` : ''}`); }
+  async getStatus() { return this._get('/api/status'); }
+  async getMode() { return this._get('/api/mode'); }
   async switchMode(mode, piIp = '') {
     this.emitEvent('info', `Switching bridge mode to ${mode.toUpperCase()}${piIp ? ` (Pi: ${piIp})` : ''}...`);
     try {
-      const res = await fetch(`${this.baseUrl}/api/mode`, {
+      const res = await this._fetch('/api/mode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode, pi_ip: piIp || null }),
@@ -429,7 +646,7 @@ class AmrBridgeService {
   async triggerAutoRelocalization() {
     this.emitEvent('info', 'Requesting zero-prior auto-relocalization...');
     try {
-      const res = await fetch(`${this.baseUrl}/api/localization/auto`, {
+      const res = await this._fetch('/api/localization/auto', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       });
@@ -446,8 +663,8 @@ class AmrBridgeService {
       return { ok: false, error: err.message };
     }
   }
-  async getActiveMap()               { return this._get('/api/map/active'); }
-  async setActiveMap(mapName)        { return this._postJson('/api/map/active', { map_name: mapName }); }
+  async getActiveMap() { return this._get('/api/map/active'); }
+  async setActiveMap(mapName) { return this._postJson('/api/map/active', { map_name: mapName }); }
 
   // ---- Mapping Pipeline (Phase 1 & 2A Hardware Coexistence) ----
   async getMappingStatus() { return this._get('/api/mapping/status'); }
@@ -481,7 +698,7 @@ class AmrBridgeService {
   async launchGui(app = 'rviz', mode = null) {
     this.emitEvent('info', `Launching ${app.toUpperCase()} GUI visualizer...`);
     try {
-      const res = await fetch(`${this.baseUrl}/api/gui/launch`, {
+      const res = await this._fetch('/api/gui/launch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ app, mode }),
@@ -516,8 +733,11 @@ class AmrBridgeService {
     }
     return res;
   }
-  async getLiveMap(clean = false) { 
-    return this._get(`/api/mapping/live_map?clean=${clean ? 'true' : 'false'}`); 
+  async stopAutoExplore() {
+    return this._postJson('/api/mapping/explore/stop', {});
+  }
+  async getLiveMap(clean = false) {
+    return this._get(`/api/mapping/live_map?clean=${clean ? 'true' : 'false'}`);
   }
 
   // ---- Map Verification & Saving (Phase 2) ----
@@ -528,10 +748,10 @@ class AmrBridgeService {
   async saveMap(mapName) {
     this.emitEvent('info', `Saving and verifying map: "${mapName}"...`);
     try {
-      const res = await fetch(`${this.baseUrl}/api/mapping/save`, {
-        method:  'POST',
+      const res = await this._fetch('/api/mapping/save', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ map_name: mapName }),
+        body: JSON.stringify({ map_name: mapName }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.ok) {
@@ -557,10 +777,10 @@ class AmrBridgeService {
     const mapName = options.map_name || this._latestTelemetry?.active_map || 'warehouse_map';
     this.emitEvent('info', `Running Graph Roadmap Extraction on "${mapName}"...`);
     try {
-      const res = await fetch(`${this.baseUrl}/api/mapping/graph/extract`, {
-        method:  'POST',
+      const res = await this._fetch('/api/mapping/graph/extract', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify(options),
+        body: JSON.stringify(options),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.ok) {
@@ -598,10 +818,10 @@ class AmrBridgeService {
   async planRoute(startNode, goalNode, mapName = '') {
     this.emitEvent('info', `Planning A*/Dijkstra route probe: ${startNode} ➔ ${goalNode}...`);
     try {
-      const res = await fetch(`${this.baseUrl}/api/mapping/graph/plan_route`, {
-        method:  'POST',
+      const res = await this._fetch('/api/mapping/graph/plan_route', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ start_node: startNode, goal_node: goalNode, map_name: mapName }),
+        body: JSON.stringify({ start_node: startNode, goal_node: goalNode, map_name: mapName }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.ok) {
@@ -625,10 +845,10 @@ class AmrBridgeService {
   async saveNamedPlaces(places, mapName = '') {
     this.emitEvent('info', `Saving ${places.length} named places to roadmap...`);
     try {
-      const res = await fetch(`${this.baseUrl}/api/mapping/places/save`, {
-        method:  'POST',
+      const res = await this._fetch('/api/mapping/places/save', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ map_name: mapName, places }),
+        body: JSON.stringify({ map_name: mapName, places }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.ok) {
@@ -646,8 +866,8 @@ class AmrBridgeService {
 
   async getDefaultPlaceTemplates(mapName = '') {
     try {
-      const res = await fetch(`${this.baseUrl}/api/mapping/places/default_templates?map_name=${encodeURIComponent(mapName)}`, {
-        method:  'POST',
+      const res = await this._fetch(`/api/mapping/places/default_templates?map_name=${encodeURIComponent(mapName)}`, {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       });
       const data = await res.json().catch(() => ({}));
@@ -662,7 +882,7 @@ class AmrBridgeService {
 
   async deleteNamedPlace(placeId, mapName = '') {
     try {
-      const res = await fetch(`${this.baseUrl}/api/mapping/places/${encodeURIComponent(placeId)}?map_name=${encodeURIComponent(mapName)}`, {
+      const res = await this._fetch(`/api/mapping/places/${encodeURIComponent(placeId)}?map_name=${encodeURIComponent(mapName)}`, {
         method: 'DELETE',
       });
       const data = await res.json().catch(() => ({}));
@@ -681,7 +901,7 @@ class AmrBridgeService {
   async dispatchPlace(place, mapName = '') {
     this.emitEvent('info', `Dispatching AMR to place "${place.name}" [Node ${place.node_id}]`);
     try {
-      const res = await fetch(`${this.baseUrl}/api/mapping/navigation/dispatch_place`, {
+      const res = await this._fetch('/api/mapping/navigation/dispatch_place', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -709,7 +929,7 @@ class AmrBridgeService {
     const names = places.map((p) => p.name).join(' ➔ ');
     this.emitEvent('info', `Dispatching multi-stop mission [${names}]`);
     try {
-      const res = await fetch(`${this.baseUrl}/api/mapping/navigation/dispatch_sequence`, {
+      const res = await this._fetch('/api/mapping/navigation/dispatch_sequence', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -738,7 +958,7 @@ class AmrBridgeService {
   async cancelPlaceNavigation() {
     this.emitEvent('warn', 'Cancelled active place navigation');
     try {
-      const res = await fetch(`${this.baseUrl}/api/mapping/navigation/cancel`, {
+      const res = await this._fetch('/api/mapping/navigation/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       });
@@ -759,7 +979,7 @@ class AmrBridgeService {
     const stopPiOnStop = Boolean(options?.stopPiOnStop);
     this.emitEvent('info', `Starting autonomous navigation stack on map "${mapName}"...`);
     try {
-      const res = await fetch(`${this.baseUrl}/api/system/start`, {
+      const res = await this._fetch('/api/system/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -787,7 +1007,7 @@ class AmrBridgeService {
     this.emitEvent('warn', 'Stopping autonomous navigation stack...');
     try {
       const payload = options?.stopPi !== undefined ? { stop_pi: Boolean(options.stopPi) } : {};
-      const res = await fetch(`${this.baseUrl}/api/system/stop`, {
+      const res = await this._fetch('/api/system/stop', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),

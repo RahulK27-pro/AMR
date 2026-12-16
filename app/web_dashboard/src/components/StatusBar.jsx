@@ -18,12 +18,13 @@ export default function StatusBar({
   isSwitchingMode = false,
 }) {
   const [status, setStatus] = useState('connecting');
-  const [host, setHost]     = useState(() => bridge.host);
-  const [port, setPort]     = useState(() => bridge.port);
+  const [host, setHost] = useState(() => bridge.host);
+  const [port, setPort] = useState(() => bridge.port);
   const [editPiIp, setEditPiIp] = useState(piIp);
   const [editing, setEditing] = useState(false);
   const [availableMaps, setAvailableMaps] = useState([]);
   const [localEstop, setLocalEstop] = useState(false);
+  const [leaseBusy, setLeaseBusy] = useState(false);
 
   useEffect(() => {
     setEditPiIp(piIp);
@@ -39,18 +40,45 @@ export default function StatusBar({
   }, [telemetry?.estop_active, telemetry?.nav_state]);
 
   const motorFault = telemetry?.motor_fault;
+  const locStatus = telemetry?.localization_status?.status;
   const isMotorStall =
     telemetry?.nav_state === 'MOTOR_STALL' ||
     (motorFault && typeof motorFault === 'object' && motorFault.fault === 'MOTOR_STALL');
+  const isMapMismatch =
+    telemetry?.nav_state === 'MAP_MISMATCH' ||
+    locStatus === 'MAP_MISMATCH' ||
+    locStatus === 'MAP_MISSING';
   const isEstopActive = Boolean(telemetry?.estop_active) || telemetry?.nav_state === 'ESTOP' || localEstop;
   const hwLink = telemetry?.hardware_link;
   const isLocalPi = Boolean(hwLink?.local_pi) || ['127.0.0.1', 'localhost', '::1'].includes((piIp || '').trim());
+  const lease = telemetry?.lease;
+  const leaseActive = Boolean(lease?.active && lease?.holder_id);
+  const isLeaseMine = leaseActive && lease.holder_id === bridge.clientId;
+  const isLeaseOther = leaseActive && lease.holder_id !== bridge.clientId;
+
+  const handleClaimOrReclaimLease = async (force = false) => {
+    setLeaseBusy(true);
+    try {
+      await bridge.acquireLease(force);
+    } finally {
+      setLeaseBusy(false);
+    }
+  };
+
+  const handleReleaseLease = async () => {
+    setLeaseBusy(true);
+    try {
+      await bridge.releaseLease();
+    } finally {
+      setLeaseBusy(false);
+    }
+  };
 
   const handleEstop = async () => {
     setLocalEstop(true);
     try {
       await bridge.sendStop();
-    } catch (_) {}
+    } catch (_) { }
   };
 
   const handleEstopClear = async () => {
@@ -59,13 +87,16 @@ export default function StatusBar({
       if (ok) {
         setLocalEstop(false);
       }
-    } catch (_) {}
+    } catch (_) { }
   };
 
   useEffect(() => {
     bridge.connect(host, port);
     const unsub = bridge.onStatusChange(setStatus);
-    return unsub;
+    return () => {
+      unsub();
+      bridge.disconnect();
+    };
   }, []);
 
   // Poll / refresh available maps list
@@ -108,30 +139,32 @@ export default function StatusBar({
   const simMaps = availableMaps.filter((m) => m.category !== 'hardware');
   const orderedMapGroups = mode === 'hardware'
     ? [
-        { label: 'Hardware Maps', list: hardwareMaps },
-        { label: 'Simulation Maps', list: simMaps },
-      ]
+      { label: 'Hardware Maps', list: hardwareMaps },
+      { label: 'Simulation Maps', list: simMaps },
+    ]
     : [
-        { label: 'Simulation Maps', list: simMaps },
-        { label: 'Hardware Maps', list: hardwareMaps },
-      ];
+      { label: 'Simulation Maps', list: simMaps },
+      { label: 'Hardware Maps', list: hardwareMaps },
+    ];
 
   const dotClass =
-    status === 'connected'    ? 'dot dot--connected'  :
-    status === 'connecting'   ? 'dot dot--connecting' :
-                                'dot dot--error';
+    status === 'connected' ? 'dot dot--connected' :
+      status === 'connecting' ? 'dot dot--connecting' :
+        'dot dot--error';
 
   const statusLabel =
-    isSwitchingMode           ? 'Switching…' :
-    status === 'connected'    ? 'Live' :
-    status === 'connecting'   ? 'Connecting…' :
-    status === 'error'        ? 'Error' : 'Offline';
+    isSwitchingMode ? 'Switching…' :
+      status === 'connected' ? 'Live' :
+        status === 'connecting' ? 'Connecting…' :
+          status === 'error' ? 'Error' : 'Offline';
 
   const navState = isEstopActive
     ? 'ESTOP'
     : isMotorStall && (!telemetry?.nav_state || telemetry.nav_state === 'IDLE')
-    ? 'MOTOR_STALL'
-    : (telemetry?.nav_state ?? '—');
+      ? 'MOTOR_STALL'
+      : isMapMismatch && (!telemetry?.nav_state || telemetry.nav_state === 'IDLE')
+        ? 'MAP_MISMATCH'
+        : (telemetry?.nav_state ?? '—');
 
   return (
     <header className="status-bar" style={{ gap: 12, padding: '0 14px' }}>
@@ -201,26 +234,26 @@ export default function StatusBar({
               background: hwLink.sensors_ready
                 ? 'rgba(16, 185, 129, 0.16)'
                 : hwLink.pi_ssh?.state === 'STARTING'
-                ? 'rgba(56, 189, 248, 0.18)'
-                : 'rgba(245, 158, 11, 0.16)',
+                  ? 'rgba(56, 189, 248, 0.18)'
+                  : 'rgba(245, 158, 11, 0.16)',
               color: hwLink.sensors_ready
                 ? '#34d399'
                 : hwLink.pi_ssh?.state === 'STARTING'
-                ? '#38bdf8'
-                : '#fbbf24',
+                  ? '#38bdf8'
+                  : '#fbbf24',
               fontWeight: 700,
             }}
-            title={`Pi ${piIp} | ${isLocalPi ? 'Local Pi 5' : `SSH: ${hwLink.pi_ssh?.ssh_ready ? 'OK' : 'NO'}`} | /scan: ${hwLink.scan_alive ? 'OK' : 'NO'} | /odom: ${hwLink.odom_alive ? 'OK' : 'NO'} | TF: ${hwLink.map_tf_locked ? 'OK' : 'NO'}`}
+            title={`Pi ${piIp} | ${isLocalPi ? 'Local Pi 5' : `SSH: ${hwLink.pi_ssh?.ssh_ready ? 'OK' : 'NO'}`} | /scan: ${hwLink.scan_alive ? 'OK' : 'NO'} | /odom: ${hwLink.odom_alive ? 'OK' : 'NO'} | /imu: ${hwLink.imu_alive ? 'OK' : 'NO'} | TF: ${hwLink.map_tf_locked ? 'OK' : 'NO'}`}
           >
             {hwLink.sensors_ready
               ? 'PI OK'
               : hwLink.pi_ssh?.state === 'STARTING'
-              ? 'PI BOOT'
-              : isLocalPi
-              ? 'LOCAL PI'
-              : hwLink.pi_ssh?.ssh_ready
-              ? 'SSH OK'
-              : 'WAIT PI'}
+                ? 'PI BOOT'
+                : isLocalPi
+                  ? 'LOCAL PI'
+                  : hwLink.pi_ssh?.ssh_ready
+                    ? 'SSH OK'
+                    : 'WAIT PI'}
           </span>
         )}
       </div>
@@ -331,8 +364,8 @@ export default function StatusBar({
                 telemetry?.system_status?.state === 'RUNNING' || telemetry?.system_status?.external_running
                   ? 'Stop active Navigation stack before opening SLAM Mapping'
                   : mode === 'hardware'
-                  ? 'Open Physical Hardware SLAM Mapping Workflow'
-                  : 'Open Dedicated Mapping Workflow'
+                    ? 'Open Physical Hardware SLAM Mapping Workflow'
+                    : 'Open Dedicated Mapping Workflow'
               }
               style={
                 (isSwitchingMode || telemetry?.system_status?.state === 'RUNNING' || telemetry?.system_status?.external_running)
@@ -415,6 +448,78 @@ export default function StatusBar({
           ⚙ {mode === 'hardware' ? `Pi ${piIp}` : `Bridge (${bridge.hostPort})`}
         </button>
       )}
+
+      {/* Single-Operator Motion Lease Pill */}
+      <div
+        id="status-lease-pill"
+        className="status-bar__pill"
+        style={{
+          gap: 6,
+          padding: '2px 8px',
+          borderColor: isLeaseOther
+            ? 'rgba(245, 158, 11, 0.6)'
+            : isLeaseMine
+              ? 'rgba(16, 185, 129, 0.55)'
+              : 'var(--border)',
+          background: isLeaseOther ? 'rgba(245, 158, 11, 0.12)' : undefined,
+        }}
+        title={
+          isLeaseMine
+            ? `You hold exclusive motion control (${Math.ceil(lease?.remaining_sec || 0)}s remaining)`
+            : isLeaseOther
+              ? `Locked by ${lease?.holder_label || lease?.holder_id} (${Math.ceil(lease?.remaining_sec || 0)}s remaining)`
+              : 'No operator currently holds the control lease'
+        }
+      >
+        <span
+          style={{
+            fontSize: 10,
+            fontWeight: 700,
+            color: isLeaseOther ? '#fbbf24' : isLeaseMine ? '#34d399' : 'var(--text-secondary)',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {isLeaseMine
+            ? `CTRL: YOU (${Math.ceil(lease?.remaining_sec || 0)}s)`
+            : isLeaseOther
+              ? `CTRL: ${lease?.holder_label || 'OTHER'}`
+              : 'CTRL: FREE'}
+        </span>
+        {isLeaseMine ? (
+          <button
+            id="btn-release-lease"
+            type="button"
+            className="btn btn--ghost"
+            disabled={leaseBusy}
+            onClick={handleReleaseLease}
+            style={{ fontSize: 10, padding: '1px 6px' }}
+          >
+            Release
+          </button>
+        ) : isLeaseOther ? (
+          <button
+            id="btn-reclaim-lease"
+            type="button"
+            className="btn btn--outline"
+            disabled={leaseBusy}
+            onClick={() => handleClaimOrReclaimLease(true)}
+            style={{ fontSize: 10, padding: '1px 6px', borderColor: '#f59e0b', color: '#fbbf24' }}
+          >
+            Take Control
+          </button>
+        ) : (
+          <button
+            id="btn-claim-lease"
+            type="button"
+            className="btn btn--ghost"
+            disabled={leaseBusy}
+            onClick={() => handleClaimOrReclaimLease(false)}
+            style={{ fontSize: 10, padding: '1px 6px' }}
+          >
+            Claim
+          </button>
+        )}
+      </div>
 
       {/* ── Theme Mode Toggle Button (Light / Dark) ── */}
       <button

@@ -22,7 +22,7 @@ export default function ControlPanel({
   controlMode = 'auto',
   setControlMode,
   mode = 'sim',
-  piIp = '10.244.248.208',
+  piIp = '100.94.180.64',
 }) {
 
   // Dynamic Obstacle Simulation & Avoidance state
@@ -234,6 +234,7 @@ export default function ControlPanel({
     (motorFault && typeof motorFault === 'object' && motorFault.fault === 'MOTOR_STALL');
   const isObstacleBlocked = navState === 'OBSTACLE_BLOCKED';
   const isWheelSlip = navState === 'WHEEL_SLIP';
+  const isSensorStale = navState === 'SCAN_STALE' || navState === 'TF_STALE';
   const isMapMismatch =
     navState === 'MAP_MISMATCH' ||
     locStatus === 'MAP_MISMATCH' ||
@@ -243,6 +244,7 @@ export default function ControlPanel({
     isMotorStall ||
     isObstacleBlocked ||
     isWheelSlip ||
+    isSensorStale ||
     isMapMismatch;
   const isDispatchBlocked = isEstopActive || isSafetyFaulted;
   const dispatchLockLabel = isEstopActive
@@ -253,6 +255,8 @@ export default function ControlPanel({
     ? 'OBSTACLE BLOCKED'
     : isWheelSlip
     ? 'WHEEL SLIP HALT'
+    : isSensorStale
+    ? navState
     : 'MAP MISMATCH';
   const isLocalPi = Boolean(telemetry?.hardware_link?.local_pi) || ['127.0.0.1', 'localhost', '::1'].includes((piIp || '').trim());
 
@@ -661,7 +665,7 @@ export default function ControlPanel({
                   fontWeight: 600,
                 }}
               >
-                {telemetry?.localization_status?.status === 'MAP_MISMATCH'
+                {['MAP_MISMATCH', 'MAP_MISSING', 'SCAN_MISSING'].includes(telemetry?.localization_status?.status)
                   ? (telemetry?.localization_status?.message ||
                       'MAP_MISMATCH: Live LiDAR scan does not match this floorplan. Switch to the matching map before navigating.')
                   : (telemetry?.obstacle_alert ||
@@ -735,6 +739,33 @@ export default function ControlPanel({
                     style={{ fontSize: 10, padding: '3px 8px' }}
                   >
                     Clear Fault (Reset E-STOP)
+                  </button>
+                </div>
+              </div>
+            )}
+            {isSensorStale && (
+              <div
+                style={{
+                  marginTop: 6,
+                  padding: '6px 8px',
+                  borderRadius: 5,
+                  background: 'rgba(239, 68, 68, 0.15)',
+                  border: '1px solid rgba(239, 68, 68, 0.5)',
+                  color: '#f87171',
+                  fontSize: 11,
+                  fontWeight: 600,
+                }}
+              >
+                {navState === 'SCAN_STALE'
+                  ? 'SCAN_STALE: LiDAR /scan stream timed out during navigation; motors halted.'
+                  : 'TF_STALE: Localization map->base_link transform timed out; motors halted.'}
+                <div className="flex-row mt-xs" style={{ gap: 6, marginTop: 6 }}>
+                  <button
+                    className="btn btn--secondary btn--sm"
+                    onClick={() => bridge.clearEstop()}
+                    style={{ fontSize: 10, padding: '3px 8px' }}
+                  >
+                    Clear Fault
                   </button>
                 </div>
               </div>

@@ -61,7 +61,7 @@ export default function App() {
   const [controlMode, setControlMode] = useState('auto');
   const [currentView, setCurrentView] = useState('dashboard'); // 'dashboard' | 'mapping'
   const [runtimeMode, setRuntimeMode] = useState(() => localStorage.getItem('amr_runtime_mode') || 'sim');
-  const [piIp, setPiIp] = useState(() => localStorage.getItem('amr_pi_ip') || '10.244.248.208');
+  const [piIp, setPiIp] = useState(() => localStorage.getItem('amr_pi_ip') || '100.94.180.64');
   const [isSwitchingMode, setIsSwitchingMode] = useState(false);
   const pendingModeRef = useRef(null);
   const switchIdRef = useRef(0);

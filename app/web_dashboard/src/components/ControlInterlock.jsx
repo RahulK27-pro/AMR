@@ -95,13 +95,33 @@ export default function ControlInterlock({
   simMaxAngularRef.current = simMaxAngular;
 
   const navState = telemetry?.nav_state;
+  const locStatus = telemetry?.localization_status?.status;
   const motorFault = telemetry?.motor_fault;
   const isMotorStall =
     navState === 'MOTOR_STALL' ||
     (motorFault && typeof motorFault === 'object' && motorFault.fault === 'MOTOR_STALL');
   const isEstopActive = navState === 'ESTOP' || Boolean(telemetry?.estop_active);
   const isTeleopFaultLocked = isEstopActive || isMotorStall;
+  const isMapMismatch =
+    navState === 'MAP_MISMATCH' ||
+    locStatus === 'MAP_MISMATCH' ||
+    locStatus === 'MAP_MISSING' ||
+    locStatus === 'SCAN_MISSING';
+  const isObstacleBlocked = navState === 'OBSTACLE_BLOCKED';
+  const isWheelSlip = navState === 'WHEEL_SLIP';
+  const isSensorStale = navState === 'SCAN_STALE' || navState === 'TF_STALE';
+  const nonLockingFaultLabel = isSensorStale
+    ? navState
+    : isMapMismatch
+      ? (locStatus === 'MAP_MISSING' || locStatus === 'SCAN_MISSING' ? locStatus : 'MAP_MISMATCH')
+      : isObstacleBlocked
+        ? 'OBSTACLE_BLOCKED'
+        : isWheelSlip
+          ? 'WHEEL_SLIP'
+          : null;
   const dynObs = telemetry?.dynamic_obstacle;
+  const lease = telemetry?.lease;
+  const isLeaseHeldByOther = Boolean(lease?.active && lease?.holder_id && lease.holder_id !== bridge.clientId);
 
   // Reset speed sync guard on mode switch
   useEffect(() => {
@@ -176,8 +196,18 @@ export default function ControlInterlock({
   useEffect(() => {
     if (isTeleopFaultLocked) {
       cmdRef.current = { linear: 0, angular: 0 };
+      bridge.sendCmdVel(0, 0, { immediate: true });
     }
   }, [isTeleopFaultLocked]);
+
+  // Immediately clear held drive commands on WebSocket link loss
+  useEffect(() => {
+    return bridge.onStatusChange((nextStatus) => {
+      if (nextStatus !== 'connected') {
+        cmdRef.current = { linear: 0, angular: 0 };
+      }
+    });
+  }, []);
 
   // External listener to switch teleop target (e.g. from ControlPanel)
   useEffect(() => {
@@ -271,6 +301,10 @@ export default function ControlInterlock({
     }, 100);
 
     return () => {
+      if (!isObstacle && (cmdRef.current.linear !== 0 || cmdRef.current.angular !== 0)) {
+        cmdRef.current = { linear: 0, angular: 0 };
+        bridge.sendCmdVel(0, 0, { immediate: true });
+      }
       manager.destroy();
       clearInterval(cmdTimerRef.current);
     };
@@ -361,7 +395,7 @@ export default function ControlInterlock({
     if (setControlMode) setControlMode(nextMode);
     if (nextMode === 'auto') {
       cmdRef.current = { linear: 0, angular: 0 };
-      bridge.sendCmdVel(0, 0);
+      bridge.sendCmdVel(0, 0, { immediate: true });
     }
   };
 
@@ -505,6 +539,52 @@ export default function ControlInterlock({
           }}
         >
           🛑 MOTOR_STALL latched ({motorFault?.side ? `${motorFault.side} wheel` : 'drive motor'}). Clear E-STOP to unlock manual drive.
+        </div>
+      )}
+
+      {!isTeleopFaultLocked && nonLockingFaultLabel && (
+        <div
+          style={{
+            marginBottom: 6,
+            padding: '5px 8px',
+            fontSize: 11,
+            borderRadius: 6,
+            background: 'rgba(245, 158, 11, 0.14)',
+            border: '1px solid rgba(245, 158, 11, 0.45)',
+            color: '#fbbf24',
+            fontWeight: 600,
+          }}
+        >
+          ⚠️ {nonLockingFaultLabel}: Autonomous dispatch blocked — controlled manual teleop enabled for repositioning.
+        </div>
+      )}
+
+      {isLeaseHeldByOther && (
+        <div
+          style={{
+            marginBottom: 6,
+            padding: '5px 8px',
+            fontSize: 11,
+            borderRadius: 6,
+            background: 'rgba(245, 158, 11, 0.14)',
+            border: '1px solid rgba(245, 158, 11, 0.45)',
+            color: '#fbbf24',
+            fontWeight: 600,
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 8,
+          }}
+        >
+          <span>🔒 Control lease held by {lease?.holder_label || 'another operator'} ({Math.ceil(lease?.remaining_sec || 0)}s)</span>
+          <button
+            type="button"
+            className="btn btn--xs btn--outline"
+            onClick={() => bridge.acquireLease(true)}
+            style={{ fontSize: 10, padding: '2px 7px', borderColor: '#f59e0b', color: '#fbbf24', whiteSpace: 'nowrap' }}
+          >
+            Take Control
+          </button>
         </div>
       )}
 
