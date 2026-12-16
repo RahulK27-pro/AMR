@@ -19,7 +19,12 @@
 
 set -e
 
-PI_IP="${1:-10.244.248.208}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/pi_defaults.sh" ]; then
+    source "$SCRIPT_DIR/pi_defaults.sh"
+fi
+
+PI_IP="${1:-${AMR_PI_IP:-${AMR_DEFAULT_PI_IP:-100.94.180.64}}}"
 MAP_INPUT="${2:-prakash_room}"
 MAX_SPEED="${3:-0.28}"
 CRUISE_SPEED="${CRUISE_SPEED:-0.20}"
@@ -118,8 +123,34 @@ export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 unset ROS_LOCALHOST_ONLY
 
 if [ "$IS_LOCAL_PI" = "1" ]; then
-    unset CYCLONEDDS_URI
-    echo "[OK] Local Pi mode ($PI_IP): CycloneDDS running without loopback-only lock-in"
+    LOCAL_DDS_XML="/tmp/cyclonedds_local_pi.xml"
+    if declare -f amr_write_local_cyclonedds_xml >/dev/null 2>&1; then
+        amr_write_local_cyclonedds_xml "$LOCAL_DDS_XML"
+    else
+        cat <<'EOF' > "$LOCAL_DDS_XML"
+<?xml version="1.0" encoding="UTF-8" ?>
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain Id="7">
+    <General>
+      <Interfaces>
+        <NetworkInterface address="127.0.0.1"/>
+      </Interfaces>
+      <AllowMulticast>false</AllowMulticast>
+    </General>
+    <Internal>
+      <SocketReceiveBufferSize max="10MB"/>
+    </Internal>
+    <Discovery>
+      <Peers>
+        <Peer Address="127.0.0.1"/>
+      </Peers>
+    </Discovery>
+  </Domain>
+</CycloneDDS>
+EOF
+    fi
+    export CYCLONEDDS_URI="file://$LOCAL_DDS_XML"
+    echo "[OK] Local Pi mode ($PI_IP): unified local CycloneDDS ($LOCAL_DDS_XML, multicast disabled)"
 else
     CFG_FILE="/tmp/cyclonedds_nav_$$.xml"
     if [ -n "$LAPTOP_IP" ] && [ "$LAPTOP_IP" != "127.0.0.1" ]; then
@@ -135,7 +166,11 @@ else
       <Interfaces>
         $NET_IFACE_XML
       </Interfaces>
+      <AllowMulticast>false</AllowMulticast>
     </General>
+    <Internal>
+      <SocketReceiveBufferSize max="10MB"/>
+    </Internal>
     <Discovery>
       <Peers>
         <Peer Address="127.0.0.1"/>
@@ -160,7 +195,7 @@ pi_ip = sys.argv[1]
 t0 = time.time()
 try:
     res = subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+        ["ssh", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
          f"amr@{pi_ip}", "python3 -c 'import time; print(f\"{time.time():.6f}\")' 2>/dev/null || date +%s.%N"],
         capture_output=True, text=True, timeout=4.5
     )
@@ -204,7 +239,7 @@ else
 
     TARGET_EPOCH=$(python3 -c "import time; print(f'{time.time() + float(\"${HALF_RTT_SEC}\"):.6f}')")
     CLOCK_SYNC_OK=0
-    if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "sudo -n date -s '@${TARGET_EPOCH}'" 2>/dev/null; then
+    if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=accept-new "amr@$PI_IP" "sudo -n date -s '@${TARGET_EPOCH}'" 2>/dev/null; then
         CLOCK_SYNC_OK=1
         echo "  ✅ Clock synchronized successfully with Raspberry Pi!"
     else

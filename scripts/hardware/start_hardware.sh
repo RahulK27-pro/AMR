@@ -63,11 +63,23 @@ if [ ! -f "$WS_DIR/install/agv_description/share/agv_description/launch/hardware
 fi
 
 if [ -d "$WS_DIR/src/agv_navigation" ]; then
-    if [ ! -f "$WS_DIR/install/agv_navigation/share/agv_navigation/package.xml" ] || \
-       [ "$WS_DIR/src/agv_navigation/setup.py" -nt "$WS_DIR/install/agv_navigation/share/agv_navigation/package.xml" ] || \
-       [ -n "$(find "$WS_DIR/src/agv_navigation/agv_navigation" -maxdepth 2 -name '*.py' -newer "$WS_DIR/install/agv_navigation/share/agv_navigation/package.xml" 2>/dev/null)" ]; then
+    AGV_NAV_STAMP="$WS_DIR/install/agv_navigation/share/agv_navigation/package.dsv"
+    if [ ! -f "$AGV_NAV_STAMP" ] || \
+       [ "$WS_DIR/src/agv_navigation/setup.py" -nt "$AGV_NAV_STAMP" ] || \
+       [ -n "$(find "$WS_DIR/src/agv_navigation/agv_navigation" -maxdepth 2 -name '*.py' -newer "$AGV_NAV_STAMP" 2>/dev/null)" ]; then
         echo "[INFO] Build or source update detected. Building agv_navigation package..."
         (cd "$WS_DIR" && colcon build --packages-select agv_navigation --symlink-install)
+    fi
+fi
+
+if [ -d "$WS_DIR/src/m-explore-ros2/explore" ]; then
+    EXPLORE_BIN="$WS_DIR/install/explore_lite/lib/explore_lite/explore"
+    EXPLORE_STAMP="$WS_DIR/install/explore_lite/share/explore_lite/package.dsv"
+    EXPLORE_MSGS_STAMP="$WS_DIR/install/explore_lite_msgs/share/explore_lite_msgs/package.dsv"
+    if [ ! -f "$EXPLORE_MSGS_STAMP" ] || [ ! -f "$EXPLORE_STAMP" ] || [ ! -x "$EXPLORE_BIN" ] || \
+       [ -n "$(find "$WS_DIR/src/m-explore-ros2/explore" "$WS_DIR/src/m-explore-ros2/explore_lite_msgs" -type f -not -path '*/__pycache__/*' -not -name '*.pyc' -newer "$EXPLORE_STAMP" 2>/dev/null | head -n 1)" ]; then
+        echo "[INFO] Build or source update detected. Building explore_lite_msgs & explore_lite..."
+        (cd "$WS_DIR" && colcon build --packages-select explore_lite_msgs explore_lite --symlink-install)
     fi
 fi
 
@@ -83,10 +95,11 @@ fi
 export ROS_DOMAIN_ID=7
 echo "[OK] ROS_DOMAIN_ID=7"
 
-# 4. Configure CycloneDDS for reliable Wi-Fi streaming to Laptop
+# 4. Configure CycloneDDS (Domain 7): unified local loopback when onboard, or unicast peer to Laptop
+unset ROS_LOCALHOST_ONLY
 if dpkg -s ros-jazzy-rmw-cyclonedds-cpp >/dev/null 2>&1; then
-    CFG_FILE="/tmp/cyclonedds_pi.xml"
     if [ -n "$LAPTOP_IP" ]; then
+        CFG_FILE="/tmp/cyclonedds_pi.xml"
         PI_MY_IP=$(ip route get "$LAPTOP_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' || true)
         if [ -z "$PI_MY_IP" ]; then
             PI_MY_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
@@ -104,7 +117,11 @@ if dpkg -s ros-jazzy-rmw-cyclonedds-cpp >/dev/null 2>&1; then
       <Interfaces>
         $NET_IFACE_XML
       </Interfaces>
+      <AllowMulticast>false</AllowMulticast>
     </General>
+    <Internal>
+      <SocketReceiveBufferSize max="10MB"/>
+    </Internal>
     <Discovery>
       <Peers>
         <Peer Address="127.0.0.1"/>
@@ -114,24 +131,41 @@ if dpkg -s ros-jazzy-rmw-cyclonedds-cpp >/dev/null 2>&1; then
   </Domain>
 </CycloneDDS>
 EOF
+        export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+        export CYCLONEDDS_URI="file://$CFG_FILE"
+        echo "[OK] Configured CycloneDDS (rmw_cyclonedds_cpp) bound to ${PI_MY_IP:-auto} -> Peer $LAPTOP_IP"
     else
-        cat <<EOF > "$CFG_FILE"
+        CFG_FILE="/tmp/cyclonedds_local_pi.xml"
+        if [ -f "$SCRIPT_DIR/pi_defaults.sh" ]; then
+            source "$SCRIPT_DIR/pi_defaults.sh"
+            amr_write_local_cyclonedds_xml "$CFG_FILE"
+        else
+            cat <<'EOF' > "$CFG_FILE"
 <?xml version="1.0" encoding="UTF-8" ?>
 <CycloneDDS xmlns="https://cdds.io/config">
   <Domain Id="7">
+    <General>
+      <Interfaces>
+        <NetworkInterface address="127.0.0.1"/>
+      </Interfaces>
+      <AllowMulticast>false</AllowMulticast>
+    </General>
+    <Internal>
+      <SocketReceiveBufferSize max="10MB"/>
+    </Internal>
     <Discovery>
       <Peers>
         <Peer Address="127.0.0.1"/>
-        <Peer Address="255.255.255.255"/>
       </Peers>
     </Discovery>
   </Domain>
 </CycloneDDS>
 EOF
+        fi
+        export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+        export CYCLONEDDS_URI="file://$CFG_FILE"
+        echo "[OK] Configured unified local Pi CycloneDDS ($CFG_FILE, multicast disabled)"
     fi
-    export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-    export CYCLONEDDS_URI="file://$CFG_FILE"
-    echo "[OK] Configured CycloneDDS (rmw_cyclonedds_cpp) bound to $PI_MY_IP -> Peer $LAPTOP_IP"
 else
     echo "[WARN] ros-jazzy-rmw-cyclonedds-cpp is not installed on Pi."
     echo "       If laptop RViz cannot see topics over Wi-Fi, install it on Pi via:"

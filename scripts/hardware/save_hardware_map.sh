@@ -51,8 +51,11 @@ if [ -f /opt/ros/jazzy/setup.bash ]; then
     source /opt/ros/jazzy/setup.bash
 fi
 
+if [ -f "$SCRIPT_DIR/pi_defaults.sh" ]; then
+    source "$SCRIPT_DIR/pi_defaults.sh"
+fi
 if [ -f "$SCRIPT_DIR/env_hardware.sh" ]; then
-    source "$SCRIPT_DIR/env_hardware.sh" "${3:-${AMR_PI_IP:-10.244.248.208}}"
+    source "$SCRIPT_DIR/env_hardware.sh" "${3:-${AMR_PI_IP:-${AMR_DEFAULT_PI_IP:-100.94.180.64}}}"
 else
     export ROS_DOMAIN_ID=7
     if dpkg -s ros-jazzy-rmw-cyclonedds-cpp >/dev/null 2>&1; then

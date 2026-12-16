@@ -72,7 +72,7 @@ IMU_I2C_BUS    = 1    # /dev/i2c-1
 IMU_I2C_ADDR   = 0x68 # MPU9250 (AD0 → GND)
 MAG_I2C_ADDR   = 0x0C # AK8963 magnetometer (internal to MPU9250)
 
-LIDAR_PORT     = "/dev/ttyUSB0"
+LIDAR_PORT     = "/dev/amr_lidar" if os.path.exists("/dev/amr_lidar") else "/dev/ttyUSB0"
 LIDAR_BAUD     = 115200
 
 PWM_FREQ       = 1000  # Hz

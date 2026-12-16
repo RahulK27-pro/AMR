@@ -124,7 +124,7 @@ def main():
     print(f"  Visual Image File   : {output_vis}")
     print("==================================================================")
     print(f"  You can now start navigation with:")
-    print(f"    ./scripts/hardware/start_hardware_nav.sh 10.244.248.208 {stem}")
+    print(f"    ./scripts/hardware/start_hardware_nav.sh 100.94.180.64 {stem}")
     print("==================================================================")
 
 

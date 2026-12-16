@@ -14,7 +14,11 @@
 
 set -e
 
-PI_IP="${1:-10.244.248.208}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/pi_defaults.sh" ]; then
+    source "$SCRIPT_DIR/pi_defaults.sh"
+fi
+PI_IP="${1:-${AMR_PI_IP:-${AMR_DEFAULT_PI_IP:-100.94.180.64}}}"
 
 # Automatically detect laptop IP on the route to the Pi
 LAPTOP_IP=$(ip route get "$PI_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' || true)
@@ -57,7 +61,11 @@ cat <<EOF > "$CFG_FILE"
       <Interfaces>
         $NET_IFACE_XML
       </Interfaces>
+      <AllowMulticast>false</AllowMulticast>
     </General>
+    <Internal>
+      <SocketReceiveBufferSize max="10MB"/>
+    </Internal>
     <Discovery>
       <Peers>
         <Peer Address="127.0.0.1"/>

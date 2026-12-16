@@ -14,7 +14,12 @@
 
 set -e
 
-PI_IP="${1:-10.244.248.208}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$SCRIPT_DIR/pi_defaults.sh" ]; then
+    source "$SCRIPT_DIR/pi_defaults.sh"
+fi
+
+PI_IP="${1:-${AMR_PI_IP:-${AMR_DEFAULT_PI_IP:-100.94.180.64}}}"
 
 IS_LOCAL_PI=0
 if [ -z "$PI_IP" ] || [ "$PI_IP" = "127.0.0.1" ] || [ "$PI_IP" = "localhost" ] || [ "$PI_IP" = "::1" ]; then
@@ -57,13 +62,28 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WS_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-# 2. Build agv_description if config, launch, or rviz changed
+# 2. Build agv_description / agv_navigation / explore_lite if config, launch, or source changed
 if [ ! -f "$WS_DIR/install/agv_description/share/agv_description/launch/hardware_mapping.launch.py" ] || \
+   [ ! -f "$WS_DIR/install/agv_description/share/agv_description/config/nav2_params_hardware_explore.yaml" ] || \
+   [ ! -f "$WS_DIR/install/agv_description/share/agv_description/config/nav2_explore_bt.xml" ] || \
    [ "$WS_DIR/src/agv_description/launch/hardware_mapping.launch.py" -nt "$WS_DIR/install/agv_description/share/agv_description/launch/hardware_mapping.launch.py" ] || \
    [ "$WS_DIR/src/agv_description/config/agv_hardware_mapping.rviz" -nt "$WS_DIR/install/agv_description/share/agv_description/config/agv_hardware_mapping.rviz" ] || \
-   [ "$WS_DIR/src/agv_description/config/mapper_params_hardware.yaml" -nt "$WS_DIR/install/agv_description/share/agv_description/config/mapper_params_hardware.yaml" ]; then
+   [ "$WS_DIR/src/agv_description/config/mapper_params_hardware.yaml" -nt "$WS_DIR/install/agv_description/share/agv_description/config/mapper_params_hardware.yaml" ] || \
+   [ "$WS_DIR/src/agv_description/config/nav2_params_hardware_explore.yaml" -nt "$WS_DIR/install/agv_description/share/agv_description/config/nav2_params_hardware_explore.yaml" ] || \
+   [ "$WS_DIR/src/agv_description/config/nav2_explore_bt.xml" -nt "$WS_DIR/install/agv_description/share/agv_description/config/nav2_explore_bt.xml" ]; then
     echo "[INFO] Updating agv_description installation..."
     (cd "$WS_DIR" && colcon build --packages-select agv_description --symlink-install)
+fi
+
+if [ -d "$WS_DIR/src/m-explore-ros2/explore" ]; then
+    EXPLORE_BIN="$WS_DIR/install/explore_lite/lib/explore_lite/explore"
+    EXPLORE_STAMP="$WS_DIR/install/explore_lite/share/explore_lite/package.dsv"
+    EXPLORE_MSGS_STAMP="$WS_DIR/install/explore_lite_msgs/share/explore_lite_msgs/package.dsv"
+    if [ ! -f "$EXPLORE_MSGS_STAMP" ] || [ ! -f "$EXPLORE_STAMP" ] || [ ! -x "$EXPLORE_BIN" ] || \
+       [ -n "$(find "$WS_DIR/src/m-explore-ros2/explore" "$WS_DIR/src/m-explore-ros2/explore_lite_msgs" -type f -not -path '*/__pycache__/*' -not -name '*.pyc' -newer "$EXPLORE_STAMP" 2>/dev/null | head -n 1)" ]; then
+        echo "[INFO] Updating explore_lite_msgs & explore_lite installation..."
+        (cd "$WS_DIR" && colcon build --packages-select explore_lite_msgs explore_lite --symlink-install)
+    fi
 fi
 
 if [ -f "$WS_DIR/install/setup.bash" ]; then
@@ -77,8 +97,34 @@ export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 unset ROS_LOCALHOST_ONLY
 
 if [ "$IS_LOCAL_PI" = "1" ]; then
-    unset CYCLONEDDS_URI
-    echo "[OK] Local Pi mode ($PI_IP): CycloneDDS running without loopback-only lock-in"
+    LOCAL_DDS_XML="/tmp/cyclonedds_local_pi.xml"
+    if declare -f amr_write_local_cyclonedds_xml >/dev/null 2>&1; then
+        amr_write_local_cyclonedds_xml "$LOCAL_DDS_XML"
+    else
+        cat <<'EOF' > "$LOCAL_DDS_XML"
+<?xml version="1.0" encoding="UTF-8" ?>
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain Id="7">
+    <General>
+      <Interfaces>
+        <NetworkInterface address="127.0.0.1"/>
+      </Interfaces>
+      <AllowMulticast>false</AllowMulticast>
+    </General>
+    <Internal>
+      <SocketReceiveBufferSize max="10MB"/>
+    </Internal>
+    <Discovery>
+      <Peers>
+        <Peer Address="127.0.0.1"/>
+      </Peers>
+    </Discovery>
+  </Domain>
+</CycloneDDS>
+EOF
+    fi
+    export CYCLONEDDS_URI="file://$LOCAL_DDS_XML"
+    echo "[OK] Local Pi mode ($PI_IP): unified local CycloneDDS ($LOCAL_DDS_XML, multicast disabled)"
     echo "[INFO] Local Pi mode ($PI_IP) — skipping SSH clock sync and remote pkill."
 else
     CFG_FILE="/tmp/cyclonedds_mapping_$$.xml"
@@ -117,12 +163,12 @@ EOF
     # 3b. Best-effort RTT-compensated sub-second clock sync & remote Pi SLAM collision check
     echo "[INFO] Synchronizing system clock with Raspberry Pi ($PI_IP)..."
     T0=$(date +%s.%N)
-    if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "true" 2>/dev/null; then
+    if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=accept-new "amr@$PI_IP" "true" 2>/dev/null; then
         T1=$(date +%s.%N)
         TARGET_EPOCH=$(python3 -c "t0=float('$T0'); t1=float('$T1'); print(f'{t1 + 0.5*(t1-t0):.6f}')" 2>/dev/null || date +%s.%N)
-        if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "sudo -n date -u -s '@${TARGET_EPOCH}'" 2>/dev/null; then
+        if ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=accept-new "amr@$PI_IP" "sudo -n date -u -s '@${TARGET_EPOCH}'" 2>/dev/null; then
             M0=$(date +%s.%N)
-            PI_EPOCH=$(ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" "python3 -c 'import time; print(f\"{time.time():.6f}\")' 2>/dev/null || date +%s.%N" 2>/dev/null || true)
+            PI_EPOCH=$(ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=accept-new "amr@$PI_IP" "python3 -c 'import time; print(f\"{time.time():.6f}\")' 2>/dev/null || date +%s.%N" 2>/dev/null || true)
             M1=$(date +%s.%N)
             if [ -n "$PI_EPOCH" ]; then
                 SKEW_MS=$(python3 -c "m0=float('$M0'); m1=float('$M1'); pe=float('$PI_EPOCH'); mid=0.5*(m0+m1); print(f'{(pe-mid)*1000.0:.1f}')" 2>/dev/null || true)
@@ -143,7 +189,7 @@ EOF
     else
         echo "  ⚠️  [WARN] Could not reach Raspberry Pi ($PI_IP) over passwordless SSH for clock sync."
     fi
-    ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=no "amr@$PI_IP" \
+    ssh -o ConnectTimeout=3 -o BatchMode=yes -o StrictHostKeyChecking=accept-new "amr@$PI_IP" \
         "pkill -INT -f '[s]lam_toolbox|[a]sync_slam_toolbox_node|[s]tatic_transform_publisher.*map.*odom' 2>/dev/null || true" 2>/dev/null || true
 fi
 

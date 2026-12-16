@@ -28,6 +28,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WS_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+if [ -f "$SCRIPT_DIR/pi_defaults.sh" ]; then
+    source "$SCRIPT_DIR/pi_defaults.sh"
+fi
 
 # ---------------------------------------------------------------------------
 # Argument & environment configuration
@@ -36,7 +39,7 @@ DIRECTION="push"
 DO_BUILD=true
 DO_UI_BUILD=true
 DO_RESTART=true
-PI_IP="${PI_IP:-${AMR_PI_IP:-10.244.248.208}}"
+PI_IP="${PI_IP:-${AMR_PI_IP:-${AMR_DEFAULT_PI_IP:-100.94.180.64}}}"
 PI_USER="${PI_USER:-${AMR_PI_USER:-amr}}"
 PI_DIR="${PI_DIR:-${AMR_PI_DIR:-}}"
 
@@ -69,7 +72,27 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if ! [[ "$PI_IP" =~ ^[A-Za-z0-9._:-]+$ ]] || ! [[ "$PI_USER" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+    echo "[FAIL] Invalid PI_USER or PI_IP" >&2
+    exit 1
+fi
+
 PI="$PI_USER@$PI_IP"
+SSH_OPTS=(-o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+RSYNC_SSH="ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+
+_remote_ws_mkdir() {
+    local sub_rel="$1"
+    ssh "${SSH_OPTS[@]}" "$PI" bash -s -- "$PI_DIR" "$sub_rel" <<'EOF'
+set -e
+case "$1" in
+    "~") PI_WS="$HOME" ;;
+    "~/"*) PI_WS="$HOME/${1#~/}" ;;
+    *) PI_WS="$1" ;;
+esac
+mkdir -p "$PI_WS/$2"
+EOF
+}
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -95,7 +118,7 @@ fi
 ok "Pi is reachable."
 
 if [ -z "$PI_DIR" ]; then
-    PI_DIR=$(ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no "$PI" \
+    PI_DIR=$(ssh "${SSH_OPTS[@]}" "$PI" \
         'if [ -d "$HOME/AMR/AMR-main/src" ] || [ -f "$HOME/AMR/AMR-main/scripts/hardware/start_hardware.sh" ]; then echo "~/AMR/AMR-main"; elif [ -d "$HOME/AMR/src" ] || [ -f "$HOME/AMR/scripts/hardware/start_hardware.sh" ]; then echo "~/AMR"; else echo "~/AMR"; fi' \
         2>/dev/null || echo "~/AMR")
 fi
@@ -104,14 +127,6 @@ if [ -z "$PI_DIR" ]; then
     PI_DIR="~/AMR"
 fi
 
-# Convert leading ~/ to $HOME/ for double-quoted remote SSH mkdir commands
-if [ "$PI_DIR" = "~" ]; then
-    PI_DIR_REMOTE='$HOME'
-elif [[ "$PI_DIR" == "~/"* ]]; then
-    PI_DIR_REMOTE="\$HOME/${PI_DIR#"~/"}"
-else
-    PI_DIR_REMOTE="$PI_DIR"
-fi
 PI_AMR="$PI:$PI_DIR"
 info "Target Pi workspace: $PI_DIR"
 
@@ -120,13 +135,15 @@ info "Target Pi workspace: $PI_DIR"
 # ---------------------------------------------------------------------------
 info "Syncing system clock (sub-second RTT-compensated)..."
 T0=$(date +%s.%N)
-if ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no "$PI" "true" &>/dev/null; then
+if ssh "${SSH_OPTS[@]}" "$PI" "true" &>/dev/null; then
     T1=$(date +%s.%N)
     TARGET_EPOCH=$(python3 -c "t0=float('$T0'); t1=float('$T1'); print(f'{t1 + 0.5*(t1-t0):.6f}')" 2>/dev/null || date +%s.%N)
-    if ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
-           "$PI" "sudo -n date -u -s '@${TARGET_EPOCH}'" &>/dev/null; then
+    if [[ "$TARGET_EPOCH" =~ ^[0-9]+(\.[0-9]+)?$ ]] && ssh "${SSH_OPTS[@]}" \
+           "$PI" bash -s -- "$TARGET_EPOCH" <<'EOF' &>/dev/null; then
+sudo -n date -u -s "@$1"
+EOF
         M0=$(date +%s.%N)
-        PI_EPOCH=$(ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
+        PI_EPOCH=$(ssh "${SSH_OPTS[@]}" \
             "$PI" "python3 -c 'import time; print(f\"{time.time():.6f}\")' 2>/dev/null || date +%s.%N" 2>/dev/null || true)
         M1=$(date +%s.%N)
         if [ -n "$PI_EPOCH" ]; then
@@ -161,7 +178,7 @@ do_push() {
 
     # 1. ROS2 source packages (Python nodes, launch files, URDF, configs)
     info "[1/6] Syncing src/ (ROS2 packages)..."
-    SRC_SYNC_OUT=$(rsync -avz --delete --itemize-changes \
+    SRC_SYNC_OUT=$(rsync -avz -e "$RSYNC_SSH" --delete --itemize-changes \
         --exclude='build' --exclude='install' --exclude='log' \
         --exclude='.git' --exclude='*.pyc' --exclude='__pycache__' \
         --exclude='node_modules' --exclude='.venv*' \
@@ -176,17 +193,17 @@ do_push() {
 
     # 2. Hardware & diagnostic scripts (exclude laptop-specific config/cyclonedds.xml)
     info "[2/6] Syncing scripts/hardware/ and scripts/diagnostics/ (excluding config/cyclonedds.xml)..."
-    ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
-        "$PI" "mkdir -p ${PI_DIR_REMOTE}/scripts/hardware ${PI_DIR_REMOTE}/scripts/diagnostics"
-    rsync -avz --exclude='__pycache__' --exclude='*.pyc' --exclude='.venv*' \
+    _remote_ws_mkdir "scripts/hardware"
+    _remote_ws_mkdir "scripts/diagnostics"
+    rsync -avz -e "$RSYNC_SSH" --exclude='__pycache__' --exclude='*.pyc' --exclude='.venv*' \
         "$WS_DIR/scripts/hardware/" "$PI_AMR/scripts/hardware/"
-    rsync -avz --exclude='__pycache__' --exclude='*.pyc' --exclude='.venv*' \
+    rsync -avz -e "$RSYNC_SSH" --exclude='__pycache__' --exclude='*.pyc' --exclude='.venv*' \
         "$WS_DIR/scripts/diagnostics/" "$PI_AMR/scripts/diagnostics/"
     ok "Scripts synced (laptop-specific config/cyclonedds.xml excluded)."
 
     # 3. Maps (yaml + pgm/png + graph json across structured subdirectories)
     info "[3/6] Syncing maps/ to Pi..."
-    rsync -avz --prune-empty-dirs \
+    rsync -avz -e "$RSYNC_SSH" --prune-empty-dirs \
         --include='*/' \
         --include='*.yaml' --include='*.pgm' --include='*.png' \
         --include='*.json' --exclude='*' \
@@ -196,7 +213,7 @@ do_push() {
     # 4. Navigation parameters / config files (optional agv_navigation/config if present)
     if [ -d "$WS_DIR/src/agv_navigation/config" ]; then
         info "[4/6] Syncing agv_navigation config files..."
-        rsync -avz \
+        rsync -avz -e "$RSYNC_SSH" \
             --exclude='cyclonedds.xml' \
             --include='*.yaml' --include='*.xml' --include='*.rviz' --exclude='*' \
             "$WS_DIR/src/agv_navigation/config/" \
@@ -210,9 +227,8 @@ do_push() {
     BRIDGE_CHANGED=0
     if [ -d "$WS_DIR/app/bridge" ]; then
         info "[5/6] Syncing app/bridge/..."
-        ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
-            "$PI" "mkdir -p ${PI_DIR_REMOTE}/app/bridge"
-        BRIDGE_SYNC_OUT=$(rsync -avz --delete --itemize-changes \
+        _remote_ws_mkdir "app/bridge"
+        BRIDGE_SYNC_OUT=$(rsync -avz -e "$RSYNC_SSH" --delete --itemize-changes \
             --exclude='__pycache__' --exclude='*.pyc' \
             --exclude='node_modules' --exclude='.venv*' \
             --exclude='build' --exclude='install' --exclude='log' \
@@ -254,9 +270,8 @@ do_push() {
     DIST_CHANGED=0
     if [ -d "$UI_DIR/dist" ]; then
         info "[6/6] Syncing app/web_dashboard/dist/..."
-        ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
-            "$PI" "mkdir -p ${PI_DIR_REMOTE}/app/web_dashboard/dist"
-        DIST_SYNC_OUT=$(rsync -avz --delete --itemize-changes \
+        _remote_ws_mkdir "app/web_dashboard/dist"
+        DIST_SYNC_OUT=$(rsync -avz -e "$RSYNC_SSH" --delete --itemize-changes \
             --exclude='node_modules' --exclude='.venv*' \
             "$UI_DIR/dist/" "$PI_AMR/app/web_dashboard/dist/")
         echo "$DIST_SYNC_OUT"
@@ -271,31 +286,73 @@ do_push() {
     echo ""
     ok "PUSH complete."
 
+    DID_BUILD=0
     if [ "$DO_BUILD" = true ]; then
-        NEED_BUILD="$SRC_CHANGED"
-        if [ "$NEED_BUILD" -eq 0 ]; then
-            if ! ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
-                    "$PI" "[ -d ${PI_DIR_REMOTE}/install/agv_description ] && [ -d ${PI_DIR_REMOTE}/install/agv_navigation ]" &>/dev/null; then
-                NEED_BUILD=1
-            fi
-        fi
-        if [ "$NEED_BUILD" -eq 1 ]; then
-            info "Running remote colcon build on Pi (agv_description agv_navigation)..."
-            ssh -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no \
-                "$PI" "source /opt/ros/jazzy/setup.bash && cd ${PI_DIR_REMOTE} && colcon build --packages-select agv_description agv_navigation --symlink-install"
-            ok "Remote colcon build complete."
+        BUILD_PKGS=$(ssh "${SSH_OPTS[@]}" "$PI" bash -s -- "$SRC_CHANGED" "$PI_DIR" <<'EOF'
+SRC_CHANGED_ARG="$1"
+case "$2" in
+    "~") PI_WS="$HOME" ;;
+    "~/"*) PI_WS="$HOME/${2#~/}" ;;
+    *) PI_WS="$2" ;;
+esac
+PKGS=""
+EXPLORE_BIN="$PI_WS/install/explore_lite/lib/explore_lite/explore"
+EXPLORE_STAMP="$PI_WS/install/explore_lite/share/explore_lite/package.dsv"
+EXPLORE_MSGS_STAMP="$PI_WS/install/explore_lite_msgs/share/explore_lite_msgs/package.dsv"
+NEED_EXPLORE=0
+if [ ! -f "$EXPLORE_MSGS_STAMP" ] || [ ! -f "$EXPLORE_STAMP" ] || [ ! -x "$EXPLORE_BIN" ]; then
+    NEED_EXPLORE=1
+elif [ -d "$PI_WS/src/m-explore-ros2" ] && [ -n "$(find "$PI_WS/src/m-explore-ros2/explore" "$PI_WS/src/m-explore-ros2/explore_lite_msgs" -type f -not -path '*/__pycache__/*' -not -name '*.pyc' -newer "$EXPLORE_STAMP" 2>/dev/null | head -n 1)" ]; then
+    NEED_EXPLORE=1
+fi
+if [ "$NEED_EXPLORE" -eq 1 ]; then
+    PKGS="explore_lite_msgs explore_lite"
+fi
+
+NEED_AGV=0
+AGV_DESC_STAMP="$PI_WS/install/agv_description/share/agv_description/package.dsv"
+AGV_NAV_STAMP="$PI_WS/install/agv_navigation/share/agv_navigation/package.dsv"
+if [ "$SRC_CHANGED_ARG" -eq 1 ] || [ ! -f "$AGV_DESC_STAMP" ] || [ ! -f "$AGV_NAV_STAMP" ]; then
+    NEED_AGV=1
+elif [ -n "$(find "$PI_WS/src/agv_description" -type f -not -path '*/__pycache__/*' -not -name '*.pyc' -newer "$AGV_DESC_STAMP" 2>/dev/null | head -n 1)" ] || \
+     [ -n "$(find "$PI_WS/src/agv_navigation" -maxdepth 3 -type f -not -path '*/__pycache__/*' -not -name '*.pyc' -newer "$AGV_NAV_STAMP" 2>/dev/null | head -n 1)" ]; then
+    NEED_AGV=1
+fi
+if [ "$NEED_AGV" -eq 1 ]; then
+    PKGS="${PKGS:+$PKGS }agv_description agv_navigation"
+fi
+echo "$PKGS"
+EOF
+        )
+        BUILD_PKGS="$(echo "$BUILD_PKGS" | xargs || true)"
+        if [ -n "$BUILD_PKGS" ]; then
+            info "Running remote colcon build on Pi ($BUILD_PKGS)..."
+            ssh "${SSH_OPTS[@]}" "$PI" bash -s -- "$PI_DIR" $BUILD_PKGS <<'EOF'
+set -e
+case "$1" in
+    "~") PI_WS="$HOME" ;;
+    "~/"*) PI_WS="$HOME/${1#~/}" ;;
+    *) PI_WS="$1" ;;
+esac
+shift
+source /opt/ros/jazzy/setup.bash
+cd "$PI_WS"
+colcon build --packages-select "$@" --symlink-install
+EOF
+            DID_BUILD=1
+            ok "Remote colcon build complete ($BUILD_PKGS)."
         else
-            info "No src/ changes detected and install/ present — skipping remote colcon build."
+            info "No src/ changes or stale packages detected and install/ present — skipping remote colcon build."
         fi
     else
         info "--no-build specified — skipping remote colcon build."
     fi
 
-    if [ "$DO_RESTART" = true ] && [ $((SRC_CHANGED + BRIDGE_CHANGED + DIST_CHANGED)) -gt 0 ]; then
-        if ssh -o ConnectTimeout=4 -o BatchMode=yes -o StrictHostKeyChecking=no \
+    if [ "$DO_RESTART" = true ] && [ $((SRC_CHANGED + BRIDGE_CHANGED + DIST_CHANGED + DID_BUILD)) -gt 0 ]; then
+        if ssh "${SSH_OPTS[@]}" \
                 "$PI" "systemctl is-active --quiet amr-bridge.service" &>/dev/null; then
             info "Restarting amr-bridge.service on Pi..."
-            if ssh -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=no \
+            if ssh "${SSH_OPTS[@]}" \
                     "$PI" "sudo -n systemctl restart amr-bridge.service" &>/dev/null; then
                 ok "amr-bridge.service restarted on Pi."
             else
@@ -319,7 +376,7 @@ do_pull() {
     # 1. Maps created on Pi (new SLAM sessions)
     info "[1/2] Pulling maps/ from Pi..."
     mkdir -p "$WS_DIR/maps"
-    rsync -avz --prune-empty-dirs \
+    rsync -avz -e "$RSYNC_SSH" --prune-empty-dirs \
         --include='*/' \
         --include='*.yaml' --include='*.pgm' --include='*.png' \
         --include='*.json' --exclude='*' \
@@ -329,7 +386,7 @@ do_pull() {
     # 2. Any new logs or diagnostics (logs/)
     info "[2/2] Pulling logs/ from Pi (if exists)..."
     mkdir -p "$WS_DIR/logs/pi"
-    rsync -avz \
+    rsync -avz -e "$RSYNC_SSH" \
         "$PI_AMR/logs/" "$WS_DIR/logs/pi/" 2>/dev/null \
     && ok "logs/ pulled." \
     || warn "No logs/ on Pi — skipped."

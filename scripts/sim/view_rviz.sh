@@ -19,10 +19,14 @@ fi
 export DISPLAY="${DISPLAY:-:0}"
 export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
 
-# WSL2 stable rendering
-export LIBGL_ALWAYS_SOFTWARE=1
-export GALLIUM_DRIVER=llvmpipe
-export MESA_GL_VERSION_OVERRIDE=4.5
+# WSL2 / simulation software rendering only (keep native OpenGL on Pi 5 hardware)
+if [ -f /etc/wsl.conf ] || [ "${AMR_MODE:-sim}" = "sim" ]; then
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export GALLIUM_DRIVER=llvmpipe
+    export MESA_GL_VERSION_OVERRIDE=4.5
+else
+    unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER
+fi
 
 MODE="${1:-}"
 AMR_MODE_ENV="${AMR_MODE:-sim}"
@@ -44,7 +48,10 @@ fi
 if [ "$MODE" = "hw_nav" ] || [ "$MODE" = "hardware" ] || [ "$MODE" = "hw_explore" ] || [ "$MODE" = "hw_mapping" ] || [ "$AMR_MODE_ENV" = "hardware" ]; then
     unset ROS_LOCALHOST_ONLY
     if [ -z "$CYCLONEDDS_URI" ] && [ -f "$WS_DIR/scripts/hardware/env_hardware.sh" ]; then
-        source "$WS_DIR/scripts/hardware/env_hardware.sh" "${AMR_PI_IP:-10.244.248.208}"
+        if [ -f "$WS_DIR/scripts/hardware/pi_defaults.sh" ]; then
+            source "$WS_DIR/scripts/hardware/pi_defaults.sh"
+        fi
+        source "$WS_DIR/scripts/hardware/env_hardware.sh" "${AMR_PI_IP:-${AMR_DEFAULT_PI_IP:-100.94.180.64}}"
     else
         export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-7}"
         export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
