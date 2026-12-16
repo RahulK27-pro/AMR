@@ -28,10 +28,14 @@ import argparse
 import asyncio
 import atexit
 import base64
+import contextvars
+import hashlib
 import io
+import ipaddress
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import signal
@@ -43,13 +47,57 @@ import time
 import heapq
 import logging
 import shutil
+import urllib.parse
 import yaml
 from collections import deque
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 from typing import List, Optional, Tuple, Dict, Any
 
 logger = logging.getLogger("amr_bridge")
 logging.basicConfig(level=logging.INFO)
+
+DEFAULT_PI_IP = (os.environ.get("AMR_DEFAULT_PI_IP") or "100.94.180.64").strip()
+
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def sanitize_log_text(text: str) -> str:
+    """Strip NUL bytes, ANSI escape sequences, and stray control characters from logs."""
+    if not isinstance(text, str):
+        text = str(text)
+    cleaned = text.replace("\x00", "")
+    cleaned = _ANSI_OSC_RE.sub("", cleaned)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _ANSI_ESC_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "")
+    cleaned = _CTRL_CHARS_RE.sub("", cleaned)
+    return cleaned
+
+
+def sanitize_log_file(log_path: Path) -> bool:
+    """In-place sanitize NUL/ANSI/binary sequences in a writable log file while preserving inode."""
+    try:
+        if not log_path.is_file() or not os.access(log_path, os.R_OK | os.W_OK):
+            return False
+        raw = log_path.read_bytes()
+        if not raw:
+            return False
+        if b"\x00" not in raw and b"\x1b" not in raw and b"\r" not in raw:
+            return False
+        cleaned = sanitize_log_text(raw.decode("utf-8", errors="replace")).encode("utf-8")
+        if cleaned != raw:
+            with open(log_path, "r+b") as f:
+                f.seek(0)
+                f.write(cleaned)
+                f.truncate()
+            return True
+    except Exception:
+        return False
+    return False
 
 
 def _resolve_workspace_root() -> Path:
@@ -63,6 +111,197 @@ def _resolve_workspace_root() -> Path:
 
 
 _WS_EARLY = _resolve_workspace_root()
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 Security Primitives — Input Validators, Auth, Motion Lease, Origin
+# ---------------------------------------------------------------------------
+
+_SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SAFE_WORLD_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.(?:world|sdf))?$")
+_SAFE_PI_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def validate_identifier(value: Optional[str], label: str = "identifier") -> str:
+    """Strictly validate map names, place IDs, and resource identifiers (^[A-Za-z0-9_-]+$)."""
+    if value is None:
+        raise ValueError(f"Missing {label}")
+    raw = str(value).strip()
+    if not raw or not _SAFE_IDENTIFIER_RE.fullmatch(raw):
+        raise ValueError(f"Invalid {label}: must match ^[A-Za-z0-9_-]+$")
+    return raw
+
+
+def validate_world_name(value: Optional[str]) -> str:
+    """Strictly validate Gazebo world filename against ^[A-Za-z0-9_-]+(.world|.sdf)?$."""
+    raw = (value or "hospital.world").strip()
+    if not raw or not _SAFE_WORLD_RE.fullmatch(raw):
+        raise ValueError("Invalid world name: must match ^[A-Za-z0-9_-]+(.world|.sdf)?$")
+    return raw if (raw.endswith(".world") or raw.endswith(".sdf")) else f"{raw}.world"
+
+
+def validate_pi_ip(value: Optional[str]) -> str:
+    """Strictly validate Raspberry Pi address (loopback, localhost, or IPv4)."""
+    raw = (value or "").strip()
+    if not raw:
+        raise ValueError("Empty Pi IP address")
+    if raw.lower() in ("127.0.0.1", "localhost", "::1"):
+        return raw.lower()
+    try:
+        ip_obj = ipaddress.ip_address(raw)
+        return str(ip_obj)
+    except ValueError:
+        raise ValueError(f"Invalid Pi IP address '{raw}'")
+
+
+def _ensure_contained_path(candidate: Path, allowed_roots: List[Path]) -> Path:
+    """Resolve candidate path and verify it stays strictly within one of allowed_roots."""
+    resolved = candidate.resolve()
+    for root in allowed_roots:
+        try:
+            root_resolved = root.resolve()
+            if resolved.is_relative_to(root_resolved):
+                return resolved
+        except Exception:
+            continue
+    raise ValueError(f"Path '{candidate}' escapes allowed directories")
+
+
+def _build_ros_exec_argv(ws_root: Path, cmd_args: List[str]) -> List[str]:
+    """Build a shell=False argv that sources ROS 2 + workspace overlay and execs cmd_args via $@."""
+    script = (
+        "set -e; "
+        "source /opt/ros/jazzy/setup.bash; "
+        'if [ -f "$1/install/setup.bash" ]; then source "$1/install/setup.bash"; fi; '
+        "shift; "
+        'exec "$@"'
+    )
+    return ["/bin/bash", "-c", script, "amr-ros-exec", str(ws_root), *cmd_args]
+
+
+class MotionLeaseManager:
+    """Enforces an exclusive time-bounded single-operator control lease across devices/browsers."""
+
+    def __init__(self, ttl_sec: Optional[float] = None):
+        self.lock = threading.Lock()
+        self._ttl_sec = self._resolve_ttl(ttl_sec)
+        self._holder_id: Optional[str] = None
+        self._holder_label: Optional[str] = None
+        self._holder_ip: Optional[str] = None
+        self._holder_sid: Optional[str] = None
+        self._acquired_at: float = 0.0
+        self._expires_at: float = 0.0
+
+    @staticmethod
+    def _resolve_ttl(explicit: Optional[float]) -> float:
+        if explicit is not None:
+            return max(0.5, float(explicit))
+        try:
+            return max(0.5, float(os.environ.get("AMR_LEASE_TTL_SEC", "30.0")))
+        except Exception:
+            return 30.0
+
+    @property
+    def ttl_sec(self) -> float:
+        return self._ttl_sec
+
+    def set_ttl(self, ttl_sec: float) -> None:
+        with self.lock:
+            self._ttl_sec = max(0.5, float(ttl_sec))
+
+    def _expire_if_needed_locked(self, now: float) -> None:
+        if self._holder_id is not None and now >= self._expires_at:
+            self._holder_id = None
+            self._holder_label = None
+            self._holder_ip = None
+            self._holder_sid = None
+            self._acquired_at = 0.0
+            self._expires_at = 0.0
+
+    def _snapshot_locked(self, now: float) -> dict:
+        self._expire_if_needed_locked(now)
+        active = self._holder_id is not None
+        remaining = max(0.0, self._expires_at - now) if active else 0.0
+        return {
+            "active": active,
+            "holder_id": self._holder_id,
+            "holder_label": self._holder_label,
+            "holder_ip": self._holder_ip,
+            "acquired_at": round(self._acquired_at, 3) if active else None,
+            "expires_at": round(self._expires_at, 3) if active else None,
+            "remaining_sec": round(remaining, 2),
+            "ttl_sec": round(self._ttl_sec, 2),
+        }
+
+    def get_status(self) -> dict:
+        with self.lock:
+            return self._snapshot_locked(time.monotonic())
+
+    def acquire_or_check(
+        self,
+        holder_id: str,
+        holder_label: Optional[str] = None,
+        holder_ip: Optional[str] = None,
+        sid: Optional[str] = None,
+        force: bool = False,
+        acquire: bool = True,
+    ) -> Tuple[bool, Optional[str], dict]:
+        now = time.monotonic()
+        clean_id = (holder_id or "").strip()
+        if not clean_id:
+            return False, "Missing client lease identity", self.get_status()
+        with self.lock:
+            self._expire_if_needed_locked(now)
+            if self._holder_id is None:
+                if not acquire:
+                    return True, None, self._snapshot_locked(now)
+                self._acquired_at = now
+                self._holder_id = clean_id
+                self._holder_label = holder_label or clean_id
+                self._holder_ip = holder_ip
+                self._holder_sid = sid
+                self._expires_at = now + self._ttl_sec
+                return True, None, self._snapshot_locked(now)
+            if self._holder_id == clean_id or force:
+                if self._holder_id != clean_id:
+                    self._acquired_at = now
+                self._holder_id = clean_id
+                self._holder_label = holder_label or clean_id
+                self._holder_ip = holder_ip
+                self._holder_sid = sid
+                self._expires_at = now + self._ttl_sec
+                return True, None, self._snapshot_locked(now)
+            snap = self._snapshot_locked(now)
+            err = (
+                f"Control lease currently held by {self._holder_label or self._holder_id} "
+                f"({snap['remaining_sec']:.0f}s remaining). Release or reclaim control to override."
+            )
+            return False, err, snap
+
+    def release(self, holder_id: Optional[str] = None, sid: Optional[str] = None, force: bool = False) -> Tuple[bool, Optional[str], dict]:
+        now = time.monotonic()
+        with self.lock:
+            self._expire_if_needed_locked(now)
+            if self._holder_id is None:
+                return True, None, self._snapshot_locked(now)
+            matches_holder = bool(holder_id and self._holder_id == holder_id)
+            matches_sid = bool(sid and self._holder_sid == sid)
+            if force or matches_holder or matches_sid:
+                self._holder_id = None
+                self._holder_label = None
+                self._holder_ip = None
+                self._holder_sid = None
+                self._acquired_at = 0.0
+                self._expires_at = 0.0
+                return True, None, self._snapshot_locked(now)
+            snap = self._snapshot_locked(now)
+            return False, f"Cannot release lease held by {self._holder_label or self._holder_id}.", snap
+
+
+lease_mgr = MotionLeaseManager()
+_CURRENT_CLIENT_CTX: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "amr_current_client_ctx", default=None
+)
 
 
 def _is_loopback_ip(ip_str: Optional[str]) -> bool:
@@ -93,26 +332,128 @@ def _get_local_host_ips() -> set:
 
 
 _LOCAL_HOST_IPS = _get_local_host_ips()
+_LOCAL_HOST_IPS_LOCK = threading.Lock()
+_LOCAL_HOST_IPS_TS = time.monotonic()
+
+
+def _refresh_local_host_ips() -> set:
+    global _LOCAL_HOST_IPS, _LOCAL_HOST_IPS_TS
+    now = time.monotonic()
+    with _LOCAL_HOST_IPS_LOCK:
+        if (now - _LOCAL_HOST_IPS_TS) < 10.0:
+            return _LOCAL_HOST_IPS
+    fresh = _get_local_host_ips()
+    with _LOCAL_HOST_IPS_LOCK:
+        _LOCAL_HOST_IPS = fresh
+        _LOCAL_HOST_IPS_TS = time.monotonic()
+        return _LOCAL_HOST_IPS
 
 
 def _is_local_pi(pi_ip: Optional[str]) -> bool:
     raw = (pi_ip or "").strip().lower()
     if _is_loopback_ip(raw):
         return True
-    return raw in _LOCAL_HOST_IPS
+    return raw in _refresh_local_host_ips()
+
+
+def _split_host_port(host_header: Optional[str]) -> Tuple[Optional[str], Optional[int]]:
+    if not host_header:
+        return None, None
+    raw = host_header.strip()
+    if not raw:
+        return None, None
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{raw}")
+        return (parsed.hostname.lower() if parsed.hostname else None), parsed.port
+    except Exception:
+        return None, None
+
+
+def _get_explicit_allowed_origins() -> set:
+    raw = os.environ.get("AMR_ALLOWED_ORIGINS", "")
+    allowed = set()
+    for item in raw.split(","):
+        cleaned = item.strip().rstrip("/")
+        if not cleaned or cleaned == "*":
+            continue
+        try:
+            p = urllib.parse.urlsplit(cleaned)
+            if p.scheme in ("http", "https") and p.hostname:
+                port_part = f":{p.port}" if p.port else ""
+                host_part = f"[{p.hostname.lower()}]" if ":" in p.hostname else p.hostname.lower()
+                allowed.add(f"{p.scheme}://{host_part}{port_part}")
+        except Exception:
+            continue
+    return allowed
+
+
+def _is_allowed_origin(origin: Optional[str], request_host: Optional[str] = None) -> bool:
+    """Strict origin validation for HTTP CORS and WebSocket handshakes (no wildcard)."""
+    if not origin:
+        return False
+    raw = origin.strip().rstrip("/")
+    if not raw or raw.lower() == "null" or raw == "*":
+        return False
+    try:
+        p = urllib.parse.urlsplit(raw)
+        if (
+            p.scheme not in ("http", "https")
+            or not p.hostname
+            or p.username is not None
+            or p.password is not None
+            or p.path not in ("", "/")
+            or p.query
+            or p.fragment
+        ):
+            return False
+        o_host = p.hostname.lower()
+        o_port = p.port
+    except Exception:
+        return False
+
+    host_part = f"[{o_host}]" if ":" in o_host else o_host
+    norm_origin = f"{p.scheme}://{host_part}{f':{o_port}' if o_port else ''}"
+
+    # 1. Explicit allowlist via AMR_ALLOWED_ORIGINS (never '*')
+    if norm_origin in _get_explicit_allowed_origins():
+        return True
+
+    bridge_port = globals().get("AMR_BRIDGE_PORT", 8000)
+    allowed_ports = {None, 80, 443, bridge_port, 5173}
+
+    # 2. Loopback origins (localhost / 127.0.0.1 / ::1 on bridge port or Vite dev 5173)
+    if o_host in ("localhost", "127.0.0.1", "::1") and o_port in allowed_ports:
+        return True
+
+    # 3. Same-origin / Tailscale / Wi-Fi LAN access matching this bridge host
+    req_host, req_port = _split_host_port(request_host)
+    if req_host and o_host == req_host:
+        if o_port in (req_port, bridge_port, 5173):
+            if o_host in _refresh_local_host_ips() or o_host == (globals().get("AMR_PI_IP", "") or "").strip().lower():
+                return True
+            if o_host.endswith(".ts.net"):
+                return True
+            try:
+                ip_obj = ipaddress.ip_address(o_host)
+                if ip_obj.is_private or ip_obj.is_link_local or ip_obj in ipaddress.ip_network("100.64.0.0/10"):
+                    return True
+            except ValueError:
+                pass
+
+    return False
 
 
 def _parse_runtime_args():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--mode", default=os.environ.get("AMR_MODE", "sim"))
-    parser.add_argument("--pi-ip", dest="pi_ip", default=os.environ.get("AMR_PI_IP", "10.244.248.208"))
+    parser.add_argument("--pi-ip", dest="pi_ip", default=os.environ.get("AMR_PI_IP", DEFAULT_PI_IP))
     known, _ = parser.parse_known_args()
     mode = str(known.mode or "sim").strip().lower()
     if mode in ("hw", "hardware"):
         mode = "hardware"
     else:
         mode = "sim"
-    pi_ip = str(known.pi_ip or "10.244.248.208").strip()
+    pi_ip = str(known.pi_ip or DEFAULT_PI_IP).strip()
     return mode, pi_ip
 
 
@@ -158,18 +499,22 @@ def _detect_local_ip_for_peer(peer_ip: str) -> str:
     return ""
 
 
-def _write_cyclonedds_xml(ws_root: Path, pi_ip: str) -> Path:
-    is_loopback = _is_loopback_ip(pi_ip)
-    local_ip = "" if is_loopback else _detect_local_ip_for_peer(pi_ip)
-    if local_ip and not _is_loopback_ip(local_ip):
-        net_iface_xml = f'<NetworkInterface address="{local_ip}"/>'
+def _write_cyclonedds_xml(ws_root: Path, pi_ip: str, out_path: Optional[Path] = None) -> Path:
+    is_local = _is_local_pi(pi_ip)
+    if is_local:
+        net_iface_xml = '<NetworkInterface address="127.0.0.1"/>'
+        peer_lines = ['        <Peer Address="127.0.0.1"/>']
     else:
-        net_iface_xml = '<NetworkInterface autodetermine="true"/>'
-    peer_lines = ['        <Peer Address="127.0.0.1"/>']
-    if not is_loopback and pi_ip:
-        peer_lines.append(f'        <Peer Address="{pi_ip}"/>')
+        local_ip = _detect_local_ip_for_peer(pi_ip)
+        if local_ip and not _is_loopback_ip(local_ip):
+            net_iface_xml = f'<NetworkInterface address="{local_ip}"/>'
+        else:
+            net_iface_xml = '<NetworkInterface autodetermine="true"/>'
+        peer_lines = ['        <Peer Address="127.0.0.1"/>']
+        if pi_ip:
+            peer_lines.append(f'        <Peer Address="{pi_ip}"/>')
     peers_xml = "\n".join(peer_lines)
-    xml_path = ws_root / "config" / "cyclonedds.xml"
+    xml_path = out_path if out_path is not None else (ws_root / "config" / "cyclonedds.xml")
     xml_path.parent.mkdir(parents=True, exist_ok=True)
     xml_body = (
         '<?xml version="1.0" encoding="UTF-8" ?>\n'
@@ -196,6 +541,9 @@ def _write_cyclonedds_xml(ws_root: Path, pi_ip: str) -> Path:
     return xml_path
 
 
+_LOCAL_PI_CYCLONEDDS_PATH = Path("/tmp/cyclonedds_local_pi.xml")
+
+
 def _configure_dds_environment(mode: str, pi_ip: str):
     os.environ["RCUTILS_LOGGING_SEVERITY_THRESHOLD"] = "ERROR"
     os.environ["AMR_MODE"] = mode
@@ -204,14 +552,14 @@ def _configure_dds_environment(mode: str, pi_ip: str):
     os.environ["RMW_IMPLEMENTATION"] = os.environ.get("RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp")
     if mode == "hardware":
         os.environ.pop("ROS_LOCALHOST_ONLY", None)
-        if _is_local_pi(pi_ip):
-            os.environ.pop("CYCLONEDDS_URI", None)
-        else:
-            try:
+        try:
+            if _is_local_pi(pi_ip):
+                xml_path = _write_cyclonedds_xml(_WS_EARLY, pi_ip, out_path=_LOCAL_PI_CYCLONEDDS_PATH)
+            else:
                 xml_path = _write_cyclonedds_xml(_WS_EARLY, pi_ip)
-                os.environ["CYCLONEDDS_URI"] = f"file://{xml_path}"
-            except Exception as e:
-                logger.warning(f"[bridge] Failed to write cyclonedds.xml: {e}")
+            os.environ["CYCLONEDDS_URI"] = f"file://{xml_path}"
+        except Exception as e:
+            logger.warning(f"[bridge] Failed to write cyclonedds.xml: {e}")
     else:
         os.environ["ROS_LOCALHOST_ONLY"] = "1"
         os.environ.pop("CYCLONEDDS_URI", None)
@@ -246,6 +594,138 @@ _PENDING_REEXEC: Optional[Tuple[str, str]] = None
 _UVICORN_SERVER: Optional[Any] = None
 _SHUTDOWN_FLAG = threading.Event()
 _SPAWNED_GUI_PROCS: List[subprocess.Popen] = []
+_SPAWNED_GUI_PROCS_LOCK = threading.Lock()
+_MAX_SPAWNED_GUI_PROCS = max(1, int(os.environ.get("AMR_MAX_GUI_PROCS", "4")))
+
+
+def _find_matching_proc_pids(pattern: re.Pattern, require_ros_or_ws: bool = True) -> List[int]:
+    """Scan /proc/<pid>/cmdline without forking pgrep; never matches bridge_server or pytest."""
+    pids: List[int] = []
+    self_pid = os.getpid()
+    parent_pid = os.getppid()
+    ws_str = str(_WS_EARLY)
+    try:
+        with os.scandir("/proc") as it:
+            for entry in it:
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                if pid <= 1 or pid == self_pid or pid == parent_pid:
+                    continue
+                try:
+                    raw = Path(entry.path, "cmdline").read_bytes()
+                except Exception:
+                    continue
+                if not raw:
+                    continue
+                cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+                if not cmdline:
+                    continue
+                if "bridge_server.py" in cmdline or "pytest" in cmdline:
+                    continue
+                if require_ros_or_ws and (
+                    ws_str not in cmdline
+                    and "/opt/ros/" not in cmdline
+                    and "ros2 " not in cmdline
+                    and "gz sim" not in cmdline
+                ):
+                    continue
+                if pattern.search(cmdline):
+                    pids.append(pid)
+    except Exception:
+        pass
+    return pids
+
+
+def _terminate_matching_pids(
+    pattern: re.Pattern,
+    require_ros_or_ws: bool = True,
+    grace_int_sec: float = 0.8,
+    grace_term_sec: float = 0.6,
+) -> int:
+    """Gracefully terminate matching PIDs (SIGINT -> SIGTERM -> SIGKILL) without blind pkill -9 -f."""
+    pids = _find_matching_proc_pids(pattern, require_ros_or_ws=require_ros_or_ws)
+    if not pids:
+        return 0
+
+    def _alive(cand_pids: List[int]) -> List[int]:
+        out = []
+        for p in cand_pids:
+            try:
+                os.kill(p, 0)
+                out.append(p)
+            except OSError:
+                continue
+        return out
+
+    for sig, wait_s in (
+        (signal.SIGINT, grace_int_sec),
+        (signal.SIGTERM, grace_term_sec),
+    ):
+        for p in pids:
+            try:
+                os.kill(p, sig)
+            except OSError:
+                pass
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            pids = _alive(pids)
+            if not pids:
+                return 1
+            time.sleep(0.1)
+        pids = _alive(pids)
+        if not pids:
+            return 1
+
+    for p in pids:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except OSError:
+            pass
+    return 1
+
+
+class _CachedProcProbe:
+    """Non-blocking TTL-cached /proc probe so telemetry_snapshot() never stalls on subprocesses."""
+
+    def __init__(self, pattern: str, ttl_sec: float = 5.0):
+        self._regex = re.compile(pattern)
+        self._ttl_sec = max(1.0, float(ttl_sec))
+        self._lock = threading.Lock()
+        self._ts = 0.0
+        self._val = False
+        self._inflight = False
+
+    def _scan(self) -> bool:
+        return bool(_find_matching_proc_pids(self._regex, require_ros_or_ws=False))
+
+    def get_cached(self) -> bool:
+        now = time.monotonic()
+        trigger_bg = False
+        with self._lock:
+            val = self._val
+            if not self._inflight and (now - self._ts) >= self._ttl_sec:
+                self._inflight = True
+                trigger_bg = True
+        if trigger_bg:
+            def _worker():
+                try:
+                    hit = self._scan()
+                    with self._lock:
+                        self._val = hit
+                        self._ts = time.monotonic()
+                finally:
+                    with self._lock:
+                        self._inflight = False
+            threading.Thread(target=_worker, daemon=True).start()
+        return val
+
+    def check_sync(self) -> bool:
+        hit = self._scan()
+        with self._lock:
+            self._val = hit
+            self._ts = time.monotonic()
+        return hit
 
 
 from PIL import Image, ImageDraw
@@ -297,10 +777,9 @@ try:
 except ImportError:
     _TF2_AVAILABLE = False
 
-from fastapi import Body, FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, Response
 from pydantic import BaseModel
 import uvicorn
 
@@ -427,22 +906,34 @@ _FORMAT_SUBDIRS = {
 
 
 def _resolve_in_map_dir(base_dir: Path, filename: str) -> Optional[Path]:
+    if not filename or "/" in filename or "\\" in filename or ".." in Path(filename).parts:
+        raise ValueError(f"Invalid map filename: {filename}")
+    base_resolved = base_dir.resolve()
     ext = Path(filename).suffix.lower()
     sub = _FORMAT_SUBDIRS.get(ext)
     candidates = [base_dir / sub / filename] if sub else []
     candidates.append(base_dir / filename)
     for cand in candidates:
         if cand.exists():
-            return cand
+            resolved = cand.resolve()
+            if resolved.is_relative_to(base_resolved):
+                return resolved
     return None
 
 
 def _target_in_map_dir(base_dir: Path, filename: str) -> Path:
+    if not filename or "/" in filename or "\\" in filename or ".." in Path(filename).parts:
+        raise ValueError(f"Invalid map filename: {filename}")
+    base_resolved = base_dir.resolve()
     ext = Path(filename).suffix.lower()
     sub = _FORMAT_SUBDIRS.get(ext)
     if sub and ((base_dir / sub).is_dir() or base_dir in (_HW_MAPS_DIR, _SIM_MAPS_DIR)):
-        return base_dir / sub / filename
-    return base_dir / filename
+        target = (base_dir / sub / filename).resolve()
+    else:
+        target = (base_dir / filename).resolve()
+    if not target.is_relative_to(base_resolved):
+        raise ValueError(f"Target path '{target}' escapes map directory '{base_dir}'")
+    return target
 
 
 def _iter_yaml_files(base_dir: Path) -> List[Path]:
@@ -467,7 +958,7 @@ def _get_map_search_dirs(mode: Optional[str] = None) -> List[Path]:
 
 
 def _find_map_file(map_name: str, suffixes: Tuple[str, ...], mode: Optional[str] = None) -> Optional[Path]:
-    target = map_name.strip()
+    target = validate_identifier(map_name, "map_name")
     for d in _get_map_search_dirs(mode):
         for suf in suffixes:
             cand = _resolve_in_map_dir(d, f"{target}{suf}")
@@ -477,8 +968,9 @@ def _find_map_file(map_name: str, suffixes: Tuple[str, ...], mode: Optional[str]
 
 
 def _get_primary_map_dir(map_name: str) -> Path:
+    target = validate_identifier(map_name, "map_name")
     for suf in (('.yaml',), ('_graph.json', '.json')):
-        found = _find_map_file(map_name, suf)
+        found = _find_map_file(target, suf)
         if found is not None:
             parent = found.parent
             return parent.parent if parent.name in ('yaml', 'pgm', 'png', 'json') else parent
@@ -517,7 +1009,7 @@ MAP_HEIGHT_PX  = 275           # default rows
 
 def get_map_metadata_by_name(map_name: Optional[str] = None) -> dict:
     """Read map metadata (resolution, origin, width, height) dynamically from <map_name>.yaml and image."""
-    target = (map_name or _default_map_for_mode(AMR_MODE)).strip()
+    target = validate_identifier(map_name or _default_map_for_mode(AMR_MODE), "map_name")
     yaml_path = _find_map_file(target, ('.yaml',))
     if yaml_path is None:
         if target in ('warehouse_map', 'warehouse'):
@@ -547,14 +1039,26 @@ def get_map_metadata_by_name(map_name: Optional[str] = None) -> dict:
                 if isinstance(orig, list) and len(orig) >= 2:
                     ox = float(orig[0])
                     oy = float(orig[1])
-                img_name = ydata.get('image', f"{target}.png")
-                img_file = (yaml_path.parent / img_name).resolve()
-                if not img_file.exists():
-                    img_file = _find_map_file(target, ('.png', '.pgm')) or img_file
-                if not img_file.exists():
-                    img_file = _find_map_file(yaml_path.stem, ('.png', '.pgm')) or img_file
+                img_name = str(ydata.get('image', f"{target}.png") or f"{target}.png")
+                img_file = None
+                try:
+                    cand_img = _ensure_contained_path(
+                        yaml_path.parent / img_name,
+                        _get_map_search_dirs(),
+                    )
+                    if cand_img.exists():
+                        img_file = cand_img
+                except ValueError:
+                    img_file = None
+                if img_file is None:
+                    img_file = _find_map_file(target, ('.png', '.pgm'))
+                if img_file is None:
+                    try:
+                        img_file = _find_map_file(yaml_path.stem, ('.png', '.pgm'))
+                    except ValueError:
+                        img_file = None
 
-                if img_file.exists():
+                if img_file is not None and img_file.exists():
                     try:
                         with Image.open(img_file) as pimg:
                             width, height = pimg.size
@@ -575,9 +1079,10 @@ def get_map_metadata_by_name(map_name: Optional[str] = None) -> dict:
 
 def _synthesize_dark_map_png(src_img_path: Path, map_name: str) -> Optional[Path]:
     """Convert grayscale/light PGM-style PNGs (e.g. hardware maps) to dark-slate/cyan theme in cache."""
+    clean_name = validate_identifier(map_name, "map_name")
     try:
         _DARK_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        out_path = _DARK_CACHE_DIR / f"{map_name}_dark.png"
+        out_path = _ensure_contained_path(_DARK_CACHE_DIR / f"{clean_name}_dark.png", [_DARK_CACHE_DIR])
         if out_path.exists() and out_path.stat().st_mtime >= src_img_path.stat().st_mtime:
             return out_path
 
@@ -602,9 +1107,10 @@ def _synthesize_dark_map_png(src_img_path: Path, map_name: str) -> Optional[Path
 
 def _convert_pgm_to_cached_png(pgm_path: Path, map_name: str) -> Optional[Path]:
     """Convert a .pgm file to .png in _DARK_CACHE_DIR without writing into read-only map directories."""
+    clean_name = validate_identifier(map_name, "map_name")
     try:
         _DARK_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cached_png = _DARK_CACHE_DIR / f"{map_name}_raw.png"
+        cached_png = _ensure_contained_path(_DARK_CACHE_DIR / f"{clean_name}_raw.png", [_DARK_CACHE_DIR])
         if not cached_png.exists() or cached_png.stat().st_mtime < pgm_path.stat().st_mtime:
             with Image.open(pgm_path) as pimg:
                 pimg.save(cached_png, format='PNG')
@@ -615,10 +1121,13 @@ def _convert_pgm_to_cached_png(pgm_path: Path, map_name: str) -> Optional[Path]:
 
 def resolve_map_image_path(map_name: Optional[str] = None, theme: str = 'dark') -> Optional[Path]:
     """Find or convert the clean floorplan PNG across simulation & hardware map directories."""
-    target = (map_name or _default_map_for_mode(AMR_MODE)).strip()
+    target = validate_identifier(map_name or _default_map_for_mode(AMR_MODE), "map_name")
+    clean_theme = (theme or 'dark').strip().lower()
+    if clean_theme not in ('dark', 'light'):
+        raise ValueError("Invalid theme: must be 'dark' or 'light'")
     search_dirs = _get_map_search_dirs()
 
-    if theme == 'light':
+    if clean_theme == 'light':
         for d in search_dirs:
             lp = _resolve_in_map_dir(d, f"{target}_light.png")
             if lp is not None:
@@ -628,7 +1137,7 @@ def resolve_map_image_path(map_name: Optional[str] = None, theme: str = 'dark') 
     for d in search_dirs:
         dp = _resolve_in_map_dir(d, f"{target}.png")
         if dp is not None:
-            if theme == 'dark' and target != 'hospital_map':
+            if clean_theme == 'dark' and target != 'hospital_map':
                 return _synthesize_dark_map_png(dp, target)
             return dp
 
@@ -640,13 +1149,13 @@ def resolve_map_image_path(map_name: Optional[str] = None, theme: str = 'dark') 
                 with open(yaml_path, 'r', encoding='utf-8') as f:
                     yd = yaml.safe_load(f)
                 if isinstance(yd, dict) and 'image' in yd:
-                    im_path = (yaml_path.parent / yd['image']).resolve()
+                    im_path = _ensure_contained_path(yaml_path.parent / str(yd['image']), search_dirs)
                     if im_path.suffix.lower() == '.pgm' and im_path.exists():
                         cached_png = _convert_pgm_to_cached_png(im_path, target)
                         if cached_png is not None:
-                            return _synthesize_dark_map_png(cached_png, target) if (theme == 'dark' and target != 'hospital_map') else cached_png
+                            return _synthesize_dark_map_png(cached_png, target) if (clean_theme == 'dark' and target != 'hospital_map') else cached_png
                     if im_path.exists() and im_path.suffix.lower() == '.png':
-                        return _synthesize_dark_map_png(im_path, target) if (theme == 'dark' and target != 'hospital_map') else im_path
+                        return _synthesize_dark_map_png(im_path, target) if (clean_theme == 'dark' and target != 'hospital_map') else im_path
             except Exception:
                 pass
 
@@ -656,7 +1165,7 @@ def resolve_map_image_path(map_name: Optional[str] = None, theme: str = 'dark') 
         if pgm_path is not None:
             cached_png = _convert_pgm_to_cached_png(pgm_path, target)
             if cached_png is not None:
-                return _synthesize_dark_map_png(cached_png, target) if (theme == 'dark' and target != 'hospital_map') else cached_png
+                return _synthesize_dark_map_png(cached_png, target) if (clean_theme == 'dark' and target != 'hospital_map') else cached_png
 
     return None
 
@@ -699,42 +1208,27 @@ class MappingManager:
         self._stop_pi_on_stop: bool = False
         self.lock = threading.Lock()
 
-    _EXT_MAP_PGREP_LOCK = threading.Lock()
-    _EXT_MAP_PGREP_TS = 0.0
-    _EXT_MAP_PGREP_VAL = False
+    _EXT_MAP_PROBE = _CachedProcProbe(
+        r"hardware_mapping\.launch\.py|start_hardware_mapping\.sh|async_slam_toolbox_node",
+        ttl_sec=5.0,
+    )
+    _EXPLORE_PROBE = _CachedProcProbe(
+        r"explore_node|velocity_smoother|collision_monitor",
+        ttl_sec=5.0,
+    )
 
     @staticmethod
-    def is_external_mapping_running() -> bool:
-        now = time.monotonic()
-        pgrep_hit = False
-        run_probe = False
-        with MappingManager._EXT_MAP_PGREP_LOCK:
-            if (now - MappingManager._EXT_MAP_PGREP_TS) >= 2.5:
-                run_probe = True
-            else:
-                pgrep_hit = MappingManager._EXT_MAP_PGREP_VAL
-        if run_probe:
-            try:
-                res = subprocess.run(
-                    ['pgrep', '-f', r'[h]ardware_mapping\.launch\.py|[s]tart_hardware_mapping\.sh|[a]sync_slam_toolbox_node'],
-                    capture_output=True, text=True
-                )
-                pgrep_hit = (res.returncode == 0 and bool(res.stdout.strip()))
-            except Exception:
-                pgrep_hit = False
-            with MappingManager._EXT_MAP_PGREP_LOCK:
-                MappingManager._EXT_MAP_PGREP_TS = time.monotonic()
-                MappingManager._EXT_MAP_PGREP_VAL = pgrep_hit
-        if pgrep_hit:
-            return True
+    def is_external_mapping_running(sync_probe: bool = False) -> bool:
+        n = globals().get('node')
+        sm = globals().get('system_mgr')
         if AMR_MODE == 'hardware':
-            n = globals().get('node')
-            sm = globals().get('system_mgr')
             nav_inactive = sm is None or (getattr(sm, 'state', 'STOPPED') == 'STOPPED' and not sm._is_external_nav_running())
             if n is not None and nav_inactive and getattr(n, '_has_live_map', False):
                 if (time.time() - getattr(n, '_last_map_time', 0.0)) < 5.0:
                     return True
-        return False
+        if sync_probe:
+            return MappingManager._EXT_MAP_PROBE.check_sync()
+        return MappingManager._EXT_MAP_PROBE.get_cached()
 
     @staticmethod
     def _terminate_proc_group(proc: Optional[subprocess.Popen]):
@@ -754,7 +1248,7 @@ class MappingManager:
                 pass
 
     def is_explore_stack_running(self) -> bool:
-        """Return True if explore_node / velocity_smoother / collision_monitor stack is running."""
+        """Return True if explore_node / velocity_smoother / collision_monitor stack is running (non-blocking)."""
         if self.explore_proc is not None and self.explore_proc.poll() is None:
             return True
         if (
@@ -765,15 +1259,7 @@ class MappingManager:
         ):
             return True
         if AMR_MODE == 'hardware' and (self.state == 'MAPPING' or self.is_external_mapping_running()):
-            try:
-                res = subprocess.run(
-                    ['pgrep', '-f', r'[e]xplore_node|[v]elocity_smoother|[c]ollision_monitor'],
-                    capture_output=True, text=True, timeout=1.0
-                )
-                if res.returncode == 0 and res.stdout.strip():
-                    return True
-            except Exception:
-                pass
+            return MappingManager._EXPLORE_PROBE.get_cached()
         return False
 
     def _poll_explore_proc_locked(self) -> Optional[str]:
@@ -826,20 +1312,17 @@ class MappingManager:
                 except Exception:
                     pass
 
-        patterns = [
-            'hardware_mapping', 'mapping_session', 'async_slam_toolbox_node', 'slam_toolbox',
-            'explore_node', 'explore_lite', 'controller_server', 'planner_server',
-            'velocity_smoother', 'collision_monitor',
-            'behavior_server', 'bt_navigator', 'waypoint_follower', 'lifecycle_manager',
-            'rviz2_mapping',
+        pat_parts = [
+            r'hardware_mapping\.launch\.py', r'mapping_session\.launch\.py',
+            r'async_slam_toolbox_node', r'slam_toolbox',
+            r'explore_node', r'explore_lite', r'controller_server', r'planner_server',
+            r'velocity_smoother', r'collision_monitor',
+            r'behavior_server', r'bt_navigator', r'waypoint_follower', r'lifecycle_manager',
+            r'rviz2',
         ]
         if AMR_MODE == 'sim':
-            patterns.extend(['gz sim', 'parameter_bridge', 'ros_gz_bridge', 'ekf_node', 'robot_state_publisher', 'rviz2'])
-        for pattern in patterns:
-            try:
-                subprocess.run(['pkill', '-9', '-f', pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception:
-                pass
+            pat_parts.extend([r'gz sim', r'parameter_bridge', r'ros_gz_bridge', r'ekf_node', r'robot_state_publisher'])
+        _terminate_matching_pids(re.compile("|".join(pat_parts)), require_ros_or_ws=True)
 
     def start(
         self,
@@ -865,12 +1348,21 @@ class MappingManager:
                     'status_code': 409,
                     'error': 'Mapping session is already running. Stop the active session before starting a new one.'
                 }
-            if self.proc is None and self.is_external_mapping_running():
+            if self.proc is None and self.is_external_mapping_running(sync_probe=True):
                 return {
                     'ok': False,
                     'status_code': 409,
                     'error': 'An external hardware mapping session is already running. Use Save Map or stop the terminal session first.'
                 }
+
+            try:
+                target_name = validate_identifier(
+                    map_name or self.map_name or _default_mapping_name_for_mode(AMR_MODE),
+                    "map_name",
+                )
+                target_world = validate_world_name(world) if AMR_MODE != 'hardware' else 'hospital.world'
+            except ValueError as ve:
+                return {'ok': False, 'status_code': 400, 'error': str(ve)}
 
             self._cleanup_processes(hold_lock=False)
 
@@ -880,7 +1372,6 @@ class MappingManager:
                 except Exception as e:
                     logger.warning(f"[MappingManager] Node reset warning: {e}")
 
-            target_name = (map_name or self.map_name or _default_mapping_name_for_mode(AMR_MODE)).strip()
             self.map_name = target_name
             self.state = 'MAPPING'
             self.start_time = time.time()
@@ -903,8 +1394,7 @@ class MappingManager:
                     auto_start_pi=bool(auto_start_pi),
                 )
 
-            world_val = (world or 'hospital.world').strip()
-            self.target_world = world_val if (world_val.endswith('.world') or world_val.endswith('.sdf')) else f"{world_val}.world"
+            self.target_world = target_world
             run_sim_flag = 'true'
             run_explore_flag = 'true' if run_explore else 'false'
             headless_flag = 'true' if headless else 'false'
@@ -913,22 +1403,16 @@ class MappingManager:
             domain_id = os.environ.get('ROS_DOMAIN_ID', '7')
             rmw_impl = os.environ.get('RMW_IMPLEMENTATION', 'rmw_cyclonedds_cpp')
 
-            cmd = (
-                f"export DISPLAY=\"{display_env}\" && "
-                f"export QT_QPA_PLATFORM=xcb && "
-                f"export ROS_DOMAIN_ID=\"{domain_id}\" && "
-                f"export RMW_IMPLEMENTATION=\"{rmw_impl}\" && "
-                f"export ROS_LOCALHOST_ONLY=1 && "
-                f"export LIBGL_ALWAYS_SOFTWARE=1 && "
-                f"export GALLIUM_DRIVER=llvmpipe && "
-                f"export MESA_GL_VERSION_OVERRIDE=4.5 && "
-                f"source /opt/ros/jazzy/setup.bash && "
-                f"source {self.ws_root}/install/setup.bash && "
-                f"ros2 launch agv_description mapping_session.launch.py "
-                f"world:={self.target_world} run_sim:={run_sim_flag} run_explore:={run_explore_flag} "
-                f"headless:={headless_flag} use_rviz:={rviz_flag}"
-            )
-            logger.info(f"[MappingManager] Starting simulation mapping_session: {cmd}")
+            launch_args = [
+                'ros2', 'launch', 'agv_description', 'mapping_session.launch.py',
+                f'world:={self.target_world}',
+                f'run_sim:={run_sim_flag}',
+                f'run_explore:={run_explore_flag}',
+                f'headless:={headless_flag}',
+                f'use_rviz:={rviz_flag}',
+            ]
+            argv = _build_ros_exec_argv(self.ws_root, launch_args)
+            logger.info(f"[MappingManager] Starting simulation mapping_session: {' '.join(launch_args)}")
             try:
                 self.mapping_log = open('/tmp/amr_mapping.log', 'w')
                 self.active_log_path = '/tmp/amr_mapping.log'
@@ -942,9 +1426,8 @@ class MappingManager:
                 sub_env['GALLIUM_DRIVER'] = 'llvmpipe'
                 sub_env['MESA_GL_VERSION_OVERRIDE'] = '4.5'
                 self.proc = subprocess.Popen(
-                    cmd,
-                    shell=True,
-                    executable='/bin/bash',
+                    argv,
+                    shell=False,
                     cwd=str(self.ws_root),
                     preexec_fn=os.setsid,
                     stdout=self.mapping_log,
@@ -995,11 +1478,10 @@ class MappingManager:
             logger.warning(f"[MappingManager] [WARN] Pi clock sync warning: {warn_detail}")
             clock_warn_text = f"[WARN] {warn_detail}"
             self.stage_text = clock_warn_text
-        for pat in ['amcl', 'map_server', 'lifecycle_manager_localization', 'static_transform_publisher.*map.*odom']:
-            try:
-                subprocess.run(['pkill', '-f', pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception:
-                pass
+        _terminate_matching_pids(
+            re.compile(r"amcl|map_server|lifecycle_manager_localization|static_transform_publisher.*map.*odom"),
+            require_ros_or_ws=True,
+        )
 
         _configure_dds_environment('hardware', AMR_PI_IP)
         dds_uri = os.environ.get('CYCLONEDDS_URI', '')
@@ -1012,25 +1494,14 @@ class MappingManager:
         display_env = os.environ.get('DISPLAY', ':0')
         rviz_flag = 'true' if use_rviz else 'false'
         explore_flag = 'true' if run_explore else 'false'
-        rviz_env_prefix = (
-            f"export DISPLAY=\"{display_env}\" && "
-            f"export QT_QPA_PLATFORM=xcb && "
-            f"export LIBGL_ALWAYS_SOFTWARE=1 && "
-            f"export GALLIUM_DRIVER=llvmpipe && "
-        ) if use_rviz else ""
-
-        hw_cmd = (
-            rviz_env_prefix
-            + "unset ROS_LOCALHOST_ONLY && "
-            + "export ROS_DOMAIN_ID=7 && "
-            + "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp && "
-            + (f"export CYCLONEDDS_URI=\"{dds_uri}\" && " if dds_uri else "")
-            + "source /opt/ros/jazzy/setup.bash && "
-            + f"source {self.ws_root}/install/setup.bash && "
-            + "ros2 launch agv_description hardware_mapping.launch.py "
-            + f"use_sim_time:=false use_rviz:={rviz_flag} run_explore:={explore_flag}"
-        )
-        logger.info(f"[MappingManager] Starting hardware_mapping: {hw_cmd}")
+        launch_args = [
+            'ros2', 'launch', 'agv_description', 'hardware_mapping.launch.py',
+            'use_sim_time:=false',
+            f'use_rviz:={rviz_flag}',
+            f'run_explore:={explore_flag}',
+        ]
+        argv = _build_ros_exec_argv(self.ws_root, launch_args)
+        logger.info(f"[MappingManager] Starting hardware_mapping: {' '.join(launch_args)}")
         try:
             self.mapping_log = open(log_path, 'w')
             sub_env = os.environ.copy()
@@ -1039,10 +1510,18 @@ class MappingManager:
             sub_env['RMW_IMPLEMENTATION'] = 'rmw_cyclonedds_cpp'
             if dds_uri:
                 sub_env['CYCLONEDDS_URI'] = dds_uri
+            if _is_local_pi(AMR_PI_IP):
+                sub_env.pop('LIBGL_ALWAYS_SOFTWARE', None)
+                sub_env.pop('GALLIUM_DRIVER', None)
+            if use_rviz:
+                sub_env['DISPLAY'] = display_env
+                sub_env['QT_QPA_PLATFORM'] = 'xcb'
+                if not _is_local_pi(AMR_PI_IP) and Path('/etc/wsl.conf').exists():
+                    sub_env['LIBGL_ALWAYS_SOFTWARE'] = '1'
+                    sub_env['GALLIUM_DRIVER'] = 'llvmpipe'
             self.proc = subprocess.Popen(
-                hw_cmd,
-                shell=True,
-                executable='/bin/bash',
+                argv,
+                shell=False,
                 cwd=str(self.ws_root),
                 preexec_fn=os.setsid,
                 stdout=self.mapping_log,
@@ -1103,16 +1582,11 @@ class MappingManager:
                 log_dir = self.ws_root / "logs"
                 log_dir.mkdir(parents=True, exist_ok=True)
                 hw_exp_log = log_dir / f"hardware_explore_{time.strftime('%Y%m%d_%H%M%S')}.log"
-                cmd = (
-                    "unset ROS_LOCALHOST_ONLY && "
-                    "export ROS_DOMAIN_ID=7 && "
-                    "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp && "
-                    + (f"export CYCLONEDDS_URI=\"{dds_uri}\" && " if dds_uri else "")
-                    + "source /opt/ros/jazzy/setup.bash && "
-                    + f"source {self.ws_root}/install/setup.bash && "
-                    + "ros2 launch agv_description hardware_mapping.launch.py "
-                    + "launch_slam:=false use_rviz:=false run_explore:=true use_sim_time:=false"
-                )
+                launch_args = [
+                    'ros2', 'launch', 'agv_description', 'hardware_mapping.launch.py',
+                    'launch_slam:=false', 'use_rviz:=false', 'run_explore:=true', 'use_sim_time:=false',
+                ]
+                argv = _build_ros_exec_argv(self.ws_root, launch_args)
                 try:
                     self.explore_log = open(hw_exp_log, 'a')
                     sub_env = os.environ.copy()
@@ -1122,9 +1596,8 @@ class MappingManager:
                     if dds_uri:
                         sub_env['CYCLONEDDS_URI'] = dds_uri
                     self.explore_proc = subprocess.Popen(
-                        cmd,
-                        shell=True,
-                        executable='/bin/bash',
+                        argv,
+                        shell=False,
                         cwd=str(self.ws_root),
                         preexec_fn=os.setsid,
                         stdout=self.explore_log,
@@ -1140,26 +1613,28 @@ class MappingManager:
 
             domain_id = os.environ.get('ROS_DOMAIN_ID', '7')
             rmw_impl = os.environ.get('RMW_IMPLEMENTATION', 'rmw_cyclonedds_cpp')
-            cmd = (
-                f"export ROS_DOMAIN_ID=\"{domain_id}\" && "
-                f"export RMW_IMPLEMENTATION=\"{rmw_impl}\" && "
-                f"export ROS_LOCALHOST_ONLY=1 && "
-                f"source /opt/ros/jazzy/setup.bash && "
-                f"source {self.ws_root}/install/setup.bash && "
-                f"ros2 run explore_lite explore --ros-args -r __node:=explore_node "
-                f"--params-file {self.ws_root}/src/agv_description/config/nav2_params_explore.yaml "
-                f"-p use_sim_time:=true"
-            )
+            params_file = str(self.ws_root / "src" / "agv_description" / "config" / "nav2_params_explore.yaml")
+            launch_args = [
+                'ros2', 'run', 'explore_lite', 'explore', '--ros-args',
+                '-r', '__node:=explore_node',
+                '--params-file', params_file,
+                '-p', 'use_sim_time:=true',
+            ]
+            argv = _build_ros_exec_argv(self.ws_root, launch_args)
             try:
                 self.explore_log = open('/tmp/amr_explore.log', 'a')
+                sub_env = os.environ.copy()
+                sub_env['ROS_DOMAIN_ID'] = domain_id
+                sub_env['RMW_IMPLEMENTATION'] = rmw_impl
+                sub_env['ROS_LOCALHOST_ONLY'] = '1'
                 self.explore_proc = subprocess.Popen(
-                    cmd,
-                    shell=True,
-                    executable='/bin/bash',
+                    argv,
+                    shell=False,
                     cwd=str(self.ws_root),
                     preexec_fn=os.setsid,
                     stdout=self.explore_log,
-                    stderr=subprocess.STDOUT
+                    stderr=subprocess.STDOUT,
+                    env=sub_env,
                 )
                 logger.info("[MappingManager] Spawning explore_node dynamically...")
                 return {'ok': True}
@@ -1321,9 +1796,10 @@ class MappingManager:
                 raw_copy = ros_node._last_raw_occupancy.copy()
 
             raw_name = (map_name or self.map_name or _default_mapping_name_for_mode(AMR_MODE)).strip()
-            clean_name = re.sub(r'[^a-zA-Z0-9_-]', '_', raw_name)
-            if not clean_name:
-                clean_name = _default_mapping_name_for_mode(AMR_MODE)
+            try:
+                clean_name = validate_identifier(raw_name, "map_name")
+            except ValueError as ve:
+                return {'ok': False, 'status_code': 400, 'error': str(ve)}
 
             category = 'hardware' if AMR_MODE == 'hardware' else 'simulation'
             maps_dir = _mode_map_dir()
@@ -1562,12 +2038,13 @@ class PiRemoteManager:
         return shlex.quote(raw)
 
     def _run_ssh(self, pi_ip: str, remote_cmd: str, timeout: float = 5.0) -> subprocess.CompletedProcess:
+        safe_ip = validate_pi_ip(pi_ip)
         cmd = [
             'ssh',
             '-o', 'BatchMode=yes',
             '-o', 'ConnectTimeout=3',
-            '-o', 'StrictHostKeyChecking=no',
-            f'{self.pi_user}@{pi_ip}',
+            '-o', 'StrictHostKeyChecking=accept-new',
+            f'{self.pi_user}@{safe_ip}',
             remote_cmd,
         ]
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -1604,16 +2081,12 @@ class PiRemoteManager:
                     managed_pid = mp_val
                 except Exception:
                     managed_pid = None
-            pids: List[str] = []
-            try:
-                pg = subprocess.run(
-                    ['pgrep', '-f', self._PROC_PGREP_PATTERN],
-                    capture_output=True, text=True, timeout=2.0
+            pids: List[str] = [
+                str(p) for p in _find_matching_proc_pids(
+                    re.compile(r"hardware_bringup\.launch\.py|amr_hardware_drive_node|amr_imu_node|amr_lidar_node"),
+                    require_ros_or_ws=False,
                 )
-                if pg.returncode == 0 and pg.stdout.strip():
-                    pids = [p.strip() for p in pg.stdout.splitlines() if p.strip().isdigit()]
-            except Exception:
-                pass
+            ]
             script_ok = (
                 os.access(_WORKSPACE_ROOT / "scripts" / "hardware" / "start_hardware.sh", os.X_OK)
                 or os.access(_WORKSPACE_ROOT / "start_hardware.sh", os.X_OK)
@@ -1886,9 +2359,11 @@ class PiRemoteManager:
         target_ip = (pi_ip or AMR_PI_IP).strip()
         try:
             if self._is_local_pi(target_ip):
-                subprocess.run(
-                    ['pkill', '-INT', '-f', r'[s]lam_toolbox|[a]sync_slam_toolbox_node|[s]tatic_transform_publisher.*map.*odom'],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0
+                _terminate_matching_pids(
+                    re.compile(r"slam_toolbox|async_slam_toolbox_node|static_transform_publisher.*map.*odom"),
+                    require_ros_or_ws=True,
+                    grace_int_sec=0.6,
+                    grace_term_sec=0.4,
                 )
                 return True
             cmd = "pkill -INT -f '[s]lam_toolbox|[a]sync_slam_toolbox_node|[s]tatic_transform_publisher.*map.*odom' 2>/dev/null || true"
@@ -1899,7 +2374,10 @@ class PiRemoteManager:
 
     def sync_maps_to_pi(self, file_paths: List[Path], pi_ip: Optional[str] = None) -> dict:
         """Copy saved map/graph/place artifacts to amr@<PI_IP>:~/AMR/maps/{yaml,pgm,png,json}/ via SSH/SCP (or locally)."""
-        target_ip = (pi_ip or AMR_PI_IP).strip()
+        try:
+            target_ip = validate_pi_ip(pi_ip or AMR_PI_IP)
+        except ValueError as ve:
+            return {'ok': False, 'error': str(ve)}
         existing = [Path(p) for p in file_paths if p and Path(p).is_file()]
         if not existing:
             return {'ok': True, 'count': 0}
@@ -1937,7 +2415,7 @@ class PiRemoteManager:
             for sub, paths in grouped.items():
                 dest_dir = f'{pi_maps_base}/{sub}/' if sub else f'{pi_maps_base}/'
                 cmd = [
-                    'scp', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4', '-o', 'StrictHostKeyChecking=no',
+                    'scp', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4', '-o', 'StrictHostKeyChecking=accept-new',
                     *paths, f'{self.pi_user}@{target_ip}:{dest_dir}'
                 ]
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=12.0)
@@ -1956,7 +2434,7 @@ class PiRemoteManager:
                 if log_path.is_file():
                     with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
                         tail_lines = f.readlines()[-safe_lines:]
-                    return {'ok': True, 'pi_ip': target_ip, 'logs': "".join(tail_lines)}
+                    return {'ok': True, 'pi_ip': target_ip, 'logs': sanitize_log_text("".join(tail_lines))}
                 return {'ok': True, 'pi_ip': target_ip, 'logs': '(no pi_hardware_latest.log found yet)'}
             except Exception as e:
                 return {'ok': False, 'error': str(e), 'logs': ''}
@@ -1970,7 +2448,7 @@ class PiRemoteManager:
             res = self._run_ssh(target_ip, cmd, timeout=4.5)
             if res.returncode != 0:
                 return {'ok': False, 'error': self._classify_ssh_error(res.stderr, res.returncode), 'logs': ''}
-            return {'ok': True, 'pi_ip': target_ip, 'logs': res.stdout}
+            return {'ok': True, 'pi_ip': target_ip, 'logs': sanitize_log_text(res.stdout)}
         except Exception as e:
             return {'ok': False, 'error': str(e), 'logs': ''}
 
@@ -2025,10 +2503,13 @@ class PiRemoteManager:
                     except Exception:
                         pass
                 self._local_log = open(log_file, 'w', encoding='utf-8')
+                _configure_dds_environment('hardware', target_ip)
                 sub_env = os.environ.copy()
                 sub_env.pop('ROS_LOCALHOST_ONLY', None)
-                sub_env.pop('CYCLONEDDS_URI', None)
                 sub_env['ROS_DOMAIN_ID'] = '7'
+                sub_env['RMW_IMPLEMENTATION'] = 'rmw_cyclonedds_cpp'
+                sub_env.pop('LIBGL_ALWAYS_SOFTWARE', None)
+                sub_env.pop('GALLIUM_DRIVER', None)
                 self._local_proc = subprocess.Popen(
                     ['/bin/bash', str(start_script)],
                     cwd=str(_WORKSPACE_ROOT),
@@ -2162,22 +2643,12 @@ class PiRemoteManager:
                         os.kill(mp_val, signal.SIGINT)
                     except Exception:
                         pass
-            try:
-                subprocess.run(['pkill', '-INT', '-f', self._STOP_PGREP_PATTERN], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                for _ in range(5):
-                    chk = subprocess.run(['pgrep', '-f', self._STOP_PGREP_PATTERN], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    if chk.returncode != 0:
-                        break
-                    time.sleep(0.4)
-                chk = subprocess.run(['pgrep', '-f', self._STOP_PGREP_PATTERN], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if chk.returncode == 0:
-                    subprocess.run(['pkill', '-TERM', '-f', self._STOP_PGREP_PATTERN], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    time.sleep(0.6)
-                chk = subprocess.run(['pgrep', '-f', self._STOP_PGREP_PATTERN], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if chk.returncode == 0:
-                    subprocess.run(['pkill', '-KILL', '-f', self._STOP_PGREP_PATTERN], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception:
-                pass
+            _terminate_matching_pids(
+                re.compile(r"hardware_bringup\.launch\.py|amr_hardware_drive_node|amr_imu_node|amr_lidar_node|ekf_node|robot_state_publisher"),
+                require_ros_or_ws=True,
+                grace_int_sec=2.0,
+                grace_term_sec=0.8,
+            )
             if self._local_log:
                 try:
                     self._local_log.close()
@@ -2267,22 +2738,37 @@ def _ensure_pi_sensors_ready(
     stop_check=None,
     status_cb=None,
 ) -> Tuple[bool, Optional[str]]:
-    """Wait for Pi /scan & /odometry/filtered, optionally launching ./start_hardware.sh via SSH."""
+    """Wait for Pi /scan, /odometry/filtered, & /imu/data, optionally launching ./start_hardware.sh via SSH."""
     n = globals().get('node')
 
     def _aborted() -> bool:
         return bool((cancel_evt and cancel_evt.is_set()) or (stop_check and stop_check()))
+
+    def _sensors_fresh(now_ts: float) -> Tuple[bool, bool, bool]:
+        if n is None:
+            return False, False, False
+        scan_ok = (now_ts - getattr(n, '_last_scan_rx_time', 0.0)) < 3.0
+        odom_ok = (now_ts - getattr(n, '_last_odom_rx_time', 0.0)) < 3.0
+        imu_ok = (now_ts - getattr(n, '_last_imu_rx_time', 0.0)) < 3.0
+        return scan_ok, odom_ok, imu_ok
+
+    def _active_fault_summary() -> str:
+        if n is None:
+            return ''
+        faults = getattr(n, 'sensor_faults', None) or {}
+        parts = []
+        for s_name, info in faults.items():
+            if isinstance(info, dict) and info.get('fault') and not info.get('ok', True):
+                parts.append(f"{s_name}: {info.get('message') or info.get('fault')}")
+        return ' | '.join(parts)
 
     def _wait_loop(iterations: int, check_pi_health: bool) -> Tuple[bool, Optional[str]]:
         for idx in range(iterations):
             if _aborted():
                 return False, 'Cancelled'
             now = time.time()
-            if (
-                n is not None
-                and (now - getattr(n, '_last_scan_rx_time', 0.0)) < 3.0
-                and (now - getattr(n, '_last_odom_rx_time', 0.0)) < 3.0
-            ):
+            scan_ok, odom_ok, imu_ok = _sensors_fresh(now)
+            if scan_ok and odom_ok and imu_ok:
                 return True, None
             if check_pi_health and idx > 0 and idx % 8 == 7:
                 pi_st = pi_remote_mgr.check_status(AMR_PI_IP, force=True)
@@ -2302,16 +2788,18 @@ def _ensure_pi_sensors_ready(
         return ok, err
 
     if not auto_start_pi:
+        fault_note = _active_fault_summary()
+        fault_suffix = f" Active sensor fault(s): {fault_note}." if fault_note else ""
         if _is_local_pi(AMR_PI_IP):
             return (
                 False,
-                "Local Pi sensors (/scan, /odometry/filtered) not detected. "
-                "Start './scripts/hardware/start_hardware.sh' (or enable Auto-Start Pi)."
+                "Local Pi sensors (/scan, /odometry/filtered, /imu/data) not detected. "
+                "Start './scripts/hardware/start_hardware.sh' (or enable Auto-Start Pi)." + fault_suffix
             )
         return (
             False,
-            f"Pi sensors (/scan, /odometry/filtered) not detected from {AMR_PI_IP}. "
-            f"Ensure './start_hardware.sh' is running on the Raspberry Pi 5 (or enable Auto-Start Pi via SSH)."
+            f"Pi sensors (/scan, /odometry/filtered, /imu/data) not detected from {AMR_PI_IP}. "
+            f"Ensure './start_hardware.sh' is running on the Raspberry Pi 5 (or enable Auto-Start Pi via SSH).{fault_suffix}"
         )
 
     if status_cb:
@@ -2335,14 +2823,15 @@ def _ensure_pi_sensors_ready(
         return False, err
 
     now = time.time()
-    scan_ok = bool(n is not None and (now - getattr(n, '_last_scan_rx_time', 0.0)) < 3.0)
-    odom_ok = bool(n is not None and (now - getattr(n, '_last_odom_rx_time', 0.0)) < 3.0)
+    scan_ok, odom_ok, imu_ok = _sensors_fresh(now)
     missing_topics = []
     if not scan_ok:
         missing_topics.append('/scan')
     if not odom_ok:
         missing_topics.append('/odometry/filtered')
-    missing_str = ', '.join(missing_topics) if missing_topics else '/scan, /odometry/filtered'
+    if not imu_ok:
+        missing_topics.append('/imu/data')
+    missing_str = ', '.join(missing_topics) if missing_topics else '/scan, /odometry/filtered, /imu/data'
 
     log_tail = ''
     try:
@@ -2354,11 +2843,14 @@ def _ensure_pi_sensors_ready(
     except Exception:
         pass
 
+    fault_note = _active_fault_summary()
     base_msg = (
         f"Missing Pi sensor topic(s): {missing_str} "
-        f"(scan={'OK' if scan_ok else 'NO'}, odom={'OK' if odom_ok else 'NO'}, target={AMR_PI_IP}) "
+        f"(scan={'OK' if scan_ok else 'NO'}, odom={'OK' if odom_ok else 'NO'}, imu={'OK' if imu_ok else 'NO'}, target={AMR_PI_IP}) "
         f"after {wait_sec:.0f}s."
     )
+    if fault_note:
+        base_msg += f" Sensor fault(s): {fault_note}."
     if log_tail:
         base_msg += f" Pi log: {log_tail}"
     else:
@@ -2404,34 +2896,13 @@ class SystemLaunchManager:
         except Exception as e:
             return f"(error reading log: {e})"
 
-    _EXT_NAV_PGREP_LOCK = threading.Lock()
-    _EXT_NAV_PGREP_TS = 0.0
-    _EXT_NAV_PGREP_VAL = False
+    _EXT_NAV_PROBE = _CachedProcProbe(
+        r"(?:/route_runner|ros2 launch agv_description (?:hardware_navigation|navigation_launch))",
+        ttl_sec=5.0,
+    )
 
     @staticmethod
-    def _is_external_nav_running() -> bool:
-        now_m = time.monotonic()
-        pgrep_hit = False
-        run_probe = False
-        with SystemLaunchManager._EXT_NAV_PGREP_LOCK:
-            if (now_m - SystemLaunchManager._EXT_NAV_PGREP_TS) >= 2.5:
-                run_probe = True
-            else:
-                pgrep_hit = SystemLaunchManager._EXT_NAV_PGREP_VAL
-        if run_probe:
-            try:
-                res = subprocess.run(
-                    ['pgrep', '-f', r'[/]route_runner|[r]os2 launch agv_description (hardware_navigation|navigation_launch)'],
-                    capture_output=True, text=True
-                )
-                pgrep_hit = (res.returncode == 0 and bool(res.stdout.strip()))
-            except Exception:
-                pgrep_hit = False
-            with SystemLaunchManager._EXT_NAV_PGREP_LOCK:
-                SystemLaunchManager._EXT_NAV_PGREP_TS = time.monotonic()
-                SystemLaunchManager._EXT_NAV_PGREP_VAL = pgrep_hit
-        if pgrep_hit:
-            return True
+    def _is_external_nav_running(sync_probe: bool = False) -> bool:
         if 'node' in globals() and globals()['node'] is not None:
             n = globals()['node']
             now = time.time()
@@ -2440,7 +2911,9 @@ class SystemLaunchManager:
             map_tf_locked = bool(getattr(n, '_using_map_tf', False) and (now - getattr(n, '_last_map_tf_time', 0.0)) < 2.5)
             if getattr(n, '_has_received_nav_state', False) and (state_recent or amcl_recent or map_tf_locked):
                 return True
-        return False
+        if sync_probe:
+            return SystemLaunchManager._EXT_NAV_PROBE.check_sync()
+        return SystemLaunchManager._EXT_NAV_PROBE.get_cached()
 
     def start(
         self,
@@ -2460,23 +2933,31 @@ class SystemLaunchManager:
             if self.state in ('STARTING', 'RUNNING'):
                 return {'ok': False, 'error': f'System is already {self.state.lower()}'}
 
-            if self._is_external_nav_running():
+            if self._is_external_nav_running(sync_probe=True):
                 return {
                     'ok': False,
                     'error': 'An external navigation session is already running. Stop it before launching from the Web UI.'
                 }
 
-            if 'mapping_mgr' in globals() and globals()['mapping_mgr'].is_external_mapping_running():
+            if 'mapping_mgr' in globals() and globals()['mapping_mgr'].is_external_mapping_running(sync_probe=True):
                 return {
                     'ok': False,
                     'error': 'An external hardware mapping session is running. Stop it before launching navigation.'
                 }
 
+            try:
+                target_map = validate_identifier(
+                    map_name or self.active_map or _default_map_for_mode(AMR_MODE),
+                    "map_name",
+                )
+                clean_world = validate_world_name(world) if (AMR_MODE != 'hardware' and world) else None
+            except ValueError as ve:
+                return {'ok': False, 'status_code': 400, 'error': str(ve)}
+
             self._cancel_event.set()
             cancel_evt = threading.Event()
             self._cancel_event = cancel_evt
 
-            target_map = (map_name or self.active_map or _default_map_for_mode(AMR_MODE)).strip()
             self.active_map = target_map
             self._stop_pi_on_stop = bool(stop_pi_on_stop) if AMR_MODE == 'hardware' else False
             self.state = 'STARTING'
@@ -2509,13 +2990,13 @@ class SystemLaunchManager:
             if AMR_MODE == 'hardware':
                 self._worker_thread = threading.Thread(
                     target=self._start_hardware_sequence,
-                    args=(cancel_evt, target_map, world, headless, use_rviz, bool(auto_start_pi), ml_flags),
+                    args=(cancel_evt, target_map, clean_world, headless, use_rviz, bool(auto_start_pi), ml_flags),
                     daemon=True
                 )
             else:
                 self._worker_thread = threading.Thread(
                     target=self._start_sequence,
-                    args=(cancel_evt, target_map, world, headless, use_rviz, ml_flags),
+                    args=(cancel_evt, target_map, clean_world, headless, use_rviz, ml_flags),
                     daemon=True
                 )
             self._worker_thread.start()
@@ -2610,11 +3091,12 @@ class SystemLaunchManager:
                 return
 
             # Kill lingering SLAM/static map->odom TF so AMCL owns map->odom
-            for pat in ['slam_toolbox', 'static_transform_publisher.*map.*odom']:
-                try:
-                    subprocess.run(['pkill', '-f', pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                except Exception:
-                    pass
+            _terminate_matching_pids(
+                re.compile(r"slam_toolbox|static_transform_publisher.*map.*odom"),
+                require_ros_or_ws=True,
+                grace_int_sec=0.6,
+                grace_term_sec=0.4,
+            )
 
             # Prepare logs file
             log_dir = self.ws_root / "logs"
@@ -2638,13 +3120,6 @@ class SystemLaunchManager:
             dds_uri = os.environ.get('CYCLONEDDS_URI', '')
             rviz_flag = 'true' if use_rviz else 'false'
             display_env = os.environ.get('DISPLAY', ':0')
-            rviz_env_prefix = (
-                f"export DISPLAY=\"{display_env}\" && "
-                f"export QT_QPA_PLATFORM=xcb && "
-                f"export LIBGL_ALWAYS_SOFTWARE=1 && "
-                f"export GALLIUM_DRIVER=llvmpipe && "
-                f"export MESA_GL_VERSION_OVERRIDE=4.5 && "
-            ) if use_rviz else ""
 
             flags = ml_flags or {}
             bt_flag = 'true' if flags.get('use_bt', False) else 'false'
@@ -2654,44 +3129,55 @@ class SystemLaunchManager:
             ml_cong_flag = 'true' if flags.get('enable_congestion_aware_routing', False) else 'false'
 
             # Keep exact hardware navigation speeds & conservative non-ML defaults unless overridden
-            hw_cmd = (
-                rviz_env_prefix
-                + f"unset ROS_LOCALHOST_ONLY && "
-                f"export ROS_DOMAIN_ID=7 && "
-                f"export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp && "
-                + (f"export CYCLONEDDS_URI=\"{dds_uri}\" && " if dds_uri else "")
-                + f"source /opt/ros/jazzy/setup.bash && "
-                f"source {self.ws_root}/install/setup.bash && "
-                f"ros2 launch agv_description hardware_navigation.launch.py "
-                f"map:=\"{map_arg}\" "
-                f"max_linear_speed:={HW_NAV_LIMITS['max_linear_speed']} "
-                f"cruise_linear_speed:={HW_NAV_LIMITS['cruise_linear_speed']} "
-                f"max_angular_speed:={HW_NAV_LIMITS['max_angular_speed']} "
-                f"speed_cap_ratio:={HW_NAV_LIMITS['speed_cap_ratio']} "
-                f"lookahead_dist:={HW_NAV_LIMITS['lookahead_dist']} "
-                f"use_bt:={bt_flag} "
-                f"enable_ml_perception:={ml_perc_flag} "
-                f"enable_ml_drift:={ml_drift_flag} "
-                f"enable_rl_mppi_tuner:={ml_tuner_flag} "
-                f"enable_congestion_aware_routing:={ml_cong_flag} "
-                f"use_rviz:={rviz_flag}"
-            )
+            launch_args = [
+                'ros2', 'launch', 'agv_description', 'hardware_navigation.launch.py',
+                f'map:={map_arg}',
+                f"max_linear_speed:={HW_NAV_LIMITS['max_linear_speed']}",
+                f"cruise_linear_speed:={HW_NAV_LIMITS['cruise_linear_speed']}",
+                f"max_angular_speed:={HW_NAV_LIMITS['max_angular_speed']}",
+                f"speed_cap_ratio:={HW_NAV_LIMITS['speed_cap_ratio']}",
+                f"lookahead_dist:={HW_NAV_LIMITS['lookahead_dist']}",
+                f'use_bt:={bt_flag}',
+                f'enable_ml_perception:={ml_perc_flag}',
+                f'enable_ml_drift:={ml_drift_flag}',
+                f'enable_rl_mppi_tuner:={ml_tuner_flag}',
+                f'enable_congestion_aware_routing:={ml_cong_flag}',
+                f'use_rviz:={rviz_flag}',
+            ]
+            hw_argv = _build_ros_exec_argv(self.ws_root, launch_args)
             if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
                 return
 
-            logger.info(f"[SystemLaunchManager] Starting hardware_navigation: {hw_cmd}")
+            sub_env = os.environ.copy()
+            sub_env.pop('ROS_LOCALHOST_ONLY', None)
+            sub_env['ROS_DOMAIN_ID'] = '7'
+            sub_env['RMW_IMPLEMENTATION'] = 'rmw_cyclonedds_cpp'
+            if dds_uri:
+                sub_env['CYCLONEDDS_URI'] = dds_uri
+            if _is_local_pi(AMR_PI_IP):
+                sub_env.pop('LIBGL_ALWAYS_SOFTWARE', None)
+                sub_env.pop('GALLIUM_DRIVER', None)
+            if use_rviz:
+                sub_env['DISPLAY'] = display_env
+                sub_env['QT_QPA_PLATFORM'] = 'xcb'
+                if not _is_local_pi(AMR_PI_IP) and Path('/etc/wsl.conf').exists():
+                    sub_env['LIBGL_ALWAYS_SOFTWARE'] = '1'
+                    sub_env['GALLIUM_DRIVER'] = 'llvmpipe'
+                    sub_env['MESA_GL_VERSION_OVERRIDE'] = '4.5'
+
+            logger.info(f"[SystemLaunchManager] Starting hardware_navigation: {' '.join(launch_args)}")
             with self.lock:
                 if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
                     return
                 self.nav_log = open(launch_log_path, 'w')
                 self.nav_proc = subprocess.Popen(
-                    hw_cmd,
-                    shell=True,
-                    executable='/bin/bash',
+                    hw_argv,
+                    shell=False,
                     cwd=str(self.ws_root),
                     preexec_fn=os.setsid,
                     stdout=self.nav_log,
-                    stderr=subprocess.STDOUT
+                    stderr=subprocess.STDOUT,
+                    env=sub_env,
                 )
 
             # Wait for hardware_navigation nodes (map_server, amcl, auto_localizer, route_runner) to come online
@@ -2753,31 +3239,34 @@ class SystemLaunchManager:
             self._sync_graph_fallback(map_name)
 
             # 1. Launch navigation_launch.py
-            world_arg = f"world:={world}" if world else ""
             headless_arg = f"headless:={'true' if headless else 'false'}"
             rviz_arg = f"use_rviz:={'true' if use_rviz else 'false'}"
-            nav_cmd = (
-                f"export ROS_LOCALHOST_ONLY=1 && "
-                f"export LIBGL_ALWAYS_SOFTWARE=1 && "
-                f"export MESA_GL_VERSION_OVERRIDE=3.3 && "
-                f"source /opt/ros/jazzy/setup.bash && "
-                f"source {self.ws_root}/install/setup.bash && "
-                f"ros2 launch agv_description navigation_launch.py map:={map_name} {world_arg} {headless_arg} {rviz_arg}"
-            )
-            logger.info(f"[SystemLaunchManager] Starting navigation_launch: {nav_cmd}")
+            nav_launch_args = [
+                'ros2', 'launch', 'agv_description', 'navigation_launch.py',
+                f'map:={map_name}',
+            ]
+            if world:
+                nav_launch_args.append(f'world:={world}')
+            nav_launch_args.extend([headless_arg, rviz_arg])
+            nav_argv = _build_ros_exec_argv(self.ws_root, nav_launch_args)
+            sim_env = os.environ.copy()
+            sim_env['ROS_LOCALHOST_ONLY'] = '1'
+            sim_env['LIBGL_ALWAYS_SOFTWARE'] = '1'
+            sim_env['MESA_GL_VERSION_OVERRIDE'] = '3.3'
+            logger.info(f"[SystemLaunchManager] Starting navigation_launch: {' '.join(nav_launch_args)}")
             with self.lock:
                 if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
                     return
                 self.nav_log = open('/tmp/amr_navigation.log', 'w')
                 self.active_log_path = '/tmp/amr_navigation.log'
                 self.nav_proc = subprocess.Popen(
-                    nav_cmd,
-                    shell=True,
-                    executable='/bin/bash',
+                    nav_argv,
+                    shell=False,
                     cwd=str(self.ws_root),
                     preexec_fn=os.setsid,
                     stdout=self.nav_log,
-                    stderr=subprocess.STDOUT
+                    stderr=subprocess.STDOUT,
+                    env=sim_env,
                 )
 
             # Wait ~6.0s for Gazebo and map_server to start
@@ -2803,30 +3292,32 @@ class SystemLaunchManager:
             ml_tuner_flag = 'true' if flags.get('enable_rl_mppi_tuner', False) else 'false'
             ml_cong_flag = 'true' if flags.get('enable_congestion_aware_routing', False) else 'false'
 
-            runner_cmd = (
-                f"export ROS_LOCALHOST_ONLY=1 && "
-                f"source /opt/ros/jazzy/setup.bash && "
-                f"source {self.ws_root}/install/setup.bash && "
-                f"ros2 run agv_navigation route_runner --ros-args -p map_name:={map_name} -p use_sim_time:=true "
-                f"-p use_bt_coordinator:={bt_flag} "
-                f"-p enable_ml_perception:={ml_perc_flag} "
-                f"-p enable_ml_drift:={ml_drift_flag} "
-                f"-p enable_rl_mppi_tuner:={ml_tuner_flag} "
-                f"-p enable_congestion_aware_routing:={ml_cong_flag}"
-            )
+            runner_args = [
+                'ros2', 'run', 'agv_navigation', 'route_runner', '--ros-args',
+                '-p', f'map_name:={map_name}',
+                '-p', 'use_sim_time:=true',
+                '-p', f'use_bt_coordinator:={bt_flag}',
+                '-p', f'enable_ml_perception:={ml_perc_flag}',
+                '-p', f'enable_ml_drift:={ml_drift_flag}',
+                '-p', f'enable_rl_mppi_tuner:={ml_tuner_flag}',
+                '-p', f'enable_congestion_aware_routing:={ml_cong_flag}',
+            ]
+            runner_argv = _build_ros_exec_argv(self.ws_root, runner_args)
+            runner_env = os.environ.copy()
+            runner_env['ROS_LOCALHOST_ONLY'] = '1'
             logger.info("[SystemLaunchManager] Starting route_runner...")
             with self.lock:
                 if cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
                     return
                 self.runner_log = open('/tmp/amr_route_runner.log', 'w')
                 self.runner_proc = subprocess.Popen(
-                    runner_cmd,
-                    shell=True,
-                    executable='/bin/bash',
+                    runner_argv,
+                    shell=False,
                     cwd=str(self.ws_root),
                     preexec_fn=os.setsid,
                     stdout=self.runner_log,
-                    stderr=subprocess.STDOUT
+                    stderr=subprocess.STDOUT,
+                    env=runner_env,
                 )
 
             if cancel_evt.wait(2.0) or cancel_evt.is_set() or self.state in ('STOPPING', 'STOPPED'):
@@ -2843,11 +3334,9 @@ class SystemLaunchManager:
                     self.stage = 3
                     self.stage_text = '3/3 Starting Behavior Tree Manager...'
 
-                bt_cmd = (
-                    f"export ROS_LOCALHOST_ONLY=1 && "
-                    f"source /opt/ros/jazzy/setup.bash && "
-                    f"source {self.ws_root}/install/setup.bash && "
-                    f"ros2 run agv_navigation bt_manager --ros-args -p map_name:={map_name} -p use_sim_time:=true"
+                bt_argv = _build_ros_exec_argv(
+                    self.ws_root,
+                    ['ros2', 'run', 'agv_navigation', 'bt_manager', '--ros-args', '-p', f'map_name:={map_name}', '-p', 'use_sim_time:=true'],
                 )
                 logger.info("[SystemLaunchManager] Starting bt_manager...")
                 with self.lock:
@@ -2855,13 +3344,13 @@ class SystemLaunchManager:
                         return
                     self.bt_log = open('/tmp/amr_bt_manager.log', 'w')
                     self.bt_proc = subprocess.Popen(
-                        bt_cmd,
-                        shell=True,
-                        executable='/bin/bash',
+                        bt_argv,
+                        shell=False,
                         cwd=str(self.ws_root),
                         preexec_fn=os.setsid,
                         stdout=self.bt_log,
-                        stderr=subprocess.STDOUT
+                        stderr=subprocess.STDOUT,
+                        env=runner_env,
                     )
             else:
                 with self.lock:
@@ -2871,11 +3360,9 @@ class SystemLaunchManager:
                     self.stage_text = '3/3 Starting Graph Visualizer...'
 
             # 4. Launch graph_visualizer
-            graph_cmd = (
-                f"export ROS_LOCALHOST_ONLY=1 && "
-                f"source /opt/ros/jazzy/setup.bash && "
-                f"source {self.ws_root}/install/setup.bash && "
-                f"ros2 run agv_navigation graph_visualizer --ros-args -p map_name:={map_name} -p use_sim_time:=true"
+            graph_argv = _build_ros_exec_argv(
+                self.ws_root,
+                ['ros2', 'run', 'agv_navigation', 'graph_visualizer', '--ros-args', '-p', f'map_name:={map_name}', '-p', 'use_sim_time:=true'],
             )
             logger.info("[SystemLaunchManager] Starting graph_visualizer...")
             with self.lock:
@@ -2883,13 +3370,13 @@ class SystemLaunchManager:
                     return
                 self.graph_log = open('/tmp/amr_graph_visualizer.log', 'w')
                 self.graph_proc = subprocess.Popen(
-                    graph_cmd,
-                    shell=True,
-                    executable='/bin/bash',
+                    graph_argv,
+                    shell=False,
                     cwd=str(self.ws_root),
                     preexec_fn=os.setsid,
                     stdout=self.graph_log,
-                    stderr=subprocess.STDOUT
+                    stderr=subprocess.STDOUT,
+                    env=runner_env,
                 )
 
             if cancel_evt.wait(1.0) or cancel_evt.is_set():
@@ -3016,35 +3503,23 @@ class SystemLaunchManager:
                     pass
 
         # Allow run_logger to flush CSV & SESSION_END gracefully via SIGINT/SIGTERM before fallback SIGKILL
-        try:
-            subprocess.run(['pkill', '-INT', '-f', 'run_logger'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            for _ in range(15):
-                chk = subprocess.run(['pgrep', '-f', 'run_logger'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if chk.returncode != 0:
-                    break
-                time.sleep(0.1)
-            subprocess.run(['pkill', '-TERM', '-f', 'run_logger'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            for _ in range(5):
-                chk = subprocess.run(['pgrep', '-f', 'run_logger'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if chk.returncode != 0:
-                    break
-                time.sleep(0.1)
-        except Exception:
-            pass
+        _terminate_matching_pids(
+            re.compile(r"run_logger"),
+            require_ros_or_ws=True,
+            grace_int_sec=1.5,
+            grace_term_sec=0.5,
+        )
 
-        patterns = [
-            'graph_visualizer', 'bt_manager', 'route_runner',
-            'navigation_launch', 'hardware_navigation',
-            'auto_localizer', 'run_logger',
-            'map_server', 'amcl', 'lifecycle_manager',
+        pat_parts = [
+            r'graph_visualizer', r'bt_manager', r'route_runner',
+            r'navigation_launch\.py', r'hardware_navigation\.launch\.py',
+            r'auto_localizer', r'run_logger',
+            r'map_server', r'amcl', r'lifecycle_manager',
+            r'rviz2',
         ]
         if AMR_MODE == 'sim':
-            patterns.extend(['rviz2', 'gz sim', 'parameter_bridge', 'ros_gz_bridge', 'ekf_node', 'robot_state_publisher'])
-        for pattern in patterns:
-            try:
-                subprocess.run(['pkill', '-9', '-f', pattern], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception:
-                pass
+            pat_parts.extend([r'gz sim', r'parameter_bridge', r'ros_gz_bridge', r'ekf_node', r'robot_state_publisher'])
+        _terminate_matching_pids(re.compile("|".join(pat_parts)), require_ros_or_ws=True)
 
     def get_status(self) -> dict:
         with self.lock:
@@ -3091,6 +3566,58 @@ class SystemLaunchManager:
 
 
 system_mgr = SystemLaunchManager(_WORKSPACE_ROOT)
+
+
+def _decimate_path_waypoints(waypoints: Any, max_points: int = 120) -> List[List[float]]:
+    if not isinstance(waypoints, list) or not waypoints:
+        return []
+    n = len(waypoints)
+    if n <= max_points:
+        out: List[List[float]] = []
+        for pt in waypoints:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                out.append([round(float(pt[0]), 3), round(float(pt[1]), 3)])
+        return out
+    max_pts = max(2, int(max_points))
+    step = (n - 1) / float(max_pts - 1)
+    indices = [int(round(i * step)) for i in range(max_pts - 1)] + [n - 1]
+    seen_idx = -1
+    out = []
+    for idx in indices:
+        if idx == seen_idx:
+            continue
+        seen_idx = idx
+        pt = waypoints[idx]
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            out.append([round(float(pt[0]), 3), round(float(pt[1]), 3)])
+    return out
+
+
+def _trim_ws_telemetry_payload(snap: dict) -> dict:
+    """Trim heavy static/unbounded fields from 5 Hz WS frames while preserving all live telemetry."""
+    if not isinstance(snap, dict):
+        return snap
+    trimmed = dict(snap)
+    for static_key in ("limits", "mapping_limits", "nav_limits"):
+        trimmed.pop(static_key, None)
+    if isinstance(trimmed.get("path"), list):
+        trimmed["path"] = _decimate_path_waypoints(trimmed["path"], max_points=120)
+    if isinstance(trimmed.get("scan"), list) and len(trimmed["scan"]) > 90:
+        step = max(1, len(trimmed["scan"]) // 72)
+        trimmed["scan"] = trimmed["scan"][::step]
+    mapping = trimmed.get("mapping")
+    if isinstance(mapping, dict):
+        m_trim = dict(mapping)
+        m_trim.pop("verification_report", None)
+        m_trim.pop("last_extracted_graph", None)
+        m_trim.pop("saved_paths", None)
+        exp = m_trim.get("exploration")
+        if isinstance(exp, dict) and isinstance(exp.get("frontiers"), list) and len(exp["frontiers"]) > 100:
+            exp_trim = dict(exp)
+            exp_trim["frontiers"] = exp["frontiers"][:100]
+            m_trim["exploration"] = exp_trim
+        trimmed["mapping"] = m_trim
+    return trimmed
 
 
 # ---------------------------------------------------------------------------
@@ -3151,6 +3678,8 @@ class AmrBridgeNode(Node):
         self.create_subscription(String, '/localization_status', self._loc_status_cb, latched_map_qos)
         # 50 Hz drive watchdog stall/encoder-disconnect latch
         self.create_subscription(String, '/motor_fault', self._motor_fault_cb, 10)
+        # Hardware IMU / LiDAR sensor fault reporting
+        self.create_subscription(String, '/sensor_fault', self._sensor_fault_cb, 10)
 
         # Exploration status & frontiers subscriptions
         if _EXPLORE_MSGS_AVAILABLE:
@@ -3172,6 +3701,7 @@ class AmrBridgeNode(Node):
         self._last_sim_time = 0.0
         self._last_scan_rx_time = 0.0
         self._last_odom_rx_time = 0.0
+        self._last_imu_rx_time = 0.0
         self._last_amcl_rx_time = 0.0
         self._last_state_rx_time = 0.0
         self._has_received_nav_state = False
@@ -3179,6 +3709,10 @@ class AmrBridgeNode(Node):
         self.localization_status: Optional[dict] = None
         self._loc_status_rx_time = 0.0
         self.motor_fault: Optional[dict] = None
+        self.sensor_faults: Dict[str, dict] = {}
+        self._teleop_ws_owner = None
+        self._bridge_teleop_nonzero = False
+        self._last_bridge_teleop_nonzero_ts = 0.0
         self._tf_buffer   = None
         self._tf_listener = None
         if _TF2_AVAILABLE:
@@ -3259,6 +3793,7 @@ class AmrBridgeNode(Node):
         self._last_sim_time = 0.0
         self._last_scan_rx_time = 0.0
         self._last_odom_rx_time = 0.0
+        self._last_imu_rx_time = 0.0
         self._last_amcl_rx_time = 0.0
         self._last_state_rx_time = 0.0
         self._has_received_nav_state = False
@@ -3266,6 +3801,9 @@ class AmrBridgeNode(Node):
         self.localization_status: Optional[dict] = None
         self._loc_status_rx_time = 0.0
         self.motor_fault = None
+        self.sensor_faults = {}
+        self._bridge_teleop_nonzero = False
+        self._last_bridge_teleop_nonzero_ts = 0.0
         self.explore_raw_status = 'idle'
         self.explore_status_label = 'Not started'
         self.is_exploring = False
@@ -3420,7 +3958,7 @@ class AmrBridgeNode(Node):
             cur_stop = int(self.active_place_nav.get('current_stop') or 1)
             tot_stops = int(self.active_place_nav.get('total_stops') or 1)
             is_seq = bool(self.active_place_nav.get('sequence'))
-            if msg.data in ('WHEEL_SLIP', 'MAP_MISMATCH', 'ESTOP', 'MOTOR_STALL', 'OBSTACLE_BLOCKED'):
+            if msg.data in ('WHEEL_SLIP', 'MAP_MISMATCH', 'ESTOP', 'MOTOR_STALL', 'OBSTACLE_BLOCKED', 'SCAN_STALE', 'TF_STALE'):
                 self.active_place_nav['status'] = msg.data
             elif msg.data == 'ARRIVED':
                 if not is_seq or cur_stop >= tot_stops:
@@ -3464,10 +4002,18 @@ class AmrBridgeNode(Node):
         except Exception:
             pass
 
+    def _sensor_fault_cb(self, msg):
+        try:
+            data = json.loads(msg.data)
+            if isinstance(data, dict) and data.get('sensor'):
+                self.sensor_faults[str(data['sensor'])] = data
+        except Exception:
+            pass
+
     def get_dispatch_block_error(self) -> Optional[str]:
         if self._estop_latched or self.nav_state == 'ESTOP':
             return 'E-STOP active. Clear E-STOP before dispatching navigation.'
-        if self.nav_state in ('WHEEL_SLIP', 'MAP_MISMATCH', 'MOTOR_STALL'):
+        if self.nav_state in ('WHEEL_SLIP', 'MAP_MISMATCH', 'MOTOR_STALL', 'OBSTACLE_BLOCKED', 'SCAN_STALE', 'TF_STALE'):
             return f'Navigation halted by safety fault ({self.nav_state}). Re-localize or clear fault before dispatching.'
         if isinstance(self.motor_fault, dict) and self.motor_fault.get('fault') == 'MOTOR_STALL':
             return 'Navigation halted by safety fault (MOTOR_STALL). Clear E-STOP before dispatching.'
@@ -3479,15 +4025,17 @@ class AmrBridgeNode(Node):
         return None
 
     def _path_cb(self, msg):
-        self.path_waypoints = [
-            [ps.pose.position.x, ps.pose.position.y]
+        pts = [
+            [round(float(ps.pose.position.x), 3), round(float(ps.pose.position.y), 3)]
             for ps in msg.poses
         ]
+        self.path_waypoints = _decimate_path_waypoints(pts, max_points=120)
 
     def _alert_cb(self, msg):
         self.obstacle_alert = msg.data if msg.data else None
 
     def _imu_cb(self, msg):
+        self._last_imu_rx_time = time.time()
         q = msg.orientation
         # Roll, pitch, yaw from quaternion
         sinr_cosp = 2 * (q.w * q.x + q.y * q.z)
@@ -3647,10 +4195,17 @@ class AmrBridgeNode(Node):
         return False
 
     def publish_cmd_vel(self, linear: float, angular: float):
-        if (self._estop_latched or self.nav_state == 'ESTOP') and (abs(linear) > 1e-4 or abs(angular) > 1e-4):
-            return False
         lin = float(linear)
         ang = float(angular)
+        if not (math.isfinite(lin) and math.isfinite(ang)):
+            lin = 0.0
+            ang = 0.0
+        is_motor_stall = (
+            self.nav_state == 'MOTOR_STALL'
+            or (isinstance(self.motor_fault, dict) and self.motor_fault.get('fault') == 'MOTOR_STALL')
+        )
+        if (self._estop_latched or self.nav_state == 'ESTOP' or is_motor_stall) and (abs(lin) > 1e-4 or abs(ang) > 1e-4):
+            return False
         if AMR_MODE == 'hardware':
             limits = _active_teleop_limits()
             min_lin = -limits.get('max_reverse_linear', limits['max_linear'])
@@ -3719,10 +4274,16 @@ class AmrBridgeNode(Node):
         else:
             self._estop_latched = False
             self.motor_fault = None
-            if self.nav_state in ('ESTOP', 'WHEEL_SLIP', 'MAP_MISMATCH', 'MOTOR_STALL', 'OBSTACLE_BLOCKED'):
+            if (
+                isinstance(self.localization_status, dict)
+                and not self.localization_status.get('verified', True)
+                and self.localization_status.get('status') in ('MAP_MISMATCH', 'SCAN_MISSING')
+            ):
+                self.localization_status = None
+            if self.nav_state in ('ESTOP', 'WHEEL_SLIP', 'MAP_MISMATCH', 'MOTOR_STALL', 'OBSTACLE_BLOCKED', 'SCAN_STALE', 'TF_STALE'):
                 self.nav_state = 'IDLE'
             if self.active_place_nav and self.active_place_nav.get('status') in (
-                'ESTOP', 'WHEEL_SLIP', 'MAP_MISMATCH', 'MOTOR_STALL', 'OBSTACLE_BLOCKED'
+                'ESTOP', 'WHEEL_SLIP', 'MAP_MISMATCH', 'MOTOR_STALL', 'OBSTACLE_BLOCKED', 'SCAN_STALE', 'TF_STALE'
             ):
                 self.active_place_nav['nav_state'] = 'IDLE'
                 self.active_place_nav['status'] = 'CANCELLED'
@@ -3875,7 +4436,7 @@ class AmrBridgeNode(Node):
             self._cached_graph = cached
 
     def set_active_map(self, map_name: str):
-        target_name = map_name.strip()
+        target_name = validate_identifier(map_name, "map_name")
         found_asset = _find_map_file(target_name, ('.yaml', '_graph.json', '.png', '.pgm'))
         if not found_asset:
             raise FileNotFoundError(f"Map '{target_name}' not found on disk.")
@@ -3898,14 +4459,34 @@ class AmrBridgeNode(Node):
                     except Exception as e:
                         self.get_logger().warning(f"Could not sync graph to {dest_graph}: {e}")
 
-    def get_graph_data(self, map_name: Optional[str] = None) -> dict:
-        target_name = (map_name or self.active_map_name or _default_map_for_mode(AMR_MODE)).strip()
-        if target_name in self._cached_graphs:
-            return self._cached_graphs[target_name]
-
+    def get_graph_data(self, map_name: Optional[str] = None, include_vis: bool = False) -> dict:
+        target_name = validate_identifier(map_name or self.active_map_name or _default_map_for_mode(AMR_MODE), "map_name")
         graph_path = _find_map_file(target_name, ('_graph.json', '.json'))
         if (graph_path is None or not graph_path.exists()) and target_name == 'warehouse':
             graph_path = _find_map_file('warehouse', ('_graph.json', '.json'))
+
+        cur_mtime_ns = None
+        if graph_path and graph_path.exists():
+            try:
+                cur_mtime_ns = graph_path.stat().st_mtime_ns
+            except Exception:
+                cur_mtime_ns = None
+
+        cached = self._cached_graphs.get(target_name)
+        if cached is not None:
+            cached_mtime = cached.get('_mtime_ns')
+            if cached_mtime is None or cur_mtime_ns is None or cached_mtime == cur_mtime_ns:
+                if include_vis and cached.get('vis_image_b64') is None:
+                    vis_path = _find_map_file(target_name, ('_graph_vis.png', '_vis.png'))
+                    if vis_path and vis_path.exists():
+                        try:
+                            with open(vis_path, 'rb') as img_f:
+                                cached['vis_image_b64'] = base64.b64encode(img_f.read()).decode('utf-8')
+                        except Exception:
+                            pass
+                if include_vis:
+                    return {k: v for k, v in cached.items() if k != '_mtime_ns'}
+                return {k: v for k, v in cached.items() if k not in ('vis_image_b64', '_mtime_ns')}
 
         if graph_path and graph_path.exists():
             try:
@@ -3915,13 +4496,14 @@ class AmrBridgeNode(Node):
                 edges = raw.get('edges', [])
                 places = raw.get('places', [])
                 vis_b64 = None
-                vis_path = _find_map_file(target_name, ('_graph_vis.png', '_vis.png'))
-                if vis_path and vis_path.exists():
-                    try:
-                        with open(vis_path, 'rb') as img_f:
-                            vis_b64 = base64.b64encode(img_f.read()).decode('utf-8')
-                    except Exception:
-                        pass
+                if include_vis:
+                    vis_path = _find_map_file(target_name, ('_graph_vis.png', '_vis.png'))
+                    if vis_path and vis_path.exists():
+                        try:
+                            with open(vis_path, 'rb') as img_f:
+                                vis_b64 = base64.b64encode(img_f.read()).decode('utf-8')
+                        except Exception:
+                            pass
                 graph_data = {
                     'nodes': nodes,
                     'edges': edges,
@@ -3930,11 +4512,14 @@ class AmrBridgeNode(Node):
                     'total_edges': len(edges),
                     'vis_image_b64': vis_b64,
                     'map_name': target_name,
+                    '_mtime_ns': cur_mtime_ns,
                 }
                 self._cached_graphs[target_name] = graph_data
                 if target_name == self.active_map_name:
                     self._cached_graph = graph_data
-                return graph_data
+                if include_vis:
+                    return {k: v for k, v in graph_data.items() if k != '_mtime_ns'}
+                return {k: v for k, v in graph_data.items() if k not in ('vis_image_b64', '_mtime_ns')}
             except Exception as e:
                 self.get_logger().error(f"Failed to load graph for {target_name}: {e}")
                 return {'nodes': [], 'edges': [], 'places': [], 'total_nodes': 0, 'total_edges': 0, 'map_name': target_name}
@@ -4015,7 +4600,7 @@ class AmrBridgeNode(Node):
 
     # -------- Snapshot --------
 
-    def telemetry_snapshot(self) -> dict:
+    def telemetry_snapshot(self, compact: bool = False) -> dict:
         obs_dist = self.min_obstacle_dist if not math.isinf(self.min_obstacle_dist) else None
         # Downsample scan to ~72 points (every ~5°) for the app & scale angle_inc by step
         scan_ds: List[float] = []
@@ -4044,6 +4629,8 @@ class AmrBridgeNode(Node):
         now = time.time()
         scan_alive = (now - getattr(self, '_last_scan_rx_time', 0.0)) < 2.5
         odom_alive = (now - getattr(self, '_last_odom_rx_time', 0.0)) < 2.5
+        imu_alive = (now - getattr(self, '_last_imu_rx_time', 0.0)) < 2.5
+        sensors_ready = scan_alive and odom_alive and (imu_alive if AMR_MODE == 'hardware' else True)
         map_tf_locked = bool(self._using_map_tf and (now - getattr(self, '_last_map_tf_time', 0.0)) < 2.5)
         amcl_alive = bool(self._amcl_pose_received and (now - getattr(self, '_last_amcl_rx_time', 0.0)) < 5.0)
         external_nav_active = bool(
@@ -4053,25 +4640,24 @@ class AmrBridgeNode(Node):
         teleop_limits = HW_TELEOP_LIMITS if AMR_MODE == 'hardware' else SIM_TELEOP_LIMITS
         mapping_limits = HW_MAPPING_TELEOP_LIMITS if AMR_MODE == 'hardware' else SIM_TELEOP_LIMITS
         pi_ssh_snap = (
-            pi_remote_mgr.get_cached_status(sensors_ready=(scan_alive and odom_alive))
+            pi_remote_mgr.get_cached_status(sensors_ready=sensors_ready)
             if (AMR_MODE == 'hardware' and 'pi_remote_mgr' in globals())
             else None
         )
 
-        return {
+        snap = {
             'mode':            AMR_MODE,
             'pi_ip':           AMR_PI_IP,
             'use_sim_time':    self.use_sim_time,
             'estop_active':    bool(self._estop_latched or self.nav_state == 'ESTOP'),
-            'limits':          teleop_limits,
-            'mapping_limits':  mapping_limits,
-            'nav_limits':      HW_NAV_LIMITS if AMR_MODE == 'hardware' else None,
             'hardware_link': {
                 'pi_ip':               AMR_PI_IP,
                 'local_pi':            _is_local_pi(AMR_PI_IP),
                 'scan_alive':          scan_alive,
                 'odom_alive':          odom_alive,
-                'sensors_ready':       scan_alive and odom_alive,
+                'imu_alive':           imu_alive,
+                'sensors_ready':       sensors_ready,
+                'sensor_faults':       dict(getattr(self, 'sensor_faults', {})),
                 'map_tf_locked':       map_tf_locked,
                 'amcl_localized':      amcl_alive or map_tf_locked,
                 'external_nav_active': external_nav_active,
@@ -4088,7 +4674,7 @@ class AmrBridgeNode(Node):
             'velocity':        self.velocity,
             'min_obstacle_dist': round(obs_dist, 3) if obs_dist is not None else None,
             'nav_state':       self.nav_state,
-            'path':            self.path_waypoints,
+            'path':            _decimate_path_waypoints(self.path_waypoints, max_points=120),
             'obstacle_alert':  self.obstacle_alert,
             'imu':             self.imu,
             'mission':         self.mission,
@@ -4100,14 +4686,27 @@ class AmrBridgeNode(Node):
             'scan_angle_inc':  round(self.scan_angle_inc * scan_step, 5),
             'mapping':         mapping_mgr.get_status(self._has_live_map, self.get_live_map_info(), ros_node=self),
             'system_status':   system_mgr.get_status() if 'system_mgr' in globals() else {},
+            'lease':           lease_mgr.get_status(),
             'ts':              round(now, 3),
         }
+        if compact:
+            return _trim_ws_telemetry_payload(snap)
+        snap['limits'] = teleop_limits
+        snap['mapping_limits'] = mapping_limits
+        snap['nav_limits'] = HW_NAV_LIMITS if AMR_MODE == 'hardware' else None
+        return snap
+
+    def ws_telemetry_snapshot(self) -> dict:
+        try:
+            return self.telemetry_snapshot(compact=True)
+        except TypeError:
+            return _trim_ws_telemetry_payload(self.telemetry_snapshot())
 
     # -------- Map PNG with robot overlay --------
 
     def get_map_image_b64(self, map_name: Optional[str] = None, clean: bool = False) -> Optional[str]:
         """Return base64-encoded JPEG of map PNG (clean or with robot dot overlaid)."""
-        target = (map_name or self.active_map_name or 'hospital_map').strip()
+        target = validate_identifier(map_name or self.active_map_name or 'hospital_map', "map_name")
         img_path = resolve_map_image_path(target)
         if not img_path or not img_path.exists():
             return None
@@ -4169,15 +4768,147 @@ class AmrBridgeNode(Node):
 app  = FastAPI(title='AMR Control Bridge', version='2.0')
 node: Optional[AmrBridgeNode] = None
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=['*'],
-    allow_credentials=True,
-    allow_methods=['*'],
-    allow_headers=['*'],
-)
+_LEASE_PROTECTED_EXACT = {
+    ("POST", "/api/estop/clear"),
+    ("POST", "/api/goal"),
+    ("POST", "/api/goal_sequence"),
+    ("POST", "/api/initial_pose"),
+    ("POST", "/api/localization/auto"),
+    ("POST", "/api/system/start"),
+    ("POST", "/api/system/stop"),
+    ("POST", "/api/hardware/pi/start"),
+    ("POST", "/api/hardware/pi/stop"),
+    ("POST", "/api/mode"),
+    ("POST", "/api/map/active"),
+    ("POST", "/api/gui/launch"),
+    ("POST", "/api/mapping/start"),
+    ("POST", "/api/mapping/stop"),
+    ("POST", "/api/mapping/redo"),
+    ("POST", "/api/mapping/explore/start"),
+    ("POST", "/api/mapping/explore/pause"),
+    ("POST", "/api/mapping/explore/resume"),
+    ("POST", "/api/mapping/explore/stop"),
+    ("POST", "/api/mapping/save"),
+    ("POST", "/api/mapping/graph/extract"),
+    ("POST", "/api/mapping/places/save"),
+    ("POST", "/api/mapping/navigation/dispatch_place"),
+    ("POST", "/api/mapping/navigation/dispatch_sequence"),
+    ("POST", "/api/mapping/navigation/cancel"),
+    ("POST", "/api/obstacle/cmd_vel"),
+    ("POST", "/api/obstacle/spawn"),
+    ("POST", "/api/obstacle/remove"),
+}
+
+
+def _resolve_lease_identity(request_or_ws: Any) -> Tuple[str, str, str]:
+    headers = getattr(request_or_ws, "headers", {}) or {}
+    raw_cid = (headers.get("x-amr-client-id") or "").strip()
+    if not raw_cid:
+        try:
+            raw_cid = (request_or_ws.query_params.get("client_id") or "").strip()
+        except Exception:
+            raw_cid = ""
+    client_obj = getattr(request_or_ws, "client", None)
+    client_ip = getattr(client_obj, "host", None) or "unknown"
+    if raw_cid and re.fullmatch(r"[A-Za-z0-9_.:-]{4,80}", raw_cid):
+        holder_id = raw_cid
+    else:
+        safe_ip = re.sub(r"[^A-Za-z0-9_.:-]", "_", client_ip)
+        holder_id = f"client_{safe_ip}"
+    holder_label = f"operator ({client_ip})"
+    return holder_id, holder_label, client_ip
+
+
+def _is_lease_protected_route(method: str, norm_path: str) -> bool:
+    if (method, norm_path) in _LEASE_PROTECTED_EXACT:
+        return True
+    if method == "DELETE" and norm_path.startswith("/api/mapping/places/"):
+        return True
+    return False
+
+
+def _attach_cors_headers(resp: Response, origin: Optional[str]) -> Response:
+    if origin:
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Vary"] = "Origin"
+    return resp
+
+
+@app.middleware("http")
+async def _security_and_lease_middleware(request: Request, call_next):
+    raw_path = request.url.path or "/"
+    collapsed = re.sub(r"/+", "/", raw_path)
+    norm_path = posixpath.normpath(collapsed)
+    if not norm_path.startswith("/"):
+        norm_path = "/" + norm_path
+    method = request.method.upper()
+
+    origin = request.headers.get("origin")
+    req_host = request.headers.get("host")
+    if origin is not None and not _is_allowed_origin(origin, req_host):
+        return JSONResponse({"ok": False, "error": "Origin not allowed"}, status_code=403)
+
+    if method == "OPTIONS":
+        preflight = Response(status_code=204)
+        if origin is not None:
+            preflight.headers["Access-Control-Allow-Origin"] = origin
+            preflight.headers["Vary"] = "Origin"
+            preflight.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+            preflight.headers["Access-Control-Allow-Headers"] = "Content-Type, X-AMR-Client-Id"
+            preflight.headers["Access-Control-Max-Age"] = "600"
+        return preflight
+
+    is_api_surface = (
+        norm_path == "/api"
+        or norm_path.startswith("/api/")
+        or norm_path == "/ws"
+        or norm_path.startswith("/ws/")
+    )
+
+    if is_api_surface:
+        holder_id, holder_label, client_ip = _resolve_lease_identity(request)
+        if _is_lease_protected_route(method, norm_path):
+            ok_lease, err_lease, lease_snap = lease_mgr.acquire_or_check(
+                holder_id=holder_id,
+                holder_label=holder_label,
+                holder_ip=client_ip,
+                sid="",
+                force=False,
+            )
+            if not ok_lease:
+                return _attach_cors_headers(
+                    JSONResponse(
+                        {
+                            "ok": False,
+                            "error": err_lease,
+                            "lease_conflict": True,
+                            "lease": lease_snap,
+                        },
+                        status_code=409,
+                    ),
+                    origin,
+                )
+
+        ctx_token = _CURRENT_CLIENT_CTX.set(
+            {
+                "holder_id": holder_id,
+                "holder_label": holder_label,
+                "client_ip": client_ip,
+            }
+        )
+        try:
+            response = await call_next(request)
+        finally:
+            _CURRENT_CLIENT_CTX.reset(ctx_token)
+        return _attach_cors_headers(response, origin)
+
+    response = await call_next(request)
+    return _attach_cors_headers(response, origin)
 
 # -------- Pydantic models --------
+
+class LeaseAcquireRequest(BaseModel):
+    force: bool = False
 
 class CmdVelRequest(BaseModel):
     linear:  float = 0.0
@@ -4300,6 +5031,50 @@ class ModeSwitchRequest(BaseModel):
     pi_ip: Optional[str] = None
 
 
+# -------- Motion Lease endpoints --------
+
+
+@app.get('/api/lease')
+async def get_lease_status():
+    return {'ok': True, 'lease': lease_mgr.get_status()}
+
+
+@app.post('/api/lease/acquire')
+async def post_lease_acquire(request: Request, req: LeaseAcquireRequest = LeaseAcquireRequest()):
+    ctx = _CURRENT_CLIENT_CTX.get()
+    if ctx:
+        holder_id, holder_label, client_ip = ctx["holder_id"], ctx["holder_label"], ctx["client_ip"]
+    else:
+        holder_id, holder_label, client_ip = _resolve_lease_identity(request)
+    ok, err, snap = lease_mgr.acquire_or_check(
+        holder_id=holder_id,
+        holder_label=holder_label,
+        holder_ip=client_ip,
+        sid="",
+        force=bool(req.force),
+    )
+    if not ok:
+        return JSONResponse({'ok': False, 'error': err, 'lease_conflict': True, 'lease': snap}, status_code=409)
+    return {'ok': True, 'lease': snap}
+
+
+@app.post('/api/lease/release')
+async def post_lease_release(request: Request):
+    ctx = _CURRENT_CLIENT_CTX.get()
+    if ctx:
+        holder_id = ctx["holder_id"]
+    else:
+        holder_id, _, _ = _resolve_lease_identity(request)
+    ok, err, snap = lease_mgr.release(
+        holder_id=holder_id,
+        sid="",
+        force=False,
+    )
+    if not ok:
+        return JSONResponse({'ok': False, 'error': err, 'lease_conflict': True, 'lease': snap}, status_code=409)
+    return {'ok': True, 'lease': snap}
+
+
 # -------- REST endpoints --------
 
 @app.get('/api/mode')
@@ -4328,14 +5103,26 @@ async def post_mode(req: ModeSwitchRequest):
     else:
         return JSONResponse({'ok': False, 'error': f"Invalid mode '{req.mode}'. Expected 'sim' or 'hardware'."}, status_code=400)
 
-    target_pi_ip = (req.pi_ip or AMR_PI_IP or '10.244.248.208').strip()
-    if target_mode == 'hardware' and not (_is_local_pi(target_pi_ip) or re.match(r'^\d{1,3}(\.\d{1,3}){3}$', target_pi_ip)):
-        return JSONResponse({'ok': False, 'error': f"Invalid Pi IP address '{target_pi_ip}'."}, status_code=400)
+    raw_pi_ip = (req.pi_ip or AMR_PI_IP or DEFAULT_PI_IP).strip()
+    try:
+        target_pi_ip = validate_pi_ip(raw_pi_ip)
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
 
     if target_mode == AMR_MODE and target_pi_ip == AMR_PI_IP:
         return {'ok': True, 'mode': AMR_MODE, 'pi_ip': AMR_PI_IP, 'restarting': False}
 
     _PENDING_REEXEC = (target_mode, target_pi_ip)
+    if node is not None:
+        node._bridge_teleop_nonzero = False
+        try:
+            node.publish_cmd_vel(0.0, 0.0)
+        except Exception:
+            pass
+        try:
+            node.publish_estop(True)
+        except Exception:
+            pass
     _SHUTDOWN_FLAG.set()
 
     def _trigger_reexec():
@@ -4369,24 +5156,109 @@ _SAVED_MAPS_CACHE: Dict[str, Any] = {'ts': 0.0, 'key': None, 'data': None}
 def _invalidate_saved_maps_cache():
     with _RESPONSE_CACHE_LOCK:
         _SAVED_MAPS_CACHE['ts'] = 0.0
+        _SAVED_MAPS_CACHE['key'] = None
         _SAVED_MAPS_CACHE['data'] = None
 
 
+def _saved_maps_mtime_signature() -> tuple:
+    """Fast directory/file mtime fingerprint for map directories (zero YAML/JSON/PIL reads)."""
+    sig_parts = []
+    for base_dir in (_HW_MAPS_DIR, _SIM_MAPS_DIR):
+        if not base_dir.exists():
+            sig_parts.append((str(base_dir), None))
+            continue
+        for sub in ("", "yaml", "json", "pgm", "png"):
+            d = base_dir / sub if sub else base_dir
+            if not d.is_dir():
+                continue
+            try:
+                d_stat = d.stat()
+                entries = []
+                with os.scandir(d) as it:
+                    for ent in it:
+                        if ent.is_file() and ent.name.endswith((".yaml", ".yml", ".json", ".pgm", ".png")):
+                            st = ent.stat()
+                            entries.append((ent.name, st.st_mtime_ns, st.st_size))
+                entries.sort()
+                sig_parts.append((str(d), d_stat.st_mtime_ns, tuple(entries)))
+            except Exception:
+                sig_parts.append((str(d), -1))
+    return tuple(sig_parts)
+
+
+def _is_not_modified(request: Request, etag: str, mtime_sec: Optional[float] = None) -> bool:
+    inm = (request.headers.get("if-none-match") or "").strip()
+    if inm:
+        if inm == "*":
+            return True
+        clean_etag = etag.strip()
+        if clean_etag.startswith("W/"):
+            clean_etag = clean_etag[2:].strip()
+        for tok in inm.split(","):
+            cand = tok.strip()
+            if cand.startswith("W/"):
+                cand = cand[2:].strip()
+            if cand == clean_etag:
+                return True
+        return False
+    ims = (request.headers.get("if-modified-since") or "").strip()
+    if ims and mtime_sec is not None:
+        try:
+            ims_dt = parsedate_to_datetime(ims)
+            if int(mtime_sec) <= int(ims_dt.timestamp()):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _http_cache_headers_for_stat(st: os.stat_result, suffix: str = "") -> Tuple[Dict[str, str], str, float]:
+    etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}{suffix}"'
+    headers = {
+        "ETag": etag,
+        "Last-Modified": formatdate(st.st_mtime, usegmt=True),
+        "Cache-Control": "private, max-age=0, must-revalidate",
+    }
+    return headers, etag, st.st_mtime
+
+
 def _handle_teleop_cmd(linear: float, angular: float) -> Tuple[bool, Optional[str]]:
-    """Apply E-STOP check, auto-explore pause on manual takeover, and publish /cmd_vel."""
+    """Apply E-STOP/MOTOR_STALL check, auto-explore pause on manual takeover, and publish /cmd_vel."""
     if node is None:
         return True, None
-    if node._estop_latched and (linear != 0.0 or angular != 0.0):
+    try:
+        lin = float(linear)
+        ang = float(angular)
+    except (TypeError, ValueError):
+        lin = 0.0
+        ang = 0.0
+    if not (math.isfinite(lin) and math.isfinite(ang)):
+        node._bridge_teleop_nonzero = False
+        node.publish_cmd_vel(0.0, 0.0)
+        return False, 'Non-finite cmd_vel rejected; motors zeroed.'
+    is_nonzero = abs(lin) > 1e-4 or abs(ang) > 1e-4
+    is_motor_stall = (
+        getattr(node, 'nav_state', None) == 'MOTOR_STALL'
+        or (isinstance(getattr(node, 'motor_fault', None), dict) and node.motor_fault.get('fault') == 'MOTOR_STALL')
+    )
+    if (node._estop_latched or getattr(node, 'nav_state', None) == 'ESTOP') and is_nonzero:
         return False, 'E-STOP active. Clear E-STOP before driving.'
+    if is_motor_stall and is_nonzero:
+        return False, 'MOTOR_STALL latched. Clear fault before driving.'
     explore_actively_running = (
         mapping_mgr.run_explore
         or (getattr(node, 'is_exploring', False) and not getattr(node, 'is_explore_paused', False))
     ) and not mapping_mgr.explore_paused
-    if (linear != 0.0 or angular != 0.0) and explore_actively_running:
+    if is_nonzero and explore_actively_running:
         mapping_mgr.pause_auto_explore(ros_node=node)
         if hasattr(node, 'cancel_nav2_goal'):
             node.cancel_nav2_goal()
-    node.publish_cmd_vel(linear, angular)
+    if is_nonzero:
+        node._bridge_teleop_nonzero = True
+        node._last_bridge_teleop_nonzero_ts = time.monotonic()
+    else:
+        node._bridge_teleop_nonzero = False
+    node.publish_cmd_vel(lin, ang)
     return True, None
 
 
@@ -4406,9 +5278,12 @@ async def post_active_map(req: SetActiveMapRequest):
     if not node:
         return JSONResponse({'ok': False, 'error': 'ROS node not ready'}, status_code=503)
     try:
-        await asyncio.to_thread(node.set_active_map, req.map_name)
+        clean_name = validate_identifier(req.map_name, "map_name")
+        await asyncio.to_thread(node.set_active_map, clean_name)
         _invalidate_saved_maps_cache()
         return {'ok': True, 'active_map': node.active_map_name}
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
     except Exception as e:
         return JSONResponse({'ok': False, 'error': str(e)}, status_code=400)
 
@@ -4416,7 +5291,10 @@ async def post_active_map(req: SetActiveMapRequest):
 async def get_map(map_name: Optional[str] = None, clean: bool = False):
     if node is None:
         return JSONResponse({'error': 'ROS node not ready'}, status_code=503)
-    target = (map_name or node.active_map_name or 'hospital_map').strip()
+    try:
+        target = validate_identifier(map_name or node.active_map_name or 'hospital_map', "map_name")
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
     pose = node.pose or {}
     cache_key = (
         target,
@@ -4443,6 +5321,31 @@ async def get_map(map_name: Optional[str] = None, clean: bool = False):
 
 @app.post('/api/cmd_vel')
 async def post_cmd_vel(req: CmdVelRequest):
+    ctx = _CURRENT_CLIENT_CTX.get()
+    if ctx:
+        is_nonzero_req = (
+            (not (math.isfinite(req.linear) and math.isfinite(req.angular)))
+            or abs(req.linear) > 1e-4
+            or abs(req.angular) > 1e-4
+        )
+        ok_lease, err_lease, lease_snap = lease_mgr.acquire_or_check(
+            holder_id=ctx["holder_id"],
+            holder_label=ctx["holder_label"],
+            holder_ip=ctx["client_ip"],
+            sid="",
+            force=False,
+            acquire=is_nonzero_req,
+        )
+        if not ok_lease:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": err_lease,
+                    "lease_conflict": True,
+                    "lease": lease_snap,
+                },
+                status_code=409,
+            )
     ok, err = _handle_teleop_cmd(req.linear, req.angular)
     if not ok:
         return JSONResponse({'ok': False, 'error': err}, status_code=409)
@@ -4454,8 +5357,14 @@ async def post_auto_localize():
     if node is None:
         return JSONResponse({'ok': False, 'error': 'ROS node not ready'}, status_code=503)
     res = await asyncio.to_thread(node.trigger_auto_relocalization)
-    if res.get('ok') and node.nav_state == 'MAP_MISMATCH':
-        node.nav_state = 'IDLE'
+    if res.get('ok'):
+        if node.nav_state == 'MAP_MISMATCH':
+            node.nav_state = 'IDLE'
+        if (
+            isinstance(node.localization_status, dict)
+            and not node.localization_status.get('verified', True)
+        ):
+            node.localization_status = {'verified': True, 'status': 'VERIFIED', 'message': res.get('message', '')}
     if not res.get('ok'):
         return JSONResponse(res, status_code=400)
     return res
@@ -4488,6 +5397,12 @@ async def post_initial_pose(req: InitialPoseRequest):
         node.publish_initial_pose(req.x, req.y, req.theta)
         if node.nav_state == 'MAP_MISMATCH':
             node.nav_state = 'IDLE'
+        if (
+            isinstance(node.localization_status, dict)
+            and not node.localization_status.get('verified', True)
+            and node.localization_status.get('status') in ('MAP_MISMATCH', 'SCAN_MISSING')
+        ):
+            node.localization_status = None
     return {'ok': True}
 
 @app.post('/api/goal_sequence')
@@ -4500,34 +5415,88 @@ async def post_goal_sequence(req: GoalSequenceRequest):
     return {'ok': True}
 
 @app.get('/api/map/metadata')
-async def get_map_metadata(map_name: Optional[str] = None):
-    target = (map_name or (node.active_map_name if node else None) or 'hospital_map').strip()
-    return get_map_metadata_by_name(target)
+async def get_map_metadata(request: Request, map_name: Optional[str] = None):
+    try:
+        target = validate_identifier(map_name or (node.active_map_name if node else None) or 'hospital_map', "map_name")
+        meta = get_map_metadata_by_name(target)
+        yaml_p = _find_map_file(target, ('.yaml',))
+        if yaml_p and yaml_p.exists():
+            headers, etag, mtime_s = _http_cache_headers_for_stat(yaml_p.stat(), suffix=f"-{target}")
+        else:
+            raw_bytes = json.dumps(meta, sort_keys=True).encode("utf-8")
+            etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:16]}"'
+            mtime_s = None
+            headers = {
+                "ETag": etag,
+                "Cache-Control": "private, max-age=0, must-revalidate",
+            }
+        if _is_not_modified(request, etag, mtime_s):
+            return Response(status_code=304, headers=headers)
+        return JSONResponse(meta, headers=headers)
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
 
 @app.get('/api/map/raw')
-async def get_map_raw(map_name: Optional[str] = None, theme: str = 'dark'):
-    """Serve the clean architectural floorplan (no graph overlay) for dark or light theme."""
-    target = (map_name or (node.active_map_name if node else None) or 'hospital_map').strip()
-    img_path = resolve_map_image_path(target, theme=theme)
+async def get_map_raw(request: Request, map_name: Optional[str] = None, theme: str = 'dark'):
+    """Serve the clean architectural floorplan (no graph overlay) for dark or light theme with ETag caching."""
+    try:
+        target = validate_identifier(map_name or (node.active_map_name if node else None) or 'hospital_map', "map_name")
+        img_path = resolve_map_image_path(target, theme=theme)
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
     if not img_path or not img_path.exists():
         return JSONResponse({'error': f'Map image for {target} not found'}, status_code=404)
-    return FileResponse(img_path, media_type='image/png', headers={
-        'Cache-Control': 'no-cache, no-store, must-revalidate',
-        'Pragma': 'no-cache',
-        'Expires': '0',
-    })
+    st = img_path.stat()
+    headers, etag, mtime_s = _http_cache_headers_for_stat(st, suffix=f"-{theme}")
+    if _is_not_modified(request, etag, mtime_s):
+        return Response(status_code=304, headers=headers)
+    return FileResponse(img_path, media_type='image/png', headers=headers)
 
 @app.get('/api/map/clean')
-async def get_map_clean(map_name: Optional[str] = None, theme: str = 'dark'):
+async def get_map_clean(request: Request, map_name: Optional[str] = None, theme: str = 'dark'):
     """Alias for /api/map/raw — explicitly returns the clean floorplan."""
-    return await get_map_raw(map_name, theme=theme)
+    return await get_map_raw(request, map_name=map_name, theme=theme)
 
 @app.get('/api/graph')
-async def get_graph(map_name: Optional[str] = None):
+async def get_graph(request: Request, map_name: Optional[str] = None, include_vis: bool = False):
     if node is None:
         return JSONResponse({'error': 'ROS node not ready'}, status_code=503)
-    target = (map_name or node.active_map_name or 'hospital_map').strip()
-    return node.get_graph_data(target)
+    try:
+        target = validate_identifier(map_name or node.active_map_name or 'hospital_map', "map_name")
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
+    graph_path = _find_map_file(target, ('_graph.json', '.json'))
+    if graph_path and graph_path.exists():
+        headers, etag, mtime_s = _http_cache_headers_for_stat(
+            graph_path.stat(), suffix=f"-vis{int(bool(include_vis))}"
+        )
+        if _is_not_modified(request, etag, mtime_s):
+            return Response(status_code=304, headers=headers)
+    else:
+        headers = None
+        etag = None
+        mtime_s = None
+
+    if include_vis:
+        try:
+            data = node.get_graph_data(target, include_vis=True)
+        except TypeError:
+            data = node.get_graph_data(target)
+    else:
+        data = node.get_graph_data(target)
+        if isinstance(data, dict) and 'vis_image_b64' in data:
+            data = {k: v for k, v in data.items() if k != 'vis_image_b64'}
+
+    if headers is None:
+        raw_bytes = json.dumps(data, sort_keys=True).encode("utf-8")
+        etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:16]}"'
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "private, max-age=0, must-revalidate",
+        }
+        if _is_not_modified(request, etag, None):
+            return Response(status_code=304, headers=headers)
+    return JSONResponse(data, headers=headers)
 
 @app.post('/api/obstacle/cmd_vel')
 async def post_obstacle_cmd_vel(req: CmdVelRequest):
@@ -4563,7 +5532,15 @@ async def get_mapping_status():
 
 @app.post('/api/mapping/start')
 async def post_mapping_start(req: StartMappingRequest = StartMappingRequest()):
-    target_name = (req.map_name or mapping_mgr.map_name or _default_mapping_name_for_mode(AMR_MODE)).strip()
+    try:
+        target_name = validate_identifier(
+            req.map_name or mapping_mgr.map_name or _default_mapping_name_for_mode(AMR_MODE),
+            "map_name",
+        )
+        if AMR_MODE != 'hardware' and req.world:
+            validate_world_name(req.world)
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
     res = await asyncio.to_thread(
         mapping_mgr.start,
         map_name=target_name,
@@ -4704,16 +5681,22 @@ async def get_mapping_verify():
 async def post_mapping_save(req: SaveMapRequest = SaveMapRequest()):
     if node is None:
         return JSONResponse({'error': 'ROS node not ready'}, status_code=503)
-    target_name = (
+    raw_name = (
         req.map_name
         or (mapping_mgr.map_name if mapping_mgr.state == 'MAPPING' else None)
         or (node.active_map_name if node else None)
         or mapping_mgr.map_name
         or _default_map_for_mode(AMR_MODE)
     ).strip()
+    try:
+        target_name = validate_identifier(raw_name, "map_name")
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
     mapping_mgr.map_name = target_name
     res = await asyncio.to_thread(mapping_mgr.save_map, target_name, ros_node=node)
-    if res.get('ok') and node:
+    if not res.get('ok'):
+        return JSONResponse(res, status_code=int(res.get('status_code', 400)))
+    if node:
         node.active_map_name = target_name
         _invalidate_saved_maps_cache()
     return res
@@ -4791,13 +5774,12 @@ def _compute_saved_maps_sync(curr_active: str) -> dict:
 @app.get('/api/mapping/saved_maps')
 async def get_saved_maps():
     curr_active = node.active_map_name if node else _default_map_for_mode(AMR_MODE)
-    cache_key = (curr_active, AMR_MODE)
-    now_m = time.monotonic()
+    mtime_sig = _saved_maps_mtime_signature()
+    cache_key = (curr_active, AMR_MODE, mtime_sig)
     with _RESPONSE_CACHE_LOCK:
         if (
             _SAVED_MAPS_CACHE['data'] is not None
             and _SAVED_MAPS_CACHE['key'] == cache_key
-            and (now_m - _SAVED_MAPS_CACHE['ts']) < 3.0
         ):
             return _SAVED_MAPS_CACHE['data']
     res = await asyncio.to_thread(_compute_saved_maps_sync, curr_active)
@@ -4813,7 +5795,13 @@ async def post_extract_graph(req: ExtractGraphRequest = ExtractGraphRequest()):
     if graph_extractor is None:
         return JSONResponse({'error': 'Graph extractor module not available'}, status_code=500)
 
-    target_name = (req.map_name or (node.active_map_name if node else None) or mapping_mgr.saved_map_name or mapping_mgr.map_name or _default_map_for_mode(AMR_MODE)).strip()
+    try:
+        target_name = validate_identifier(
+            req.map_name or (node.active_map_name if node else None) or mapping_mgr.saved_map_name or mapping_mgr.map_name or _default_map_for_mode(AMR_MODE),
+            "map_name",
+        )
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
     yaml_path = _find_map_file(target_name, ('.yaml',))
     if yaml_path is None:
         if target_name in ('warehouse_map', 'warehouse'):
@@ -4823,6 +5811,17 @@ async def post_extract_graph(req: ExtractGraphRequest = ExtractGraphRequest()):
 
     if not yaml_path or not yaml_path.exists():
         return JSONResponse({'error': f'Map YAML file not found for "{target_name}"'}, status_code=404)
+
+    try:
+        with open(yaml_path, 'r', encoding='utf-8') as yf:
+            ydata = yaml.safe_load(yf)
+        if isinstance(ydata, dict) and ydata.get('image'):
+            img_ref = str(ydata['image']).strip()
+            _ensure_contained_path(yaml_path.parent / img_ref, _get_map_search_dirs())
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': f'Invalid map image path in YAML: {ve}'}, status_code=400)
+    except Exception as exc:
+        return JSONResponse({'ok': False, 'error': f'Failed validating map YAML: {exc}'}, status_code=400)
 
     existing_places: List[dict] = []
     try:
@@ -4931,14 +5930,18 @@ async def post_extract_graph(req: ExtractGraphRequest = ExtractGraphRequest()):
 
 @app.get('/api/mapping/graph/latest')
 async def get_latest_graph(map_name: Optional[str] = None):
-    if map_name:
-        cand_json = _find_map_file(map_name, ('_graph.json', '.json'))
+    if map_name is not None and map_name != "":
+        try:
+            clean_name = validate_identifier(map_name, "map_name")
+        except ValueError as ve:
+            return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
+        cand_json = _find_map_file(clean_name, ('_graph.json', '.json'))
         if cand_json and cand_json.exists():
             try:
                 with open(cand_json, 'r', encoding='utf-8') as f:
                     raw = json.load(f)
                 vis_b64 = None
-                cand_vis = _find_map_file(map_name, ('_graph_vis.png', '_vis.png'))
+                cand_vis = _find_map_file(clean_name, ('_graph_vis.png', '_vis.png'))
                 if cand_vis and cand_vis.exists():
                     try:
                         with open(cand_vis, 'rb') as vf:
@@ -4948,7 +5951,7 @@ async def get_latest_graph(map_name: Optional[str] = None):
                 return {
                     'ok': True,
                     'graph': {
-                        'map_name': map_name,
+                        'map_name': clean_name,
                         'nodes': raw.get('nodes', []),
                         'edges': raw.get('edges', []),
                         'total_nodes': len(raw.get('nodes', [])),
@@ -5007,7 +6010,13 @@ async def get_latest_graph(map_name: Optional[str] = None):
 @app.get('/api/mapping/graph/verify')
 async def get_graph_verification(map_name: Optional[str] = None):
     """Phase 4: Performs topological, clearance, and routing audits on the graph roadmap."""
-    target_name = (map_name or (node.active_map_name if node else None) or mapping_mgr.saved_map_name or mapping_mgr.map_name or _default_map_for_mode(AMR_MODE)).strip()
+    try:
+        target_name = validate_identifier(
+            map_name or (node.active_map_name if node else None) or mapping_mgr.saved_map_name or mapping_mgr.map_name or _default_map_for_mode(AMR_MODE),
+            "map_name",
+        )
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
     cand = _find_map_file(target_name, ('_graph.json', '.json'))
     if not cand or not cand.exists():
         return JSONResponse({'error': f'Graph roadmap "{target_name}_graph.json" not found to verify'}, status_code=404)
@@ -5181,7 +6190,13 @@ async def get_graph_verification(map_name: Optional[str] = None):
 @app.post('/api/mapping/graph/plan_route')
 async def post_plan_route(req: PlanRouteRequest):
     """Phase 4: Computes shortest path and waypoint metrics between two roadmap nodes."""
-    target_name = (req.map_name or (node.active_map_name if node else None) or mapping_mgr.saved_map_name or mapping_mgr.map_name or _default_map_for_mode(AMR_MODE)).strip()
+    try:
+        target_name = validate_identifier(
+            req.map_name or (node.active_map_name if node else None) or mapping_mgr.saved_map_name or mapping_mgr.map_name or _default_map_for_mode(AMR_MODE),
+            "map_name",
+        )
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
     cand = _find_map_file(target_name, ('_graph.json', '.json'))
     if not cand or not cand.exists():
         return JSONResponse({'error': f'Graph roadmap "{target_name}_graph.json" not found for route planning'}, status_code=404)
@@ -5281,7 +6296,13 @@ async def post_plan_route(req: PlanRouteRequest):
 @app.get('/api/mapping/places')
 async def get_named_places(map_name: Optional[str] = None):
     """Phase 5: Retrieve all named places and stations for a roadmap."""
-    target_name = (map_name or (node.active_map_name if node else None) or mapping_mgr.saved_map_name or mapping_mgr.map_name or _default_map_for_mode(AMR_MODE)).strip()
+    try:
+        target_name = validate_identifier(
+            map_name or (node.active_map_name if node else None) or mapping_mgr.saved_map_name or mapping_mgr.map_name or _default_map_for_mode(AMR_MODE),
+            "map_name",
+        )
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
 
     candidates = []
     for d in _get_map_search_dirs():
@@ -5312,7 +6333,12 @@ async def get_named_places(map_name: Optional[str] = None):
 async def post_save_named_places(req: SavePlacesRequest):
     """Phase 5: Persist named places into active graph and dedicated places files."""
     active_now = node.active_map_name if node else _default_map_for_mode(AMR_MODE)
-    target_name = (req.map_name or active_now).strip()
+    try:
+        target_name = validate_identifier(req.map_name or active_now, "map_name")
+        for p in req.places:
+            validate_identifier(p.id, "place_id")
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
     maps_dir = _get_primary_map_dir(target_name)
     maps_dir.mkdir(parents=True, exist_ok=True)
     places_data = [p.dict() for p in req.places]
@@ -5368,7 +6394,13 @@ async def post_save_named_places(req: SavePlacesRequest):
 @app.post('/api/mapping/places/default_templates')
 async def post_generate_default_templates(map_name: Optional[str] = None):
     """Phase 5: Auto-generate intelligent default warehouse stations based on roadmap topology."""
-    target_name = (map_name or (node.active_map_name if node else None) or mapping_mgr.saved_map_name or mapping_mgr.map_name or _default_map_for_mode(AMR_MODE)).strip()
+    try:
+        target_name = validate_identifier(
+            map_name or (node.active_map_name if node else None) or mapping_mgr.saved_map_name or mapping_mgr.map_name or _default_map_for_mode(AMR_MODE),
+            "map_name",
+        )
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
 
     # Load roadmap nodes strictly from target map
     target_graph = _find_map_file(target_name, ('_graph.json',))
@@ -5475,7 +6507,14 @@ async def post_generate_default_templates(map_name: Optional[str] = None):
 @app.delete('/api/mapping/places/{place_id}')
 async def delete_named_place(place_id: str, map_name: Optional[str] = None):
     """Phase 5: Remove a named place from the saved places list."""
-    target_name = (map_name or (node.active_map_name if node else None) or mapping_mgr.saved_map_name or mapping_mgr.map_name or _default_map_for_mode(AMR_MODE)).strip()
+    try:
+        clean_place_id = validate_identifier(place_id, "place_id")
+        target_name = validate_identifier(
+            map_name or (node.active_map_name if node else None) or mapping_mgr.saved_map_name or mapping_mgr.map_name or _default_map_for_mode(AMR_MODE),
+            "map_name",
+        )
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
 
     places = None
     places_file = _find_map_file(target_name, ('_places.json',))
@@ -5504,10 +6543,10 @@ async def delete_named_place(place_id: str, map_name: Optional[str] = None):
 
     try:
         orig_len = len(places)
-        places = [p for p in places if p.get('id') != place_id]
+        places = [p for p in places if p.get('id') != clean_place_id]
 
         if len(places) == orig_len:
-            return JSONResponse({'error': f'Place ID "{place_id}" not found in map "{target_name}"'}, status_code=404)
+            return JSONResponse({'error': f'Place ID "{clean_place_id}" not found in map "{target_name}"'}, status_code=404)
 
         req = SavePlacesRequest(map_name=target_name, places=[NamedPlace(**p) for p in places])
         return await post_save_named_places(req)
@@ -5548,17 +6587,24 @@ async def post_dispatch_place(req: DispatchPlaceRequest):
     if node is None:
         return JSONResponse({'error': 'ROS node not ready'}, status_code=503)
 
+    clean_map_name: Optional[str] = None
+    if req.map_name:
+        try:
+            clean_map_name = validate_identifier(req.map_name, "map_name")
+        except ValueError as ve:
+            return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
+
     block_err = node.get_dispatch_block_error()
     if block_err:
         return JSONResponse({'ok': False, 'error': block_err}, status_code=409)
 
-    if req.map_name and req.map_name != node.active_map_name:
+    if clean_map_name and clean_map_name != node.active_map_name:
         try:
-            node.set_active_map(req.map_name)
+            node.set_active_map(clean_map_name)
         except Exception as e:
-            logger.warning(f"Could not switch active map to {req.map_name}: {e}")
+            logger.warning(f"Could not switch active map to {clean_map_name}: {e}")
 
-    resolved_node_id = _resolve_place_node_id(req.node_id, req.x, req.y, req.map_name) if req.node_id else ''
+    resolved_node_id = _resolve_place_node_id(req.node_id, req.x, req.y, clean_map_name) if req.node_id else ''
 
     # Publish to /goal_sequence (route_runner handles single-stop and multi-stop sequences cleanly)
     if resolved_node_id:
@@ -5595,6 +6641,22 @@ async def post_dispatch_sequence(req: DispatchSequenceRequest):
     if node is None:
         return JSONResponse({'error': 'ROS node not ready'}, status_code=503)
 
+    clean_seq_map: Optional[str] = None
+    if req.map_name:
+        try:
+            clean_seq_map = validate_identifier(req.map_name, "map_name")
+        except ValueError as ve:
+            return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
+    clean_place_maps: List[Optional[str]] = []
+    for p in req.places:
+        if p.map_name:
+            try:
+                clean_place_maps.append(validate_identifier(p.map_name, "map_name"))
+            except ValueError as ve:
+                return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
+        else:
+            clean_place_maps.append(None)
+
     block_err = node.get_dispatch_block_error()
     if block_err:
         return JSONResponse({'ok': False, 'error': block_err}, status_code=409)
@@ -5602,15 +6664,15 @@ async def post_dispatch_sequence(req: DispatchSequenceRequest):
     if not req.places:
         return JSONResponse({'error': 'Places sequence cannot be empty'}, status_code=400)
 
-    if req.map_name and req.map_name != node.active_map_name:
+    if clean_seq_map and clean_seq_map != node.active_map_name:
         try:
-            node.set_active_map(req.map_name)
+            node.set_active_map(clean_seq_map)
         except Exception as e:
-            logger.warning(f"Could not switch active map to {req.map_name}: {e}")
+            logger.warning(f"Could not switch active map to {clean_seq_map}: {e}")
 
     node_ids = [
-        _resolve_place_node_id(p.node_id, p.x, p.y, p.map_name or req.map_name)
-        for p in req.places
+        _resolve_place_node_id(p.node_id, p.x, p.y, pm or clean_seq_map)
+        for p, pm in zip(req.places, clean_place_maps)
     ]
     node.publish_goal_sequence(node_ids)
 
@@ -5679,7 +6741,15 @@ async def get_navigation_status():
 @app.post('/api/system/start')
 async def post_system_start(req: SystemStartRequest = SystemStartRequest()):
     """Start full AMR navigation stack (navigation_launch + route_runner + bt_manager)."""
-    curr_map = (req.map_name or (node.active_map_name if node else None) or _default_map_for_mode(AMR_MODE)).strip()
+    try:
+        curr_map = validate_identifier(
+            req.map_name or (node.active_map_name if node else None) or _default_map_for_mode(AMR_MODE),
+            "map_name",
+        )
+        if AMR_MODE != 'hardware' and req.world:
+            validate_world_name(req.world)
+    except ValueError as ve:
+        return JSONResponse({'ok': False, 'error': str(ve)}, status_code=400)
     if node and not _find_map_file(curr_map, ('.yaml', '_graph.json', '.png', '.pgm')):
         return JSONResponse({'ok': False, 'error': f"Map '{curr_map}' not found on disk."}, status_code=404)
     res = await asyncio.to_thread(
@@ -5696,6 +6766,8 @@ async def post_system_start(req: SystemStartRequest = SystemStartRequest()):
         enable_rl_mppi_tuner=req.enable_rl_mppi_tuner,
         enable_congestion_aware_routing=req.enable_congestion_aware_routing,
     )
+    if not res.get('ok'):
+        return JSONResponse(res, status_code=int(res.get('status_code', 400)))
     if res.get('ok') and node:
         try:
             await asyncio.to_thread(node.set_active_map, curr_map)
@@ -5749,10 +6821,16 @@ async def get_pi_hardware_logs(lines: int = 60):
     return await asyncio.to_thread(pi_remote_mgr.get_logs, AMR_PI_IP, lines=lines)
 
 
+_ALLOWED_GUI_APPS = {"rviz", "gazebo", "gz"}
+_ALLOWED_RVIZ_MODES = {"nav", "explore", "hw_nav", "hw_explore"}
+
+
 @app.post('/api/gui/launch')
 async def post_gui_launch(req: GuiLaunchRequest):
     """Launch Gazebo GUI or RViz2 visualizer client in the current display."""
-    target_app = req.app.lower().strip()
+    target_app = (req.app or "").lower().strip()
+    if target_app not in _ALLOWED_GUI_APPS:
+        return JSONResponse({'ok': False, 'error': f"Unsupported GUI app '{req.app}'. Allowed: rviz, gazebo."}, status_code=400)
     if AMR_MODE == 'hardware' and target_app in ('gazebo', 'gz'):
         return JSONResponse({'ok': False, 'error': 'Gazebo 3D is disabled in Real Hardware mode.'}, status_code=400)
 
@@ -5765,37 +6843,60 @@ async def post_gui_launch(req: GuiLaunchRequest):
     env['AMR_PI_IP'] = AMR_PI_IP
     if AMR_MODE == 'sim':
         env['ROS_LOCALHOST_ONLY'] = '1'
+        env['LIBGL_ALWAYS_SOFTWARE'] = '1'
+        env['GALLIUM_DRIVER'] = 'llvmpipe'
+        env['MESA_GL_VERSION_OVERRIDE'] = '4.5'
     else:
         env.pop('ROS_LOCALHOST_ONLY', None)
-    env['LIBGL_ALWAYS_SOFTWARE'] = '1'
-    env['GALLIUM_DRIVER'] = 'llvmpipe'
-    env['MESA_GL_VERSION_OVERRIDE'] = '4.5'
+        if _is_local_pi(AMR_PI_IP):
+            env.pop('LIBGL_ALWAYS_SOFTWARE', None)
+            env.pop('GALLIUM_DRIVER', None)
+        elif Path('/etc/wsl.conf').exists():
+            env['LIBGL_ALWAYS_SOFTWARE'] = '1'
+            env['GALLIUM_DRIVER'] = 'llvmpipe'
+            env['MESA_GL_VERSION_OVERRIDE'] = '4.5'
 
     if target_app in ('gazebo', 'gz'):
         script = _WORKSPACE_ROOT / "scripts" / "sim" / "view_gazebo.sh"
-        cmd = f"/bin/bash {script}"
+        argv = ["/bin/bash", str(script)]
     else:
         is_mapping_now = (mapping_mgr.state == 'MAPPING' or mapping_mgr.is_external_mapping_running())
-        if AMR_MODE == 'hardware':
-            mode_arg = req.mode or ("hw_explore" if is_mapping_now else "hw_nav")
+        if req.mode is not None and str(req.mode).strip():
+            mode_arg = str(req.mode).strip()
+            if mode_arg not in _ALLOWED_RVIZ_MODES:
+                return JSONResponse(
+                    {'ok': False, 'error': f"Unsupported RViz mode '{req.mode}'. Allowed: {sorted(_ALLOWED_RVIZ_MODES)}."},
+                    status_code=400,
+                )
+        elif AMR_MODE == 'hardware':
+            mode_arg = "hw_explore" if is_mapping_now else "hw_nav"
         else:
-            mode_arg = req.mode or ("explore" if is_mapping_now else "nav")
+            mode_arg = "explore" if is_mapping_now else "nav"
         script = _WORKSPACE_ROOT / "scripts" / "sim" / "view_rviz.sh"
-        cmd = f"/bin/bash {script} {mode_arg}"
+        argv = ["/bin/bash", str(script), mode_arg]
 
-    logger.info(f"[bridge] Launching GUI: {cmd}")
+    with _SPAWNED_GUI_PROCS_LOCK:
+        _SPAWNED_GUI_PROCS[:] = [p for p in _SPAWNED_GUI_PROCS if p is not None and p.poll() is None]
+        if len(_SPAWNED_GUI_PROCS) >= _MAX_SPAWNED_GUI_PROCS:
+            return JSONResponse(
+                {'ok': False, 'error': f'Maximum active GUI processes ({_MAX_SPAWNED_GUI_PROCS}) reached.'},
+                status_code=429,
+            )
+
+    logger.info(f"[bridge] Launching GUI: {' '.join(argv)}")
     try:
         proc = subprocess.Popen(
-            cmd,
-            shell=True,
-            executable='/bin/bash',
+            argv,
+            shell=False,
             cwd=str(_WORKSPACE_ROOT),
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             preexec_fn=os.setsid
         )
-        _SPAWNED_GUI_PROCS.append(proc)
+        with _SPAWNED_GUI_PROCS_LOCK:
+            _SPAWNED_GUI_PROCS[:] = [p for p in _SPAWNED_GUI_PROCS if p is not None and p.poll() is None]
+            _SPAWNED_GUI_PROCS.append(proc)
         return {'ok': True, 'pid': proc.pid, 'app': target_app}
     except Exception as e:
         logger.error(f"[bridge] Error launching GUI: {e}")
@@ -5805,29 +6906,195 @@ async def post_gui_launch(req: GuiLaunchRequest):
 # -------- WebSocket --------
 
 active_ws: list = []
+_TELEOP_WATCHDOG_SEC = 0.45
+_WS_MAX_CLIENTS = max(1, int(os.environ.get("AMR_WS_MAX_CLIENTS", "16")))
+_WS_SEND_TIMEOUT_SEC = max(0.05, float(os.environ.get("AMR_WS_SEND_TIMEOUT_SEC", "0.35")))
+_WS_IDLE_TIMEOUT_SEC = max(1.0, float(os.environ.get("AMR_WS_IDLE_TIMEOUT_SEC", "25.0")))
+_WS_CMD_VEL_MIN_INTERVAL_SEC = max(0.0, float(os.environ.get("AMR_WS_CMD_VEL_MIN_INTERVAL_SEC", "0.02")))
+_WS_MAX_MSG_BYTES = 8192
+
+def _zero_bridge_teleop_if_active():
+    n = globals().get('node')
+    if n is None:
+        return
+    if getattr(n, '_bridge_teleop_nonzero', False):
+        n._bridge_teleop_nonzero = False
+        try:
+            n.publish_cmd_vel(0.0, 0.0)
+        except Exception:
+            pass
+
+class _RedactTokenFilter(logging.Filter):
+    _TOKEN_RE = re.compile(r"([?&]token=)[^&\s\"']+")
+    _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9_=-]+\.[A-Za-z0-9_=-]+")
+
+    @classmethod
+    def _scrub(cls, val: Any) -> Any:
+        if isinstance(val, str):
+            out = cls._TOKEN_RE.sub(r"\1[REDACTED]", val)
+            out = cls._BEARER_RE.sub(r"\1[REDACTED]", out)
+            return sanitize_log_text(out)
+        return val
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            record.msg = self._scrub(record.msg)
+            if isinstance(record.args, tuple):
+                record.args = tuple(self._scrub(a) for a in record.args)
+            elif isinstance(record.args, dict):
+                record.args = {k: self._scrub(v) for k, v in record.args.items()}
+        except Exception:
+            pass
+        return True
+
+
+def _install_access_log_redaction() -> None:
+    flt = _RedactTokenFilter()
+    for log_name in ("uvicorn.access", "uvicorn.error", "amr_bridge", ""):
+        lg = logging.getLogger(log_name) if log_name else logging.getLogger()
+        if not any(isinstance(f, _RedactTokenFilter) for f in lg.filters):
+            lg.addFilter(flt)
+        for h in lg.handlers:
+            if not any(isinstance(f, _RedactTokenFilter) for f in h.filters):
+                h.addFilter(flt)
+
+
+_install_access_log_redaction()
+
+
+def _prune_stale_ws_clients() -> None:
+    kept = []
+    for w in list(active_ws):
+        cstate = getattr(w, "client_state", None)
+        if cstate is not None and getattr(cstate, "name", "") == "DISCONNECTED":
+            continue
+        kept.append(w)
+    if len(kept) != len(active_ws):
+        active_ws[:] = kept
+
 
 @app.websocket('/ws/telemetry')
 async def ws_telemetry(websocket: WebSocket):
+    is_real_asgi_ws = getattr(websocket, "scope", None) is not None
+    ws_holder_id = None
+    ws_holder_label = None
+    ws_client_ip = "unknown"
+
+    if is_real_asgi_ws:
+        ws_headers = getattr(websocket, "headers", {}) or {}
+        origin = ws_headers.get("origin")
+        req_host = ws_headers.get("host")
+        if origin is not None and not _is_allowed_origin(origin, req_host):
+            await websocket.close(code=4403)
+            return
+
+        ws_holder_id, ws_holder_label, ws_client_ip = _resolve_lease_identity(websocket)
+
     if _SHUTDOWN_FLAG.is_set():
         await websocket.close(code=1012)
         return
+
+    _prune_stale_ws_clients()
+    if len(active_ws) >= _WS_MAX_CLIENTS:
+        await websocket.close(code=1013)
+        return
+
     await websocket.accept()
     active_ws.append(websocket)
+    ws_sent_teleop = False
+    last_rx_ts = time.monotonic()
+    last_nonzero_cmd_ts = 0.0
     try:
         while not _SHUTDOWN_FLAG.is_set():
             try:
-                raw_msg = await asyncio.wait_for(websocket.receive_text(), timeout=0.5)
-                if raw_msg:
+                raw_msg = await asyncio.wait_for(websocket.receive_text(), timeout=0.25)
+                last_rx_ts = time.monotonic()
+                if raw_msg and len(raw_msg) <= _WS_MAX_MSG_BYTES:
                     try:
                         msg = json.loads(raw_msg)
-                        if isinstance(msg, dict) and msg.get('type') == 'cmd_vel':
-                            _handle_teleop_cmd(
-                                float(msg.get('linear', 0.0)),
-                                float(msg.get('angular', 0.0)),
-                            )
+                        if isinstance(msg, dict):
+                            msg_type = msg.get('type')
+                            if msg_type == 'ping':
+                                try:
+                                    await asyncio.wait_for(
+                                        websocket.send_text(json.dumps({
+                                            "type": "pong",
+                                            "ts": msg.get("ts"),
+                                            "server_ts": round(time.time(), 3),
+                                        })),
+                                        timeout=_WS_SEND_TIMEOUT_SEC,
+                                    )
+                                except Exception:
+                                    break
+                                continue
+                            if msg_type == 'pong':
+                                continue
+                            if msg_type == 'cmd_vel':
+                                lin = float(msg.get('linear', 0.0))
+                                ang = float(msg.get('angular', 0.0))
+                                is_finite = math.isfinite(lin) and math.isfinite(ang)
+                                is_nonzero_req = (
+                                    (not is_finite)
+                                    or abs(lin) > 1e-4
+                                    or abs(ang) > 1e-4
+                                )
+                                if is_real_asgi_ws and ws_holder_id:
+                                    ok_lease, err_lease, lease_snap = lease_mgr.acquire_or_check(
+                                        holder_id=ws_holder_id,
+                                        holder_label=ws_holder_label,
+                                        holder_ip=ws_client_ip,
+                                        sid="",
+                                        force=False,
+                                        acquire=is_nonzero_req,
+                                    )
+                                    if not ok_lease:
+                                        try:
+                                            await asyncio.wait_for(
+                                                websocket.send_text(json.dumps({
+                                                    "type": "lease_conflict",
+                                                    "error": err_lease,
+                                                    "lease": lease_snap,
+                                                })),
+                                                timeout=_WS_SEND_TIMEOUT_SEC,
+                                            )
+                                        except Exception:
+                                            pass
+                                        continue
+                                if not is_finite:
+                                    ws_sent_teleop = False
+                                    _handle_teleop_cmd(lin, ang)
+                                    continue
+                                if is_nonzero_req and _WS_CMD_VEL_MIN_INTERVAL_SEC > 0.0:
+                                    now_cmd = time.monotonic()
+                                    if (now_cmd - last_nonzero_cmd_ts) < _WS_CMD_VEL_MIN_INTERVAL_SEC:
+                                        if node is not None and getattr(node, '_teleop_ws_owner', None) is websocket:
+                                            node._last_bridge_teleop_nonzero_ts = now_cmd
+                                        continue
+                                    last_nonzero_cmd_ts = now_cmd
+                                if node is not None and (abs(lin) > 1e-4 or abs(ang) > 1e-4):
+                                    ws_sent_teleop = True
+                                    node._teleop_ws_owner = websocket
+                                elif abs(lin) <= 1e-4 and abs(ang) <= 1e-4:
+                                    ws_sent_teleop = False
+                                _handle_teleop_cmd(lin, ang)
                     except Exception:
                         pass
             except asyncio.TimeoutError:
+                now_m = time.monotonic()
+                if (
+                    node is not None
+                    and getattr(node, '_bridge_teleop_nonzero', False)
+                    and getattr(node, '_teleop_ws_owner', None) is websocket
+                    and (now_m - getattr(node, '_last_bridge_teleop_nonzero_ts', 0.0)) > _TELEOP_WATCHDOG_SEC
+                ):
+                    _zero_bridge_teleop_if_active()
+                    ws_sent_teleop = False
+                if (now_m - last_rx_ts) > _WS_IDLE_TIMEOUT_SEC:
+                    try:
+                        await websocket.close(code=1001)
+                    except Exception:
+                        pass
+                    break
                 continue
         try:
             await websocket.close(code=1012)
@@ -5840,26 +7107,70 @@ async def ws_telemetry(websocket: WebSocket):
     finally:
         if websocket in active_ws:
             active_ws.remove(websocket)
+        is_owner = node is not None and getattr(node, '_teleop_ws_owner', None) is websocket
+        if is_owner:
+            node._teleop_ws_owner = None
+        if node is not None and ((ws_sent_teleop and is_owner) or (not active_ws and getattr(node, '_bridge_teleop_nonzero', False))):
+            _zero_bridge_teleop_if_active()
+
+
+def _build_ws_telemetry_json(n: Any) -> str:
+    if hasattr(n, 'ws_telemetry_snapshot'):
+        snap = n.ws_telemetry_snapshot()
+    else:
+        snap = _trim_ws_telemetry_payload(n.telemetry_snapshot())
+    return json.dumps(snap)
+
+
+async def _broadcast_once() -> None:
+    if (
+        node is not None
+        and getattr(node, '_bridge_teleop_nonzero', False)
+        and (time.monotonic() - getattr(node, '_last_bridge_teleop_nonzero_ts', 0.0)) > _TELEOP_WATCHDOG_SEC
+    ):
+        _zero_bridge_teleop_if_active()
+    if not active_ws or node is None:
+        return
+
+    send_targets = list(active_ws)
+    dead = []
+
+    if send_targets:
+        payload = await asyncio.to_thread(_build_ws_telemetry_json, node)
+
+        async def _send_one(ws_client):
+            try:
+                await asyncio.wait_for(ws_client.send_text(payload), timeout=_WS_SEND_TIMEOUT_SEC)
+                return None
+            except Exception:
+                return ws_client
+
+        results = await asyncio.gather(*(_send_one(w) for w in send_targets), return_exceptions=True)
+        for res in results:
+            if res is not None and not isinstance(res, Exception):
+                dead.append(res)
+                try:
+                    await asyncio.wait_for(res.close(code=1008), timeout=0.2)
+                except Exception:
+                    pass
+
+    for ws in dead:
+        if ws in active_ws:
+            active_ws.remove(ws)
+        if node is not None and getattr(node, '_teleop_ws_owner', None) is ws:
+            node._teleop_ws_owner = None
+            _zero_bridge_teleop_if_active()
+    if node is not None and not active_ws and getattr(node, '_bridge_teleop_nonzero', False):
+        _zero_bridge_teleop_if_active()
 
 
 async def _broadcast_loop():
-    """Push telemetry to all connected WebSocket clients at 5 Hz."""
+    """Push compact telemetry concurrently to all connected WebSocket clients at 5 Hz."""
     while not _SHUTDOWN_FLAG.is_set():
         await asyncio.sleep(0.2)
         if _SHUTDOWN_FLAG.is_set():
             break
-        if not active_ws or node is None:
-            continue
-        payload = await asyncio.to_thread(lambda: json.dumps(node.telemetry_snapshot()))
-        dead = []
-        for ws in list(active_ws):
-            try:
-                await ws.send_text(payload)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            if ws in active_ws:
-                active_ws.remove(ws)
+        await _broadcast_once()
 
 
 _CLEANUP_DONE = False
@@ -5872,6 +7183,21 @@ def _cleanup_all_managed_processes():
         if _CLEANUP_DONE:
             return
         _CLEANUP_DONE = True
+    try:
+        n = globals().get('node')
+        if n is not None:
+            n._bridge_teleop_nonzero = False
+            try:
+                n.publish_cmd_vel(0.0, 0.0)
+            except Exception:
+                pass
+            try:
+                n.publish_estop(True)
+            except Exception:
+                pass
+            time.sleep(0.05)
+    except Exception as e:
+        logger.warning(f"[bridge] Shutdown motion-zero error: {e}")
     _SHUTDOWN_FLAG.set()
     try:
         sm = globals().get('system_mgr')
@@ -5922,6 +7248,8 @@ atexit.register(_cleanup_all_managed_processes)
 
 @app.on_event('startup')
 async def _startup():
+    _install_access_log_redaction()
+    sanitize_log_file(_WORKSPACE_ROOT / "logs" / "bridge_service.log")
     asyncio.create_task(_broadcast_loop())
 
 
@@ -5952,7 +7280,8 @@ async def serve_spa_root():
 
 @app.get("/{full_path:path}")
 async def serve_spa_fallback(full_path: str):
-    clean = full_path.lstrip("/")
+    norm = posixpath.normpath("/" + re.sub(r"/+", "/", full_path or ""))
+    clean = norm.lstrip("/")
     if clean == "api" or clean.startswith("api/") or clean == "ws" or clean.startswith("ws/"):
         return JSONResponse({"detail": "Not Found"}, status_code=404)
     if clean and ".." not in Path(clean).parts:
@@ -6031,6 +7360,7 @@ if __name__ == '__main__':
         timeout_graceful_shutdown=1.5,
     )
     _UVICORN_SERVER = uvicorn.Server(config)
+    _install_access_log_redaction()
     try:
         _UVICORN_SERVER.run()
     finally:

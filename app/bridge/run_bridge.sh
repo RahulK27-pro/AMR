@@ -11,9 +11,12 @@ set -e
 
 BRIDGE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WS_ROOT="$(cd "$BRIDGE_DIR/../.." && pwd)"
+if [ -f "$WS_ROOT/scripts/hardware/pi_defaults.sh" ]; then
+    source "$WS_ROOT/scripts/hardware/pi_defaults.sh"
+fi
 
 AMR_MODE="${AMR_MODE:-sim}"
-AMR_PI_IP="${AMR_PI_IP:-10.244.248.208}"
+AMR_PI_IP="${AMR_PI_IP:-${AMR_DEFAULT_PI_IP:-100.94.180.64}}"
 AMR_BRIDGE_PORT="${AMR_BRIDGE_PORT:-8000}"
 
 _is_ip_or_local() {
@@ -136,10 +139,36 @@ export AMR_BRIDGE_PORT="$AMR_BRIDGE_PORT"
 if [ "$AMR_MODE" = "hardware" ]; then
     unset ROS_LOCALHOST_ONLY
     if [ "$AMR_PI_IP" = "127.0.0.1" ] || [ "$AMR_PI_IP" = "localhost" ] || [ "$AMR_PI_IP" = "::1" ]; then
-        # Local Pi 5 mode: avoid loopback-only CycloneDDS lock-in
-        unset CYCLONEDDS_URI
+        # Local Pi 5 mode: unified loopback CycloneDDS config (multicast disabled, avoids lo multicast warning)
         export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-7}"
         export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
+        LOCAL_DDS_XML="/tmp/cyclonedds_local_pi.xml"
+        if declare -f amr_write_local_cyclonedds_xml >/dev/null 2>&1; then
+            amr_write_local_cyclonedds_xml "$LOCAL_DDS_XML"
+        else
+            cat <<'EOF' > "$LOCAL_DDS_XML"
+<?xml version="1.0" encoding="UTF-8" ?>
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain Id="7">
+    <General>
+      <Interfaces>
+        <NetworkInterface address="127.0.0.1"/>
+      </Interfaces>
+      <AllowMulticast>false</AllowMulticast>
+    </General>
+    <Internal>
+      <SocketReceiveBufferSize max="10MB"/>
+    </Internal>
+    <Discovery>
+      <Peers>
+        <Peer Address="127.0.0.1"/>
+      </Peers>
+    </Discovery>
+  </Domain>
+</CycloneDDS>
+EOF
+        fi
+        export CYCLONEDDS_URI="file://$LOCAL_DDS_XML"
     elif [ -f "$WS_ROOT/scripts/hardware/env_hardware.sh" ]; then
         source "$WS_ROOT/scripts/hardware/env_hardware.sh" "$AMR_PI_IP"
     else
@@ -208,7 +237,16 @@ echo "Open web dashboard at:  http://localhost:$AMR_BRIDGE_PORT  (or dev server 
 echo ""
 
 export RCUTILS_LOGGING_SEVERITY_THRESHOLD=ERROR
-export LIBGL_ALWAYS_SOFTWARE=1
-export MESA_GL_VERSION_OVERRIDE=3.3
+export PYTHONUNBUFFERED=1
+if [ ! -t 1 ]; then
+    export NO_COLOR=1
+    export RCUTILS_COLORIZED_OUTPUT=0
+fi
+if [ "$AMR_MODE" = "sim" ]; then
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export MESA_GL_VERSION_OVERRIDE=3.3
+else
+    unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER
+fi
 
 exec python3 "$BRIDGE_DIR/bridge_server.py" --mode "$AMR_MODE" --pi-ip "$AMR_PI_IP" --port "$AMR_BRIDGE_PORT"
