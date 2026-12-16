@@ -34,7 +34,7 @@ from rclpy.time import Time
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from sensor_msgs.msg import LaserScan
 from nav_msgs.msg import OccupancyGrid
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger, Empty
 from nav2_msgs.srv import SetInitialPose
 from tf2_ros import Buffer, TransformListener
@@ -137,6 +137,14 @@ class AMRAutoLocalizer(Node):
         self.amcl_pose_sub = self.create_subscription(
             PoseWithCovarianceStamped, '/amcl_pose', self.amcl_pose_cb, 10
         )
+        # Synchronize fault-clear (/agv_estop False) and manual /initialpose overrides
+        self.estop_sub = self.create_subscription(
+            Bool, '/agv_estop', self._estop_cb, 10
+        )
+        self.external_init_pose_sub = self.create_subscription(
+            PoseWithCovarianceStamped, '/initialpose', self._external_initial_pose_cb, pose_qos
+        )
+        self._self_publishing_initial_pose = False
 
         self.latest_scan = None
         self.has_localized = False
@@ -151,11 +159,12 @@ class AMRAutoLocalizer(Node):
 
         # Attempt to load static map file directly from disk for instant readiness
         self._load_static_map_file()
-        self._publish_loc_status(
-            verified=False,
-            status='PENDING',
-            message='Waiting for map and LiDAR scan verification...'
-        )
+        if self._last_loc_status is None:
+            self._publish_loc_status(
+                verified=False,
+                status='PENDING',
+                message='Waiting for map and LiDAR scan verification...'
+            )
 
         self.get_logger().info(
             "AMR Zero-Prior Global Auto-Localizer Active! "
@@ -164,12 +173,25 @@ class AMRAutoLocalizer(Node):
 
     def _load_static_map_file(self):
         """Loads static map YAML and constructs initial likelihood field before /map topic arrives."""
+        if not self.map_name:
+            return
+
         yaml_path = resolve_map_yaml(
             self.map_name,
-            fallbacks=('final_map', 'prakash_room'),
+            fallbacks=(),
         )
 
         if not yaml_path:
+            err_msg = (
+                f"MAP_MISSING: Requested map YAML '{self.map_name}' not found; "
+                "refusing silent wrong-map fallback."
+            )
+            self.get_logger().error(f"[AUTO_LOCALIZE] ❌ {err_msg}")
+            self._publish_loc_status(
+                verified=False,
+                status='MAP_MISSING',
+                message=err_msg,
+            )
             return
 
         try:
@@ -723,7 +745,11 @@ class AMRAutoLocalizer(Node):
         if self._send_set_initial_pose_srv(msg):
             dispatch_note = "Initial pose dispatched via /set_initial_pose service. AMCL filter active."
         else:
-            self.initial_pose_pub.publish(msg)
+            self._self_publishing_initial_pose = True
+            try:
+                self.initial_pose_pub.publish(msg)
+            finally:
+                self._self_publishing_initial_pose = False
             dispatch_note = "Initial pose published to /initialpose (TRANSIENT_LOCAL latched). AMCL filter active."
 
         # Trigger AMCL no-motion update so particle filter updates weights immediately
@@ -764,6 +790,51 @@ class AMRAutoLocalizer(Node):
         except Exception:
             pass
         return False
+
+    def _estop_cb(self, msg: Bool):
+        """Clear latched MAP_MISMATCH startup retry loop when operator explicitly clears fault."""
+        if msg.data:
+            return
+        if (
+            self._last_loc_status
+            and self._last_loc_status.get('status') in ('MAP_MISMATCH', 'SCAN_MISSING')
+        ):
+            if self.startup_timer is not None:
+                self.startup_timer.cancel()
+                self.startup_timer = None
+            self._startup_mismatch_count = 0
+            self.has_localized = True
+            self._publish_loc_status(
+                verified=False,
+                status='PENDING',
+                message='Fault cleared; manual repositioning enabled. Click Re-Localize or set initial pose when ready.',
+            )
+
+    def _external_initial_pose_cb(self, msg: PoseWithCovarianceStamped):
+        """Pause startup auto-localizer and clear MAP_MISMATCH when operator sets manual /initialpose."""
+        if self._self_publishing_initial_pose:
+            return
+        if self.last_solved_msg is not None:
+            dx = abs(msg.pose.pose.position.x - self.last_solved_msg.pose.pose.position.x)
+            dy = abs(msg.pose.pose.position.y - self.last_solved_msg.pose.pose.position.y)
+            if (
+                msg.header.stamp.sec == self.last_solved_msg.header.stamp.sec
+                and msg.header.stamp.nanosec == self.last_solved_msg.header.stamp.nanosec
+                and dx < 1e-4
+                and dy < 1e-4
+            ):
+                return
+        if self.startup_timer is not None:
+            self.startup_timer.cancel()
+            self.startup_timer = None
+        self.has_localized = True
+        self.amcl_confirmed = True
+        self._startup_mismatch_count = 0
+        self._publish_loc_status(
+            verified=True,
+            status='VERIFIED',
+            message='Manual initial pose applied; auto-localizer startup loop paused.',
+        )
 
     def _trigger_amcl_nomotion_update(self):
         """Calls AMCL's /request_nomotion_update service to converge particles immediately."""

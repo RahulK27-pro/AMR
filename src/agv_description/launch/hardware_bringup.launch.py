@@ -7,7 +7,7 @@ Brings up the complete physical robot hardware on Raspberry Pi 5:
   2. AMR 6-Axis IMU Node       : Reads GY-91 MPU-6500 on I2C bus 1 (0x68), publishes /imu/data
   3. Robot State Publisher     : Broadcasts chassis & wheel TF frames (r=0.035m, L=0.240m, Dia=70mm)
   4. Robot Localization (EKF)  : Fuses /odom + /imu/data -> /odometry/filtered & broadcasts odom->base_link TF
-  5. YDLIDAR X2 Driver         : Connects to /dev/ttyUSB0 (115200 baud) and publishes /scan
+  5. YDLIDAR X2 Driver         : Connects to /dev/amr_lidar (fallback /dev/ttyUSB0 @ 115200 baud) and publishes /scan
 
 Verification Command:
   ros2 topic hz /scan /imu/data /odom /odometry/filtered
@@ -170,7 +170,7 @@ def generate_launch_description():
             'pid_kp': 85.0,
             'pid_ki': 160.0,
             'odom_rate': 50.0,
-            'cmd_vel_timeout': 1.5,
+            'cmd_vel_timeout': 0.5,
             'nav_cmd_vel_timeout': 0.45,
             'stall_duty_threshold': 20.0,
             'stall_timeout': 0.6,
@@ -223,7 +223,7 @@ def generate_launch_description():
         parameters=[ekf_config_path, {'use_sim_time': False}]
     )
 
-    # 5. YDLIDAR X2 Driver Node (publishes /scan on /dev/ttyUSB0 @ 115200 baud)
+    # 5. YDLIDAR X2 Driver Node (publishes /scan on /dev/amr_lidar with /dev/ttyUSB0 fallback @ 115200 baud)
     ydlidar_node = Node(
         package='agv_description',
         executable='amr_lidar_node.py',
@@ -231,7 +231,7 @@ def generate_launch_description():
         output='screen',
         condition=IfCondition(enable_lidar),
         parameters=[{
-            'port': '/dev/ttyUSB0',
+            'port': '/dev/amr_lidar',
             'baudrate': 115200,
             'frame_id': 'laser_frame',
             'range_min': 0.15,

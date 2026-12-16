@@ -575,6 +575,12 @@ class RouteRunner(Node):
         self._latest_valid_beams = 0
         self._latest_scan_local = None
         self._latest_scan_stamp_wall = 0.0
+        self._last_scan_rx_wall = 0.0
+        self._last_map_tf_wall = 0.0
+        self.declare_parameter('scan_stale_timeout_sec', 0.8)
+        self.declare_parameter('tf_stale_timeout_sec', 0.8)
+        self.scan_stale_timeout_sec = max(0.1, float(self.get_parameter('scan_stale_timeout_sec').value))
+        self.tf_stale_timeout_sec = max(0.1, float(self.get_parameter('tf_stale_timeout_sec').value))
         self._scan_seq = 0
         self._slip_anchor_odom = None
         self._slip_anchor_scan = None
@@ -1098,6 +1104,12 @@ class RouteRunner(Node):
             self._estop_active = False
             self._motor_stall_active = False
             self._motor_stall_reason = ""
+            if (
+                isinstance(self._loc_status, dict)
+                and self._loc_status.get('status') in ('MAP_MISMATCH', 'SCAN_MISSING', 'SCAN_STALE', 'TF_STALE')
+            ):
+                self._loc_status = None
+            self._map_mismatch_strikes = 0
             self._reset_ml_drift_state(restore_limits=True, clear_alert=True)
             self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=True)
             self._sync_speed_derate()
@@ -1443,10 +1455,17 @@ class RouteRunner(Node):
             if not self.using_map_tf:
                 self.get_logger().info("Localization Active! Received map -> base_link TF transform.")
                 self.using_map_tf = True
+            self._last_map_tf_wall = time.monotonic()
             self.odom_ready = True
             return True
         except TransformException:
-            # If map TF was already acquired, retain the last known valid map pose.
+            # If map TF was already acquired, enforce staleness bound instead of returning stale pose forever.
+            if (
+                self.using_map_tf
+                and self._last_map_tf_wall > 0.0
+                and (time.monotonic() - self._last_map_tf_wall) > self.tf_stale_timeout_sec
+            ):
+                return False
             # NEVER fall back to raw odom coordinates which have an arbitrary origin!
             return self.odom_ready
 
@@ -1478,6 +1497,7 @@ class RouteRunner(Node):
 
 
     def scan_callback(self, msg):
+        self._last_scan_rx_wall = time.monotonic()
         self.update_robot_pose()
         now = self._now_sec()
         ranges = np.asarray(msg.ranges, dtype=np.float32)
@@ -4922,7 +4942,7 @@ class RouteRunner(Node):
         if self._estop_active or self._motor_stall_active:
             self._stop_robot()
             return
-        self.update_robot_pose()
+        pose_ok = self.update_robot_pose()
         if self.state not in ["NAVIGATING", "YIELDING", "RECOVERY"]:
             self._slip_anchor_odom = None
             self._slip_anchor_scan = None
@@ -4932,6 +4952,31 @@ class RouteRunner(Node):
             self._reset_amcl_cov_guard_state(restore_limits=True, reset_attempts=False)
             self._restore_nominal_mppi_params()
             self.mppi_tuner.reset()
+            return
+
+        now_wall = time.monotonic()
+        if (
+            self._last_scan_rx_wall > 0.0
+            and (now_wall - self._last_scan_rx_wall) > self.scan_stale_timeout_sec
+        ):
+            scan_age = now_wall - self._last_scan_rx_wall
+            self._halt_with_fault(
+                'SCAN_STALE',
+                f"LiDAR /scan stream stale for {scan_age:.2f}s (> {self.scan_stale_timeout_sec:.2f}s); motors halted.",
+            )
+            return
+
+        if (
+            not pose_ok
+            and self.using_map_tf
+            and self._last_map_tf_wall > 0.0
+            and (now_wall - self._last_map_tf_wall) > self.tf_stale_timeout_sec
+        ):
+            tf_age = now_wall - self._last_map_tf_wall
+            self._halt_with_fault(
+                'TF_STALE',
+                f"Localization map->base_link TF stale for {tf_age:.2f}s (> {self.tf_stale_timeout_sec:.2f}s); motors halted.",
+            )
             return
 
         now = self._now_sec()
@@ -5998,8 +6043,16 @@ class RouteRunner(Node):
                 return
 
         # 1. EMA Low-Pass Filter on raw MPPI Monte Carlo outputs to eliminate tick-to-tick flutter
-        target_v = self.ema_alpha_v * optimal_v + (1.0 - self.ema_alpha_v) * self.last_target_v
-        target_w = self.ema_alpha_w * optimal_w + (1.0 - self.ema_alpha_w) * self.last_target_w
+        # Bypass EMA lag during stop/emergency braking when S-curve already shapes velocity.
+        if self.enable_scurve and (
+            abs(optimal_v) <= 0.005
+            or (d_front < (self.critical_proximity + 0.08) and optimal_v < self.last_target_v)
+        ):
+            target_v = optimal_v
+            target_w = optimal_w
+        else:
+            target_v = self.ema_alpha_v * optimal_v + (1.0 - self.ema_alpha_v) * self.last_target_v
+            target_w = self.ema_alpha_w * optimal_w + (1.0 - self.ema_alpha_w) * self.last_target_w
         self.last_target_v = target_v
         self.last_target_w = target_w
 

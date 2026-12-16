@@ -215,7 +215,7 @@ class AMRHardwareDriveNode(Node):
         self.declare_parameter('pid_kp', 85.0)                # % duty per (m/s) error
         self.declare_parameter('pid_ki', 160.0)               # % duty per m integral error
         self.declare_parameter('odom_rate', 50.0)             # Hz
-        self.declare_parameter('cmd_vel_timeout', 1.5)        # seconds safety watchdog
+        self.declare_parameter('cmd_vel_timeout', 0.5)        # seconds safety watchdog (<= 0.5s)
         self.declare_parameter('nav_cmd_vel_timeout', 0.45)   # seconds tight watchdog during active autonomous nav
         self.declare_parameter('agv_state_topic', '/agv_state')
         self.declare_parameter('stall_duty_threshold', 20.0)  # % PWM threshold for stall/encoder-disconnect check
@@ -904,10 +904,19 @@ class AMRHardwareDriveNode(Node):
 
         u_unsat = ff_total + self.pid_kp * err + self.pid_ki * st['integ']
         st['last_u_unsat'] = u_unsat
-        duty = max(0.0, min(active_pwm_cap, u_unsat))
+        still_blend_duty = math.exp(-((abs(st['v_filt']) / 0.015) ** 2))
+        stiction_floor = (
+            self.min_pivot_pwm if abs(self.target_vx) < 0.005 else max(self.breakaway_pwm, self.min_pwm)
+        )
+        kinetic_floor = 6.0
+        duty_floor = min(
+            active_pwm_cap,
+            kinetic_floor + max(0.0, stiction_floor - kinetic_floor) * still_blend_duty,
+        )
+        duty = max(duty_floor, min(active_pwm_cap, u_unsat))
 
         # Conditional anti-windup: freeze integrator if saturated in the error direction
-        if not ((duty >= active_pwm_cap and err > 0.0) or (duty <= 0.0 and err < 0.0)):
+        if not ((duty >= active_pwm_cap and err > 0.0) or (duty <= duty_floor and err < 0.0)):
             st['integ'] = max(-0.20, min(0.20, st['integ'] + err * dt))
 
         alpha = dt / (4.0 + dt)
@@ -922,6 +931,7 @@ class AMRHardwareDriveNode(Node):
             and self._last_imu_time is not None
             and (0.0 <= (now_sec - self._last_imu_time) <= self.imu_timeout)
         )
+        prev_imu_active = self._imu_wz_active
         if imu_fresh:
             wz_meas = self._imu_wz_filt
             self._imu_wz_active = True
@@ -935,9 +945,13 @@ class AMRHardwareDriveNode(Node):
             self._last_wz_trim = 0.0
             return 0.0, 0.0, 0.0
 
-        # Reset yaw-rate integrator on turning direction reversal or turn-to-straight transition
-        if (self._prev_ramped_wz != 0.0 and self._prev_ramped_wz * ramped_wz < 0.0) or (
-            abs(ramped_wz) < 0.005 and abs(self._prev_ramped_wz) >= 0.01
+        # Reset yaw-rate integrator on IMU/ENC source switch, direction reversal,
+        # turn-to-straight transition, or straight-to-turn transition.
+        if (
+            (prev_imu_active != self._imu_wz_active)
+            or (self._prev_ramped_wz != 0.0 and self._prev_ramped_wz * ramped_wz < 0.0)
+            or (abs(ramped_wz) < 0.005 and abs(self._prev_ramped_wz) >= 0.005)
+            or (abs(self._prev_ramped_wz) < 0.005 and abs(ramped_wz) >= 0.005)
         ):
             self._wz_integ = 0.0
 
@@ -1322,13 +1336,13 @@ class AMRHardwareDriveNode(Node):
     _HALT_STATES = (
         'YIELDING', 'ESTOP', 'OBSTACLE_BLOCKED',
         'WHEEL_SLIP', 'MAP_MISMATCH', 'MOTOR_STALL',
+        'SCAN_STALE', 'TF_STALE',
     )
     _HARD_FAULT_STATES = (
-        'ESTOP', 'MOTOR_STALL', 'WHEEL_SLIP',
-        'MAP_MISMATCH', 'OBSTACLE_BLOCKED',
+        'ESTOP', 'MOTOR_STALL',
     )
     _LATCHED_SAFETY_FAULTS = (
-        'ESTOP', 'MOTOR_STALL', 'WHEEL_SLIP', 'MAP_MISMATCH',
+        'ESTOP', 'MOTOR_STALL',
     )
     _FAULT_CLEAR_STATES = ('IDLE', 'PLANNING', 'NAVIGATING')
 

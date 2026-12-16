@@ -12,6 +12,7 @@ Outputs:
   - Publishes: /imu/data (sensor_msgs/Imu) at 50 Hz
 """
 
+import json
 import math
 import time
 import rclpy
@@ -19,6 +20,7 @@ from rclpy.node import Node
 from sensor_msgs.msg import Imu
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import Quaternion, PoseStamped, AccelStamped
+from std_msgs.msg import String
 
 # MPU-6500 Register Map
 MPU_ADDR           = 0x68
@@ -98,7 +100,13 @@ class AMRIMUNode(Node):
         self.bus = None
         self.mock_mode = False
         self._calibrated = not self.do_calib
+        self._calib_pending = False
+        self._calib_target_samples = 100
+        self._calib_valid = 0
+        self._calib_sum = [0.0, 0.0, 0.0]
         self._last_reopen_mono = 0.0
+        self._fault_active = False
+        self._last_fault_pub_mono = 0.0
 
         # Gyro zero-rate bias
         self.bias_gx = 0.0
@@ -115,12 +123,14 @@ class AMRIMUNode(Node):
         self.yaw = 0.0
         self._i2c_err_count = 0
 
-        self._init_i2c()
-        self.last_time = self.get_clock().now()
-
         self.imu_pub = self.create_publisher(Imu, '/imu/data', 10)
         self.pose_pub = self.create_publisher(PoseStamped, '/imu/pose', 10)
         self.accel_pub = self.create_publisher(AccelStamped, '/imu/accel', 10)
+        self.fault_pub = self.create_publisher(String, '/sensor_fault', 10)
+
+        self._init_i2c()
+        self.last_time = self.get_clock().now()
+
         self.odom_sub = self.create_subscription(
             Odometry, self.odom_topic, self.odom_callback, 10
         )
@@ -128,6 +138,35 @@ class AMRIMUNode(Node):
         self.timer = self.create_timer(timer_period, self.read_and_publish)
 
         self.get_logger().info(f"AMR IMU Node online (Publishing /imu/data, /imu/pose, /imu/accel @ {self.rate} Hz)")
+
+    def _publish_fault(self, fault: str, ok: bool, message: str, force: bool = False):
+        if not hasattr(self, 'fault_pub') or self.fault_pub is None:
+            return
+        now_mono = time.monotonic()
+        if not force and ok and not self._fault_active:
+            return
+        if not force and not ok and self._fault_active and (now_mono - self._last_fault_pub_mono) < 2.0:
+            return
+        self._fault_active = not ok
+        self._last_fault_pub_mono = now_mono
+        msg = String()
+        msg.data = json.dumps({
+            'sensor': 'imu',
+            'fault': fault,
+            'ok': bool(ok),
+            'message': str(message),
+            'ts': round(time.time(), 3),
+        })
+        self.fault_pub.publish(msg)
+
+    def _start_nonblocking_calib(self):
+        self._calibrated = False
+        self._calib_pending = True
+        self._calib_valid = 0
+        self._calib_sum = [0.0, 0.0, 0.0]
+        self.get_logger().info(
+            "Starting non-blocking gyroscope zero-rate calibration (keep robot stationary)..."
+        )
 
     def _close_bus(self):
         if self.bus is not None:
@@ -167,12 +206,14 @@ class AMRIMUNode(Node):
         try:
             self._open_and_init_bus()
             if calibrate:
-                self._calibrate_gyro()
+                self._start_nonblocking_calib()
             self._i2c_err_count = 0
+            self._publish_fault(None, True, "IMU I2C bus connected", force=True)
             return True
         except Exception as e:
             self._close_bus()
             self.get_logger().warn(f"IMU SMBus reopen failed on bus {self.bus_num}: {e}")
+            self._publish_fault('IMU_DISCONNECTED', False, f"IMU I2C reopen failed on bus {self.bus_num}: {e}")
             return False
 
     def _init_i2c(self):
@@ -182,7 +223,7 @@ class AMRIMUNode(Node):
             try:
                 self._open_and_init_bus()
                 if self.do_calib:
-                    self._calibrate_gyro()
+                    self._start_nonblocking_calib()
                 self._i2c_err_count = 0
                 return
             except Exception as e:
@@ -192,7 +233,7 @@ class AMRIMUNode(Node):
                     self.get_logger().warn(
                         f"IMU I2C init attempt {attempt}/{max_attempts} failed ({e}); retrying..."
                     )
-                    time.sleep(0.25)
+                    time.sleep(0.1)
 
         if self.allow_mock:
             self.get_logger().warn(f"Failed to open I2C bus {self.bus_num} ({last_err}). Running in MOCK mode.")
@@ -203,6 +244,7 @@ class AMRIMUNode(Node):
                 "refusing mock mode and will retry SMBus reopen."
             )
             self.mock_mode = False
+            self._publish_fault('IMU_DISCONNECTED', False, f"IMU I2C init failed on bus {self.bus_num}: {last_err}", force=True)
 
     def _calibrate_gyro(self):
         self.get_logger().info("Calibrating gyroscope zero-rate bias (keep robot stationary)...")
@@ -321,6 +363,7 @@ class AMRIMUNode(Node):
             gx, gy, gz = 0.0, 0.0, 0.0
         else:
             if not self.allow_mock and self.bus is None:
+                self._publish_fault('IMU_DISCONNECTED', False, f"IMU disconnected on I2C bus {self.bus_num}")
                 now_mono = time.monotonic()
                 if (now_mono - self._last_reopen_mono) >= 1.0:
                     self._last_reopen_mono = now_mono
@@ -336,6 +379,26 @@ class AMRIMUNode(Node):
 
                 # Read Gyro (XYZ)
                 gx_raw, gy_raw, gz_raw = self._read_raw_gyro()
+                if self._calib_pending:
+                    if math.isfinite(gx_raw) and math.isfinite(gy_raw) and math.isfinite(gz_raw):
+                        self._calib_sum[0] += gx_raw
+                        self._calib_sum[1] += gy_raw
+                        self._calib_sum[2] += gz_raw
+                        self._calib_valid += 1
+                    if self._calib_valid >= self._calib_target_samples:
+                        self.bias_gx = self._calib_sum[0] / self._calib_valid
+                        self.bias_gy = self._calib_sum[1] / self._calib_valid
+                        self.bias_gz = self._calib_sum[2] / self._calib_valid
+                        self._calib_pending = False
+                        self._calibrated = True
+                        self.get_logger().info(
+                            f"Gyroscope calibration complete ({self._calib_valid} samples): bias_z = {self.bias_gz:.4f} rad/s"
+                        )
+                    else:
+                        self._i2c_err_count = 0
+                        self.last_time = current_time
+                        return
+
                 self._update_online_gyro_bias(
                     gx_raw, gy_raw, gz_raw, current_time.nanoseconds / 1e9
                 )
@@ -355,11 +418,19 @@ class AMRIMUNode(Node):
                 if abs(gy) < self.gyro_deadband:
                     gy = 0.0
                 self._i2c_err_count = 0
+                if self._fault_active:
+                    self._publish_fault(None, True, "IMU data stream healthy", force=True)
 
             except OSError as e:
                 # Occasional I2C bus noise/transient NACK — skip sample, close & reopen SMBus if sustained
                 self._i2c_err_count += 1
-                if self._i2c_err_count == 10 or (self._i2c_err_count > 10 and self._i2c_err_count % 50 == 0):
+                if self._i2c_err_count >= 3:
+                    self._publish_fault(
+                        'IMU_I2C_ERROR',
+                        False,
+                        f"IMU I2C read error streak ({self._i2c_err_count}): {e}",
+                    )
+                if self._i2c_err_count == 3 or (self._i2c_err_count > 3 and self._i2c_err_count % 25 == 0):
                     self.get_logger().warn(
                         f"IMU I2C read error streak ({self._i2c_err_count}): {e}. Closing & reopening SMBus..."
                     )

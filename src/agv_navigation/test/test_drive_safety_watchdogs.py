@@ -92,34 +92,35 @@ def test_hardware_bringup_launch_declares_safety_watchdog_params():
     with open(HW_BRINGUP_LAUNCH, "r") as f:
         src = f.read()
 
-    assert re.search(r"'cmd_vel_timeout'\s*:\s*1\.5\b", src)
+    assert re.search(r"'cmd_vel_timeout'\s*:\s*0\.5\b", src)
     assert re.search(r"'nav_cmd_vel_timeout'\s*:\s*0\.45\b", src)
     assert re.search(r"'stall_duty_threshold'\s*:\s*20\.0\b", src)
     assert re.search(r"'stall_timeout'\s*:\s*0\.6\b", src)
 
 
 def test_dynamic_cmd_vel_timeout_switching_on_agv_state(monkeypatch):
-    """Verify /agv_state switches watchdog between 1.5s (teleop/idle) and 0.45s (active nav) and stays tight on fault."""
+    """Verify /agv_state switches watchdog between <=0.5s (teleop/idle) and 0.45s (active nav) and stays tight on fault."""
     node, clock, _, _ = _make_node_with_fake_clock(monkeypatch)
     try:
-        assert math.isclose(node.cmd_timeout, 1.5, abs_tol=1e-9)
+        assert node.cmd_timeout <= 0.5
+        assert math.isclose(node.cmd_timeout, 0.5, abs_tol=1e-9)
         assert math.isclose(node.nav_cmd_vel_timeout, 0.45, abs_tol=1e-9)
         assert node._nav_active is False
 
-        # 1. Idle / manual teleop: 0.60 s silence must NOT time out (< 1.5 s)
+        # 1. Idle / manual teleop: 0.40 s silence must NOT time out (< 0.5 s)
         _send_cmd(node, 0.15, 0.0)
         for _ in range(6):
             clock.advance(0.02)
             node.update_odometry()
         assert node.active_duty_l > 0.0 and node.active_duty_r > 0.0
 
-        clock.advance(0.48)  # total silence = 0.60 s
+        clock.advance(0.28)  # total silence = 0.40 s
         node.update_odometry()
         assert node._watchdog_stopped is False
         assert node.active_duty_l > 0.0
 
-        # 1.52 s silence in idle/teleop DOES time out (> 1.5 s)
-        clock.advance(0.92)  # total silence = 1.52 s
+        # 0.52 s silence in idle/teleop DOES time out (> 0.5 s)
+        clock.advance(0.12)  # total silence = 0.52 s
         node.update_odometry()
         assert node._watchdog_stopped is True
         assert node.active_duty_l == 0.0 and node.active_duty_r == 0.0
@@ -150,7 +151,7 @@ def test_dynamic_cmd_vel_timeout_switching_on_agv_state(monkeypatch):
         node.update_odometry()
         assert node._watchdog_stopped is True
 
-        # 4. Finished/idle states restore 1.5 s teleop timeout
+        # 4. Finished/idle states restore 0.5 s teleop timeout
         for idle_state in ("ARRIVED", "CANCELLED", "PREEMPTED", "IDLE"):
             _send_state(node, "NAVIGATING")
             assert node._nav_active is True
@@ -158,10 +159,13 @@ def test_dynamic_cmd_vel_timeout_switching_on_agv_state(monkeypatch):
             assert node._nav_active is False
 
         _send_cmd(node, 0.15, 0.0)
-        clock.advance(0.80)  # > 0.45 s, < 1.5 s
+        clock.advance(0.47)  # > 0.45 s, < 0.5 s
         node.update_odometry()
         assert node._watchdog_stopped is False
         assert node.active_duty_l > 0.0
+        clock.advance(0.05)  # total 0.52 s > 0.5 s
+        node.update_odometry()
+        assert node._watchdog_stopped is True
     finally:
         node.destroy_node()
 
@@ -218,16 +222,24 @@ def test_agv_state_fault_halt_states_call_stop_motors_and_lockout(monkeypatch, f
         assert node.active_duty_l == 0.0 and node.active_duty_r == 0.0
         assert node.target_vx == 0.0 and node.target_wz == 0.0
 
-        # Hard safety faults block non-zero /cmd_vel while latched
-        if fault_state in ("ESTOP", "MOTOR_STALL", "WHEEL_SLIP", "MAP_MISMATCH", "OBSTACLE_BLOCKED"):
+        # Hard safety faults (ONLY ESTOP and MOTOR_STALL) block manual /cmd_vel while latched;
+        # MAP_MISMATCH, OBSTACLE_BLOCKED, and WHEEL_SLIP stop active motion on transition but permit manual repositioning.
+        if fault_state in ("ESTOP", "MOTOR_STALL"):
             _send_cmd(node, 0.18, 0.25)
             clock.advance(0.02)
             node.update_odometry()
             assert node.target_vx == 0.0 and node.target_wz == 0.0
             assert node.active_duty_l == 0.0 and node.active_duty_r == 0.0
+        elif fault_state in ("MAP_MISMATCH", "OBSTACLE_BLOCKED", "WHEEL_SLIP"):
+            _send_cmd(node, 0.15, 0.0)
+            for _ in range(6):
+                clock.advance(0.02)
+                node.last_cmd_time = clock.now()
+                node.update_odometry()
+            assert node.active_duty_l > 0.0 and node.active_duty_r > 0.0
 
-        # Severe latched faults preserve lockout even across subsequent non-estop /agv_state
-        if fault_state in ("WHEEL_SLIP", "MAP_MISMATCH", "MOTOR_STALL"):
+        # Severe latched faults (MOTOR_STALL) preserve lockout even across subsequent non-estop /agv_state
+        if fault_state == "MOTOR_STALL":
             _send_state(node, "IDLE")
             _send_cmd(node, 0.18, 0.0)
             clock.advance(0.02)
@@ -459,16 +471,24 @@ def test_agv_state_fault_halt_states_call_stop_motors_and_lockout(monkeypatch, f
         assert node.active_duty_l == 0.0 and node.active_duty_r == 0.0
         assert node.target_vx == 0.0 and node.target_wz == 0.0
 
-        # Hard safety faults block non-zero /cmd_vel while latched
-        if fault_state in ("ESTOP", "MOTOR_STALL", "WHEEL_SLIP", "MAP_MISMATCH", "OBSTACLE_BLOCKED"):
+        # Hard safety faults (ONLY ESTOP and MOTOR_STALL) block manual /cmd_vel while latched;
+        # MAP_MISMATCH, OBSTACLE_BLOCKED, and WHEEL_SLIP stop active motion on transition but permit manual repositioning.
+        if fault_state in ("ESTOP", "MOTOR_STALL"):
             _send_cmd(node, 0.18, 0.25)
             clock.advance(0.02)
             node.update_odometry()
             assert node.target_vx == 0.0 and node.target_wz == 0.0
             assert node.active_duty_l == 0.0 and node.active_duty_r == 0.0
+        elif fault_state in ("MAP_MISMATCH", "OBSTACLE_BLOCKED", "WHEEL_SLIP"):
+            _send_cmd(node, 0.15, 0.0)
+            for _ in range(6):
+                clock.advance(0.02)
+                node.last_cmd_time = clock.now()
+                node.update_odometry()
+            assert node.active_duty_l > 0.0 and node.active_duty_r > 0.0
 
-        # Severe latched faults preserve lockout even across subsequent non-estop /agv_state
-        if fault_state in ("WHEEL_SLIP", "MAP_MISMATCH", "MOTOR_STALL"):
+        # Severe latched faults (MOTOR_STALL) preserve lockout even across subsequent non-estop /agv_state
+        if fault_state == "MOTOR_STALL":
             _send_state(node, "IDLE")
             _send_cmd(node, 0.18, 0.0)
             clock.advance(0.02)

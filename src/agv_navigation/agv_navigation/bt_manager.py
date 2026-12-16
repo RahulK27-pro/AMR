@@ -86,7 +86,7 @@ class ExecuteMPPINavigation(py_trees.behaviour.Behaviour):
 
         if status in ["NAVIGATING", "YIELDING", "PLANNING", "DETOURING", "RE_ROUTING", "RECOVERY", "RECOVERING", "PREEMPTED"]:
             return py_trees.common.Status.RUNNING
-        elif status in ["WHEEL_SLIP", "MAP_MISMATCH", "OBSTACLE_BLOCKED", "MOTOR_STALL", "ESTOP"]:
+        elif status in ["WHEEL_SLIP", "MAP_MISMATCH", "OBSTACLE_BLOCKED", "MOTOR_STALL", "ESTOP", "SCAN_STALE", "TF_STALE"]:
             self.node.get_logger().error(
                 f"BT Orchestrator: Safety fault '{status}' reported — aborting mission and halting safely (skipping blind recovery)."
             )

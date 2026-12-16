@@ -11,7 +11,9 @@ Hardware:
   - Frame ID: laser_frame
 """
 
+import json
 import math
+import os
 import time
 import struct
 import threading
@@ -21,13 +23,24 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSHistoryPolicy, QoSReliabilityPolicy
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
+
+
+def _resolve_serial_port(preferred_port: str) -> str:
+    """Resolve persistent /dev/amr_lidar udev symlink with automatic /dev/ttyUSB0 fallback."""
+    cand = (preferred_port or "/dev/amr_lidar").strip()
+    if cand in ("/dev/amr_lidar", "/dev/ttyUSB0"):
+        for path in ("/dev/amr_lidar", "/dev/ttyUSB0", "/dev/ttyUSB1"):
+            if os.path.exists(path):
+                return path
+    return cand
 
 
 class AMRLidarNode(Node):
     def __init__(self):
         super().__init__('amr_lidar_node')
 
-        self.declare_parameter('port', '/dev/ttyUSB0')
+        self.declare_parameter('port', '/dev/amr_lidar')
         self.declare_parameter('baudrate', 115200)
         self.declare_parameter('frame_id', 'laser_frame')
         self.declare_parameter('range_min', 0.15)
@@ -41,7 +54,8 @@ class AMRLidarNode(Node):
         self.declare_parameter('deskew_odom_timeout', 0.5)
         self.declare_parameter('max_deskew_wz', 2.5)
 
-        self.port = self.get_parameter('port').value
+        self.configured_port = str(self.get_parameter('port').value)
+        self.port = _resolve_serial_port(self.configured_port)
         self.baudrate = self.get_parameter('baudrate').value
         self.frame_id = self.get_parameter('frame_id').value
         self.range_min = self.get_parameter('range_min').value
@@ -62,6 +76,9 @@ class AMRLidarNode(Node):
             durability=QoSDurabilityPolicy.VOLATILE,
         )
         self.scan_pub = self.create_publisher(LaserScan, '/scan', scan_qos)
+        self.fault_pub = self.create_publisher(String, '/sensor_fault', 10)
+        self._fault_active = False
+        self._last_fault_pub_mono = 0.0
 
         self.running = True
         self.mock_mode = False
@@ -97,6 +114,26 @@ class AMRLidarNode(Node):
             f"AMR Native YDLIDAR X2 Node started on {self.port} @ {self.baudrate} baud (publishing /scan)"
         )
 
+    def _publish_fault(self, fault, ok: bool, message: str, force: bool = False):
+        if not hasattr(self, 'fault_pub') or self.fault_pub is None:
+            return
+        now_mono = time.monotonic()
+        if not force and ok and not self._fault_active:
+            return
+        if not force and not ok and self._fault_active and (now_mono - self._last_fault_pub_mono) < 2.0:
+            return
+        self._fault_active = not ok
+        self._last_fault_pub_mono = now_mono
+        msg = String()
+        msg.data = json.dumps({
+            'sensor': 'lidar',
+            'fault': fault,
+            'ok': bool(ok),
+            'message': str(message),
+            'ts': round(time.time(), 3),
+        })
+        self.fault_pub.publish(msg)
+
     def _lidar_worker_thread(self):
         try:
             import serial
@@ -116,6 +153,7 @@ class AMRLidarNode(Node):
                 self.mock_mode = True
             else:
                 self.get_logger().error(f"Failed to open LiDAR serial port {self.port}: {e}. Retrying real hardware connection (allow_mock=False)...")
+                self._publish_fault('LIDAR_DISCONNECTED', False, f"Failed to open LiDAR port {self.port}: {e}", force=True)
                 if not self._reopen_serial():
                     return
 
@@ -220,6 +258,7 @@ class AMRLidarNode(Node):
         while self.running and rclpy.ok():
             try:
                 import serial
+                self.port = _resolve_serial_port(self.configured_port)
                 self.ser = serial.Serial(
                     port=self.port,
                     baudrate=self.baudrate,
@@ -234,9 +273,11 @@ class AMRLidarNode(Node):
                 self._scan_start_mono = None
                 self._scan_pkt_count = 0
                 self.get_logger().info(f"Reconnected to LiDAR serial port: {self.port}")
+                self._publish_fault(None, True, f"LiDAR reconnected on {self.port}", force=True)
                 return True
             except Exception as e:
                 self.get_logger().warn(f"Waiting to reconnect LiDAR port {self.port}: {e}")
+                self._publish_fault('LIDAR_DISCONNECTED', False, f"Waiting for LiDAR port {self.port}: {e}")
                 time.sleep(1.0)
         return False
 
@@ -248,6 +289,7 @@ class AMRLidarNode(Node):
                     self.get_logger().warn(
                         f"LiDAR stream stalled >2.5s on {self.port}; reopening serial connection..."
                     )
+                    self._publish_fault('LIDAR_STREAM_STALL', False, f"LiDAR stream stalled >2.5s on {self.port}", force=True)
                     if not self._reopen_serial():
                         return
                     last_pkt_time = time.monotonic()
@@ -304,6 +346,8 @@ class AMRLidarNode(Node):
                     )
                     scan_msg = self._create_scan_msg(ranges, self._last_scan_duration)
                     self.scan_pub.publish(scan_msg)
+                    if self._fault_active:
+                        self._publish_fault(None, True, "LiDAR scan stream healthy", force=True)
                     self.current_ranges = [float('inf')] * self.num_bins
                     self._scan_samples = []
                     self._scan_start_mono = now_mono
@@ -342,6 +386,7 @@ class AMRLidarNode(Node):
 
             except Exception as e:
                 self.get_logger().warn(f"LiDAR serial read error ({e}); attempting port reconnect...")
+                self._publish_fault('LIDAR_DISCONNECTED', False, f"LiDAR serial read error on {self.port}: {e}", force=True)
                 if not self._reopen_serial():
                     return
                 last_pkt_time = time.monotonic()

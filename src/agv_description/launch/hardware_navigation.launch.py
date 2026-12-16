@@ -80,9 +80,13 @@ def launch_setup(context, *args, **kwargs):
                 return p
         return None
 
-    if os.path.isabs(map_input) and os.path.exists(map_input):
+    if not map_input:
+        raise FileNotFoundError(
+            "Requested map YAML is empty; refusing silent fallback to another floorplan."
+        )
+    if os.path.isabs(map_input) and os.path.isfile(map_input):
         map_yaml_file = map_input
-    elif os.path.exists(os.path.join(ws_dir, map_input)):
+    elif os.path.isfile(os.path.join(ws_dir, map_input)):
         map_yaml_file = os.path.join(ws_dir, map_input)
     else:
         clean_map = map_input[:-5] if map_input.endswith('.yaml') else map_input
@@ -93,16 +97,11 @@ def launch_setup(context, *args, **kwargs):
             if cand:
                 map_yaml_file = cand
                 break
-        if map_yaml_file is None:
-            for fb in ('prakash_room.yaml', 'final_map.yaml', 'my_clean_warehouse11_map.yaml'):
-                cand = _resolve_in_map_dir(ws_root_maps, fb)
-                if cand:
-                    map_yaml_file = cand
-                    break
 
         if map_yaml_file is None:
             raise FileNotFoundError(
-                f"Could not locate map YAML matching '{map_input}' under {ws_root_maps}, {ws_pkg_maps}, or {pkg_agv}/maps"
+                f"Requested map YAML '{map_input}' not found under {ws_root_maps}, {ws_pkg_maps}, or {pkg_agv}/maps. "
+                "Refusing silent fallback to another floorplan."
             )
 
     map_stem = os.path.splitext(os.path.basename(map_yaml_file))[0]

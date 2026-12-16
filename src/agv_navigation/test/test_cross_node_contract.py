@@ -48,6 +48,10 @@ FAULT_HALT_STATES = (
 HARD_SAFETY_FAULT_STATES = (
     "ESTOP",
     "MOTOR_STALL",
+)
+AUTONOMOUS_ABORT_FAULT_STATES = (
+    "ESTOP",
+    "MOTOR_STALL",
     "WHEEL_SLIP",
     "MAP_MISMATCH",
     "OBSTACLE_BLOCKED",
@@ -165,6 +169,7 @@ def test_contract_agv_state_active_and_fault_halt_alignment(monkeypatch):
                 drive_node.cmd_vel_callback(cmd)
                 assert drive_node.target_vx == 0.0 and drive_node.target_wz == 0.0
 
+            if fault in AUTONOMOUS_ABORT_FAULT_STATES:
                 bb = bt_mod.SimpleBlackboard()
                 bb.set("current_goal", (1.0, 2.0))
                 bb.set("goal_queue", [(3.0, 4.0)])
