@@ -76,7 +76,7 @@ inline static bool on_blacklist(
     const geometry_msgs::msg::Point& goal,
     const std::vector<geometry_msgs::msg::Point>& blacklist)
 {
-  constexpr double blacklist_radius = 0.35;
+  constexpr double blacklist_radius = 0.55;
   for (const auto& entry : blacklist) {
     if (std::hypot(goal.x - entry.x, goal.y - entry.y) < blacklist_radius) {
       return true;
@@ -125,8 +125,27 @@ inline static double local_priority_ramp(double distance_m, double local_radius)
   if (local_radius <= 0.0 || distance_m >= local_radius) {
     return 0.0;
   }
-  constexpr double kLocalPriorityWeight = 12.0;
+  constexpr double kLocalPriorityWeight = 2.0;
   return kLocalPriorityWeight * (1.0 - (distance_m / local_radius));
+}
+
+inline static double balanced_frontier_cost(
+    double distance_m, double size_m, double dot_heading,
+    double potential_scale = 1.2, double gain_scale = 2.5,
+    double local_radius = 3.0, double momentum_scale = 1.2)
+{
+  double dist_penalty = potential_scale * (distance_m + 0.25 * std::pow(distance_m, 1.3));
+  double capped_size = std::min(size_m, 2.5);
+  double gain_reward = gain_scale * capped_size;
+  double base_cost = dist_penalty - gain_reward - local_priority_ramp(distance_m, local_radius);
+  double mom_b = momentum_scale * ((dot_heading < 0.0) ? (2.0 * dot_heading) : dot_heading);
+  return base_cost - mom_b;
+}
+
+inline static bool should_preempt_active_goal(
+    double dist_to_active, double current_dist_to_target, double candidate_size_m)
+{
+  return current_dist_to_target < 1.0 && dist_to_active > 2.5 && candidate_size_m >= 0.75;
 }
 
 enum class EmptyFrontierAction
@@ -344,6 +363,16 @@ TEST(Explore, testGetRobotPoseRejectsUnavailableAndStaleTf)
         TfLookupOutcome::kExtrapolationError, exact_pose, true, 1.6, 0.3, latest_pose, pose_out));
     EXPECT_DOUBLE_EQ(pose_out.position.x, 99.0);
     EXPECT_DOUBLE_EQ(pose_out.position.y, 99.0);
+}
+
+TEST(Explore, testBalancedCostPrefersDoorwayOverLocalSpeckAndBlocksSmallPreemption)
+{
+    double speck_cost = balanced_frontier_cost(/*distance_m=*/0.7, /*size_m=*/0.40, /*dot_heading=*/-0.8);
+    double doorway_cost = balanced_frontier_cost(/*distance_m=*/2.2, /*size_m=*/1.80, /*dot_heading=*/0.9);
+    EXPECT_LT(doorway_cost, speck_cost);
+
+    EXPECT_FALSE(should_preempt_active_goal(/*dist_to_active=*/3.5, /*current_dist_to_target=*/0.8, /*candidate_size_m=*/0.40));
+    EXPECT_TRUE(should_preempt_active_goal(/*dist_to_active=*/3.5, /*current_dist_to_target=*/0.8, /*candidate_size_m=*/1.10));
 }
 
 int main(int argc, char** argv)

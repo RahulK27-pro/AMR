@@ -133,6 +133,57 @@ bool nearestCell(unsigned int& result, unsigned int start, unsigned char val,
 }
 
 /**
+ * @brief Find nearest cell of a specified value within a bounded Euclidean cell radius
+ */
+bool nearestCellBounded(unsigned int& result, unsigned int start, unsigned char val,
+                        const nav2_costmap_2d::Costmap2D& costmap,
+                        unsigned int max_radius_cells)
+{
+  const unsigned char* map = costmap.getCharMap();
+  const unsigned int size_x = costmap.getSizeInCellsX(),
+                     size_y = costmap.getSizeInCellsY();
+
+  if (start >= size_x * size_y) {
+    return false;
+  }
+
+  unsigned int sx, sy;
+  costmap.indexToCells(start, sx, sy);
+  const unsigned int max_dist_sq = max_radius_cells * max_radius_cells;
+
+  std::queue<unsigned int> bfs;
+  std::vector<bool> visited_flag(size_x * size_y, false);
+
+  bfs.push(start);
+  visited_flag[start] = true;
+
+  while (!bfs.empty()) {
+    unsigned int idx = bfs.front();
+    bfs.pop();
+
+    if (map[idx] == val) {
+      result = idx;
+      return true;
+    }
+
+    for (unsigned nbr : nhood8(idx, costmap)) {
+      if (!visited_flag[nbr]) {
+        unsigned int nx, ny;
+        costmap.indexToCells(nbr, nx, ny);
+        long dx = static_cast<long>(nx) - static_cast<long>(sx);
+        long dy = static_cast<long>(ny) - static_cast<long>(sy);
+        if (static_cast<unsigned long>(dx * dx + dy * dy) <= max_dist_sq) {
+          bfs.push(nbr);
+          visited_flag[nbr] = true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
  * @brief Find nearest traversable cell (cost < INSCRIBED_INFLATED_OBSTACLE and != NO_INFORMATION)
  */
 bool nearestTraversableCell(unsigned int& result, unsigned int start,

@@ -114,25 +114,28 @@ Frontier FrontierSearch::buildNewFrontier(unsigned int initial_cell,
 {
   // initialize frontier structure
   Frontier output;
-  output.centroid.x = 0;
-  output.centroid.y = 0;
   output.size = 1;
-  output.min_distance = std::numeric_limits<double>::infinity();
 
   // record initial contact point for frontier
   unsigned int ix, iy;
   costmap_->indexToCells(initial_cell, ix, iy);
   costmap_->mapToWorld(ix, iy, output.initial.x, output.initial.y);
-
-  // push initial gridcell onto queue
-  std::queue<unsigned int> bfs;
-  bfs.push(initial_cell);
+  output.points.push_back(output.initial);
+  output.centroid = output.initial;
 
   // cache reference position in world coords
   unsigned int rx, ry;
   double reference_x, reference_y;
   costmap_->indexToCells(reference, rx, ry);
   costmap_->mapToWorld(rx, ry, reference_x, reference_y);
+
+  output.min_distance = std::hypot(reference_x - output.initial.x,
+                                   reference_y - output.initial.y);
+  output.middle = output.initial;
+
+  // push initial gridcell onto queue
+  std::queue<unsigned int> bfs;
+  bfs.push(initial_cell);
 
   while (!bfs.empty()) {
     unsigned int idx = bfs.front();
@@ -181,47 +184,34 @@ Frontier FrontierSearch::buildNewFrontier(unsigned int initial_cell,
   output.centroid.x /= output.size;
   output.centroid.y /= output.size;
 
-  // Compute safe_target in confirmed FREE_SPACE without pulling clear frontiers back
-  // into ~0.40 m robot proximity (>= 0.55 m preferred unless already closer).
-  constexpr double kPreferredMinTargetDist = 0.55;
-  output.safe_target = output.middle;
+  // Pick the frontier point closest to the centroid (opening center rather than
+  // a wall-adjacent corner), then locate a reachable traversable cell nearby
+  // without retreating deep into already-known free space across inflated doorways.
+  geometry_msgs::msg::Point anchor = output.middle;
+  double best_centroid_dist = std::numeric_limits<double>::infinity();
+  for (const auto& pt : output.points) {
+    double d_cent = std::hypot(pt.x - output.centroid.x, pt.y - output.centroid.y);
+    if (d_cent < best_centroid_dist) {
+      best_centroid_dist = d_cent;
+      anchor = pt;
+    }
+  }
+
+  output.safe_target = anchor;
   unsigned int mx, my;
-  if (costmap_->worldToMap(output.middle.x, output.middle.y, mx, my)) {
-    unsigned int middle_idx = costmap_->getIndex(mx, my);
+  if (costmap_->worldToMap(anchor.x, anchor.y, mx, my)) {
+    unsigned int anchor_idx = costmap_->getIndex(mx, my);
     unsigned int clear_idx;
-    if (nearestCell(clear_idx, middle_idx, FREE_SPACE, *costmap_) ||
-        nearestTraversableCell(clear_idx, middle_idx, *costmap_)) {
+    constexpr unsigned int kLocalFreeSearchCells = 6;  // 0.30 m at 0.05 m/px
+    if (nearestCellBounded(clear_idx, anchor_idx, FREE_SPACE, *costmap_,
+                           kLocalFreeSearchCells) ||
+        nearestTraversableCell(clear_idx, anchor_idx, *costmap_)) {
       unsigned int cx, cy;
       costmap_->indexToCells(clear_idx, cx, cy);
       double wx, wy;
       costmap_->mapToWorld(cx, cy, wx, wy);
       output.safe_target.x = wx;
       output.safe_target.y = wy;
-
-      // Only nudge minimally toward the robot if needed to enter FREE_SPACE (cost == 0),
-      // never pulling closer than kPreferredMinTargetDist unless already closer.
-      unsigned char clear_cost = costmap_->getCost(cx, cy);
-      if (clear_cost != FREE_SPACE) {
-        double dx = reference_x - wx;
-        double dy = reference_y - wy;
-        double d = std::sqrt(dx * dx + dy * dy);
-        if (d > kPreferredMinTargetDist) {
-          double max_nudge = std::min(0.20, d - kPreferredMinTargetDist);
-          double res = costmap_->getResolution();
-          for (double step = res; step <= max_nudge + 1e-6; step += res) {
-            double cand_x = wx + (dx / d) * step;
-            double cand_y = wy + (dy / d) * step;
-            unsigned int cand_mx, cand_my;
-            if (costmap_->worldToMap(cand_x, cand_y, cand_mx, cand_my)) {
-              if (costmap_->getCost(cand_mx, cand_my) == FREE_SPACE) {
-                output.safe_target.x = cand_x;
-                output.safe_target.y = cand_y;
-                break;
-              }
-            }
-          }
-        }
-      }
     }
   }
 
@@ -255,20 +245,20 @@ double FrontierSearch::frontierCost(const Frontier& frontier)
   // 2. Physical length of frontier in meters
   double size_m = frontier.size * costmap_->getResolution();
 
-  // 3. True metric cost:
-  // Steep distance penalty ensures nearby room frontiers strictly beat distant ones.
-  double dist_penalty = potential_scale_ * (distance_m * 2.0 + std::pow(distance_m, 1.4));
+  // 3. Balanced metric cost:
+  // Avoid extreme proximity bias that traps the robot on tiny local unknown pockets
+  // inside already-mapped space instead of pursuing wide doorway/corridor frontiers.
+  double dist_penalty = potential_scale_ * (distance_m + 0.25 * std::pow(distance_m, 1.3));
 
-  // Cap size reward to a maximum (1.2m) so a huge doorway or hall opening in another room
-  // cannot overpower a small 0.3-0.5m corner in the current room.
-  double capped_size = std::min(size_m, 1.2);
+  // Cap size reward at 2.5m so open doorways/corridors outweigh small residual shadows
+  double capped_size = std::min(size_m, 2.5);
   double gain_reward = gain_scale_ * capped_size;
   double base_cost = dist_penalty - gain_reward;
 
-  // 4. Smooth Section/Room-First Local Priority:
-  // Continuous linear distance ramp within local_radius_ (eliminates -100.0 step discontinuity).
+  // 4. Gentle Smooth Local Priority:
+  // Continuous linear distance ramp within local_radius_ without overpowering larger openings.
   if (local_radius_ > 0.0 && distance_m < local_radius_) {
-    constexpr double kLocalPriorityWeight = 12.0;
+    constexpr double kLocalPriorityWeight = 2.0;
     double local_ratio = 1.0 - (distance_m / local_radius_);
     base_cost -= kLocalPriorityWeight * local_ratio;
   }

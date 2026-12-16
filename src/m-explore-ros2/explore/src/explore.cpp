@@ -207,7 +207,7 @@ void Explore::visualizeFrontiers(
     m.scale.y = 0.1;
     m.scale.z = 0.1;
     m.points = frontier.points;
-    if (goalOnBlacklist(frontier.centroid)) {
+    if (goalOnBlacklist(frontier.safe_target) || goalOnBlacklist(frontier.centroid)) {
       m.color = red;
     } else {
       m.color = blue;
@@ -409,7 +409,9 @@ void Explore::makePlan()
     double dist_to_active = std::hypot(prev_goal_.x - pose.position.x,
                                        prev_goal_.y - pose.position.y);
     bool same_goal = same_point(prev_goal_, target_position);
-    bool candidate_much_closer = (current_dist_to_target < 1.2 && dist_to_active > 2.5);
+    double candidate_size_m = frontier->size * costmap_client_.getCostmap()->getResolution();
+    bool candidate_much_closer =
+        (current_dist_to_target < 1.0 && dist_to_active > 2.5 && candidate_size_m >= 0.75);
     if (!same_goal && !candidate_much_closer) {
       // Maintain commitment to current room/target without ping-ponging
       return;
@@ -432,8 +434,10 @@ void Explore::makePlan()
   last_progress_ = this->now();
   prev_distance_ = current_dist_to_target;
 
-  RCLCPP_INFO(logger_, "Dispatching navigation goal to (%.2f, %.2f) [dist=%.2fm]",
-              target_position.x, target_position.y, current_dist_to_target);
+  double frontier_size_m = frontier->size * costmap_client_.getCostmap()->getResolution();
+  RCLCPP_INFO(logger_, "Dispatching navigation goal to (%.2f, %.2f) [dist=%.2fm, size=%.2fm, cost=%.2f]",
+              target_position.x, target_position.y, current_dist_to_target,
+              frontier_size_m, frontier->cost);
 
   // send goal to move_base if we have something new to pursue
   auto goal = nav2_msgs::action::NavigateToPose::Goal();
@@ -504,7 +508,7 @@ void Explore::returnToInitialPose()
 }
 bool Explore::goalOnBlacklist(const geometry_msgs::msg::Point& goal)
 {
-  constexpr static double blacklist_radius = 0.35;
+  constexpr static double blacklist_radius = 0.55;
 
   // check if a goal is on the blacklist for goals that we're pursuing
   for (auto& frontier_goal : frontier_blacklist_) {

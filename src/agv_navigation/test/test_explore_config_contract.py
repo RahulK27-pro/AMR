@@ -97,21 +97,21 @@ def test_nav2_hardware_explore_params_contract():
     assert "verbose" not in ctrl_params
 
     prog = ctrl_params["progress_checker"]
-    assert prog["movement_time_allowance"] == pytest.approx(8.0)
+    assert prog["movement_time_allowance"] == pytest.approx(15.0)
     assert prog["required_movement_radius"] == pytest.approx(0.15)
 
     mppi = ctrl_params["FollowPath"]
-    assert mppi["ax_max"] == pytest.approx(0.25)
-    assert mppi["ax_min"] == pytest.approx(-0.35)
-    assert mppi["az_max"] == pytest.approx(0.80)
-    assert mppi["batch_size"] == 350
-    assert mppi["time_steps"] == 20
+    assert mppi["ax_max"] == pytest.approx(0.35)
+    assert mppi["ax_min"] == pytest.approx(-0.45)
+    assert mppi["az_max"] == pytest.approx(1.0)
+    assert mppi["batch_size"] == 200
+    assert mppi["time_steps"] == 28
     assert "GoalAngleCritic" not in mppi["critics"]
     assert mppi["GoalAngleCritic"]["cost_weight"] == pytest.approx(0.0)
-    assert mppi["TwirlingCritic"]["cost_weight"] == pytest.approx(0.5)
-    assert mppi["PreferForwardCritic"]["cost_weight"] == pytest.approx(2.0)
-    assert mppi["PathAngleCritic"]["cost_weight"] == pytest.approx(2.2)
-    assert mppi["CostCritic"]["cost_weight"] == pytest.approx(6.0)
+    assert mppi["TwirlingCritic"]["cost_weight"] == pytest.approx(1.0)
+    assert mppi["PreferForwardCritic"]["cost_weight"] == pytest.approx(3.0)
+    assert mppi["PathAngleCritic"]["cost_weight"] == pytest.approx(2.5)
+    assert mppi["CostCritic"]["cost_weight"] == pytest.approx(5.0)
     assert "max_heuristic_cost" not in mppi["PathAlignCritic"]
 
     smooth = cfg["velocity_smoother"]["ros__parameters"]
@@ -123,14 +123,14 @@ def test_nav2_hardware_explore_params_contract():
     assert cm["cmd_vel_in_topic"] == "cmd_vel_smoothed"
     assert cm["cmd_vel_out_topic"] == "cmd_vel_explore"
     assert cm["base_shift_correction"] is True
-    assert cm["FootprintApproach"]["time_before_collision"] == pytest.approx(0.55)
+    assert cm["FootprintApproach"]["time_before_collision"] == pytest.approx(0.35)
     rot_pts = json.loads(cm["VelocityPolygonStop"]["rotation"]["points"])
     assert rot_pts == [[0.145, 0.145], [0.145, -0.145], [-0.145, -0.145], [-0.145, 0.145]]
     assert all(abs(coord) < 0.15 for pt in rot_pts for coord in pt)
 
     local_cm = cfg["local_costmap"]["local_costmap"]["ros__parameters"]
     assert local_cm["robot_radius"] == pytest.approx(0.145)
-    assert local_cm["inflation_layer"]["inflation_radius"] == pytest.approx(0.24)
+    assert local_cm["inflation_layer"]["inflation_radius"] == pytest.approx(0.20)
     assert local_cm["plugins"] == ["obstacle_layer", "inflation_layer"]
     assert local_cm["obstacle_layer"]["scan"]["topic"] == "/scan"
     assert local_cm["obstacle_layer"]["scan"]["obstacle_min_range"] == pytest.approx(0.15)
@@ -138,15 +138,17 @@ def test_nav2_hardware_explore_params_contract():
 
     global_cm = cfg["global_costmap"]["global_costmap"]["ros__parameters"]
     assert global_cm["robot_radius"] == pytest.approx(0.145)
-    assert global_cm["inflation_layer"]["inflation_radius"] == pytest.approx(0.26)
+    assert global_cm["inflation_layer"]["inflation_radius"] == pytest.approx(0.22)
     assert global_cm["plugins"] == ["static_layer", "inflation_layer"]
     assert "obstacle_layer" not in global_cm
 
     explore = cfg["explore_node"]["ros__parameters"]
-    assert explore["min_frontier_size"] == pytest.approx(0.30)
+    assert explore["min_frontier_size"] == pytest.approx(0.40)
     assert explore["min_target_distance"] == pytest.approx(0.45)
     assert explore["progress_timeout"] == pytest.approx(25.0)
     assert explore["planner_frequency"] == pytest.approx(0.3)
+    assert explore["gain_scale"] == pytest.approx(2.5)
+    assert explore["momentum_scale"] == pytest.approx(1.2)
 
 
 def test_lidar_range_min_and_ml_feedforward_consistency():
@@ -252,3 +254,16 @@ def test_hardware_mapping_launch_pipeline_and_gating_contract(monkeypatch):
         kw = {k.arg: ast.unparse(k.value) for k in lc.keywords if k.arg is not None}
         assert "condition" in kw, f"Ungated LogInfo found: {ast.unparse(lc)}"
         assert "IfCondition(run_explore)" in kw["condition"] or "IfCondition(launch_slam)" in kw["condition"]
+
+
+def test_pi_build_and_sync_scripts_include_explore_lite_packages():
+    """Verify Pi setup, sync, and startup scripts rebuild explore_lite_msgs and explore_lite."""
+    hw_scripts_dir = os.path.join(WS_ROOT, "scripts", "hardware")
+    for name in ("sync_to_pi.sh", "install_pi_services.sh", "start_hardware.sh", "start_hardware_mapping.sh"):
+        with open(os.path.join(hw_scripts_dir, name), "r", encoding="utf-8") as fh:
+            text = fh.read()
+        assert "explore_lite_msgs" in text, f"{name} must rebuild explore_lite_msgs"
+        assert "explore_lite" in text, f"{name} must rebuild explore_lite"
+        assert "package.xml" not in text or "package.dsv" in text or name == "start_hardware_mapping.sh", (
+            f"{name} should use non-symlinked package.dsv stamp instead of symlinked package.xml"
+        )
